@@ -5946,17 +5946,19 @@ assert_equals "salamander|newpw" "$(run_hn gecko oldpw "" 2 newpw)" "Hysteria2 �
 assert_equals "|" "$(run_hn "" "" "" "")" "Hysteria2 新装：回车仍是不混淆"
 
 # 装 17 会删掉旁挂的 6：新配置内核不认时退回去，6 与在跑的 Xray 都不动（原文执行）
-HI_FN=$(sed -n '/^xrayHysteriaInstall() {/,/^}/p' install.sh)
+HI_FN=$(sed -n '/^xrayHysteriaInstall() {/,/^}/p;/^hysteriaSidecarAccountDiff() {/,/^}/p' install.sh)
 HI_DIR="${MOCK_ROOT}/hi.conf"
 # run_hi TEST_RC [OLD_17] → 打印调用顺序与结束后 17 文件的内容
 run_hi() {
     rm -rf "${HI_DIR}" && mkdir -p "${HI_DIR}"
     [[ -z "${2:-}" ]] || printf '%s\n' "$2" >"${HI_DIR}/17_hysteria_inbounds.json"
-    env HI_FN="${HI_FN}" HI_DIR="${HI_DIR}" HI_RC="$1" bash -c '
+    [[ -z "${HI_OLD6:-}" ]] || printf '%s\n' "${HI_OLD6}" >"${HI_DIR}/06_hysteria2_inbounds.json"
+    printf '%s\n' "${HI_ANSWER:-}" | env HI_FN="${HI_FN}" HI_DIR="${HI_DIR}" HI_RC="$1" HI_CLIENTS="${HI_CLIENTS:-[]}" bash -c '
         source lib/json-utils.sh
         eval "${HI_FN}"
-        XRAY_CONF_DIR=${HI_DIR} currentInstallProtocolType=",0,7," currentHost=a.example
-        echoContent() { :; }; t() { :; }
+        XRAY_CONF_DIR=${HI_DIR} SINGBOX_FRAGMENT_DIR=${HI_DIR} currentInstallProtocolType=",0,7," currentHost=a.example currentClients=${HI_CLIENTS}
+        echoContent() { [[ "$2" != *HY2_MIGRATE* ]] || echo "said ${2#*HY2_MIGRATE_}"; }; t() { echo "$*"; }
+        isYesInput() { [[ "$1" == y ]]; }
         xrayHysteriaSupported() { return 0; }
         initXrayConfig() { echo "{\"new\":1}" >"${HI_DIR}/17_hysteria_inbounds.json"; echo init; }
         xrayConfigTest() { return "${HI_RC}"; }
@@ -5967,6 +5969,35 @@ run_hi() {
 assert_equals 'init|cleanUp|reloadCore|refreshSubscribeAfterInstall|showAccounts|rc=0 |{"new":1}' "$(run_hi 0 | paste -sd' ' -)" "装 17：配置过了内核检查才清旁挂的 6、再重启"
 assert_equals 'init|rc=1 |' "$(run_hi 1 | paste -sd' ' -)" "装 17（内核不认）：17 撤掉，不清 6、不重启"
 assert_equals 'init|rc=1 |{"old":1}' "$(run_hi 1 '{"old":1}' | paste -sd' ' -)" "重装 17（内核不认）：退回原来的 17"
+# 旁挂的 6 当初另建过账号：换成 17 之前列出谁会连不上、谁多出 Hysteria2、谁的密码会变，确认了才换；一致就不问
+_hiOld6='{"inbounds":[{"users":[{"name":"legacy-singbox_hysteria2","password":"p1"},{"name":"bob-singbox_hysteria2","password":"old"},{"name":"same-singbox_hysteria2","password":"s"}]}]}'
+_hiClients='[{"id":"new","email":"bob-VLESS_TCP/TLS_Vision"},{"id":"s","email":"same-VLESS_TCP/TLS_Vision"},{"id":"e","email":"e2e-VLESS_TCP/TLS_Vision"}]'
+assert_equals 'said ACCOUNTS_DIFFER|said LOST legacy|said GAINED e2e|said CHANGED bob|said CANCELLED|rc=0|' \
+    "$(HI_OLD6="${_hiOld6}" HI_CLIENTS="${_hiClients}" HI_ANSWER=n run_hi 0 | sed 's/^  - //' | paste -sd' ' - | sed 's/ |$/|/; s/| said/|said/g')" \
+    "装 17（旁挂的 6 账号不一样、答 n）：三类变化各说一行，不换，17 没写、6 没清"
+assert_contains "$(HI_OLD6="${_hiOld6}" HI_CLIENTS="${_hiClients}" HI_ANSWER=y run_hi 0 | paste -sd' ' -)" 'init|cleanUp|reloadCore|refreshSubscribeAfterInstall|showAccounts|rc=0' \
+    "装 17（旁挂的 6 账号不一样、答 y）：照常换"
+assert_equals 'init|cleanUp|reloadCore|refreshSubscribeAfterInstall|showAccounts|rc=0 |{"new":1}' \
+    "$(HI_OLD6='{"inbounds":[{"users":[{"name":"same-singbox_hysteria2","password":"s"}]}]}' HI_CLIENTS='[{"id":"s","email":"same-VLESS_TCP/TLS_Vision"}]' HI_ANSWER=n run_hi 0 | paste -sd' ' -)" \
+    "装 17（旁挂的 6 与主协议账号一致）：不问，直接换（喂进来的 n 没被读走也不影响）"
+
+# 追加安装（菜单 4、5、6）不问「是否使用上次配置」：答 n 会让这次写的协议用一份别的协议都没有的账号，下次加删用户时被整份名单盖掉
+RA_FN=$(sed -n '/^reuseInstallAccounts() {/,/^}/p' install.sh)
+# run_ra UUID LAST APPEND ANSWER → 打印返回码与有没有读走答案
+run_ra() {
+    printf '%s\nleft\n' "$4" | env RA_FN="${RA_FN}" RA_UUID="$1" RA_LAST="$2" RA_APPEND="$3" bash -c '
+        eval "${RA_FN}"
+        echoContent() { :; }; isYesInput() { [[ "$1" == y ]]; }
+        currentUUID=${RA_UUID} lastInstallationConfig=${RA_LAST}
+        reuseInstallAccounts "${RA_APPEND}" 2>/dev/null; rc=$?
+        read -r next; echo "rc=${rc} next=${next}"'
+}
+assert_equals "rc=1 next=n" "$(run_ra "" "" true n)" "沿用账号：本机还没有账号时不沿用、也不问"
+assert_equals "rc=0 next=n" "$(run_ra u1 "" true n)" "沿用账号（追加安装）：不问，直接沿用"
+assert_equals "rc=0 next=n" "$(run_ra u1 true "" n)" "沿用账号（重装全流程里选了沿用上次配置）：不再问"
+assert_equals "rc=0 next=left|rc=1 next=left" "$(run_ra u1 "" "" y)|$(run_ra u1 "" "" n)" "沿用账号（个性化安装）：照旧问一次，按回答定"
+assert_equals "2|1" "$(grep -c 'reuseInstallAccounts "${3:-}"' install.sh)|$(grep -c '是否使用上次安装的配置' install.sh)" \
+    "沿用账号：Xray 与 sing-box 两个初始化函数走同一个判断，提问只有一处"
 rm -rf "${HI_DIR}"
 assert_equals "# old carpool" "$(cat "${RB_ROOT}/lib/carpool.sh")" "rollbackScript（GitHub）：carpool 换成目标版本的"
 rm -rf "${RB_ROOT}" "${RB_TAG}"

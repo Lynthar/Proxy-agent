@@ -6234,6 +6234,18 @@ readInstallAccount() {
     done
 }
 
+# reuseInstallAccounts APPEND → 0 = 这次安装沿用现有账号、不另建。重装全流程与追加安装（APPEND 非空）不问，其余问一次；没有现成账号返回 1。
+# 追加时不问：答 n 会让这次写的协议用一份别的协议都没有的账号，下次加删用户时被整份名单盖掉
+reuseInstallAccounts() {
+    [[ -n "${currentUUID}" ]] || return 1
+    if [[ -z "${lastInstallationConfig}" && -z "${1:-}" ]]; then
+        read -r -p "读取到上次用户配置，是否使用上次安装的配置 ？[y/n]:" historyUUIDStatus
+        isYesInput "${historyUUIDStatus}" || return 1
+        echoContent green "\n ---> 使用成功"
+    fi
+    return 0
+}
+
 initXrayConfig() {
     echoContent skyBlue "\n进度 $2/${totalProgress} : 初始化Xray配置"
     echo
@@ -6255,13 +6267,7 @@ initXrayConfig() {
     fi
     local uuid=
     local addClientsStatus=
-    if [[ -n "${currentUUID}" && -z "${lastInstallationConfig}" ]]; then
-        read -r -p "读取到上次用户配置，是否使用上次安装的配置 ？[y/n]:" historyUUIDStatus
-        if isYesInput "${historyUUIDStatus}"; then
-            addClientsStatus=true
-            echoContent green "\n ---> 使用成功"
-        fi
-    elif [[ -n "${currentUUID}" && -n "${lastInstallationConfig}" ]]; then
+    if reuseInstallAccounts "${3:-}"; then
         addClientsStatus=true
     fi
 
@@ -6740,13 +6746,7 @@ initSingBoxConfig() {
     elif [[ -n "${currentHost}" ]]; then
         sslDomain="${currentHost}"
     fi
-    if [[ -n "${currentUUID}" && -z "${lastInstallationConfig}" ]]; then
-        read -r -p "读取到上次用户配置，是否使用上次安装的配置 ？[y/n]:" historyUUIDStatus
-        if isYesInput "${historyUUIDStatus}"; then
-            addClientsStatus=true
-            echoContent green "\n ---> 使用成功"
-        fi
-    elif [[ -n "${currentUUID}" && -n "${lastInstallationConfig}" ]]; then
+    if reuseInstallAccounts "${3:-}"; then
         addClientsStatus=true
     fi
 
@@ -18279,6 +18279,21 @@ manageHysteria() {
     fi
 }
 
+# hysteriaSidecarAccountDiff → 旁挂的 6 换成 17 时名单会变的地方，一类一行（lost / gained / changed 加空格分隔的账号名），一致就什么都不打印。
+# 17 的账号取自 0 / 7；旧版允许 6 另用一份账号，不说一声就换，只在 6 上的人会连不上、别人多出 Hysteria2
+hysteriaSidecarAccountDiff() {
+    local file="${SINGBOX_FRAGMENT_DIR}/06_hysteria2_inbounds.json"
+    [[ -f "${file}" ]] || return 0
+    jq -rn --slurpfile old "${file}" --argjson cur "${currentClients:-[]}" '
+        def key: sub("-[^-]*$"; "");
+        ([$old[0].inbounds[0].users[]? | {((.name // "") | key): .password}] | add // {}) as $a
+        | ([$cur[]? | {((.email // "") | key): .id}] | add // {}) as $b
+        | (["lost"] + [$a | keys_unsorted[] | select($b[.] == null)]),
+          (["gained"] + [$b | keys_unsorted[] | select($a[.] == null)]),
+          (["changed"] + [$a | keys_unsorted[] | select($b[.] != null and $b[.] != $a[.])])
+        | select(length > 1) | join(" ")'
+}
+
 # xrayHysteriaInstall → Xray 机上装或重装 17：证书与订阅地址取自 0，账号从 0 / 7 映射，旁挂的 6 随之换掉。拼车开着也能装，成员由对账放进去
 xrayHysteriaInstall() {
     if [[ "${currentInstallProtocolType}" != *",0,"* ]]; then
@@ -18288,6 +18303,23 @@ xrayHysteriaInstall() {
     if ! xrayHysteriaSupported; then
         echoContent red " ---> $(t HY2_XRAY_TOO_OLD "$(xrayInstalledVersion)" "${HYSTERIA_XRAY_MIN_VERSION}")"
         exit 1
+    fi
+    local accountDiff kind names answer
+    accountDiff=$(hysteriaSidecarAccountDiff)
+    if [[ -n "${accountDiff}" ]]; then
+        echoContent yellow "\n$(t HY2_MIGRATE_ACCOUNTS_DIFFER)"
+        while read -r kind names; do
+            case "${kind}" in
+            lost) echoContent yellow "  - $(t HY2_MIGRATE_LOST "${names}")" ;;
+            gained) echoContent yellow "  - $(t HY2_MIGRATE_GAINED "${names}")" ;;
+            changed) echoContent yellow "  - $(t HY2_MIGRATE_CHANGED "${names}")" ;;
+            esac
+        done <<<"${accountDiff}"
+        read -r -p "$(t HY2_MIGRATE_CONFIRM)" answer
+        if ! isYesInput "${answer}"; then
+            echoContent yellow " ---> $(t HY2_MIGRATE_CANCELLED)"
+            exit 0
+        fi
     fi
     totalProgress=2
     domain=${currentHost}

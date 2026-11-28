@@ -386,8 +386,8 @@ assert_equals "204" "$(probeXhttpLink "${xhttpTlsLink}")" "关闭后：原来不
 # ============================================================================
 
 echo ""
-echo -e "${YELLOW}=== 菜单 6 → 1：旁挂 TUIC（沿用账号、端口回车、默认算法）===${NC}"
-s3Out=$(runMenu "6\n1\ny\n\n\n")
+echo -e "${YELLOW}=== 菜单 6 → 1：旁挂 TUIC（账号沿用、不问；端口回车、默认算法）===${NC}"
+s3Out=$(runMenu "6\n1\n\n\n")
 s3Rc=$?
 [[ ${s3Rc} -ne 0 ]] && tail -n 20 <<<"${s3Out}"
 assert_equals "0" "${s3Rc}" "装 TUIC 退出码 0"
@@ -417,8 +417,8 @@ realityPortsKeys() {
 }
 realityBefore=$(realityTargets)
 realityPortsKeysBefore=$(realityPortsKeys)
-# 账号沿用 · 12 端口沿用 · 不用本机域名 · 输目标 · 12 密钥沿用 · 7 端口沿用 · 7 沿用刚定的目标 · 7 密钥沿用
-r1Out=$(runMenu "5\ny\ny\nn\ndl.google.com:443\ny\ny\ny\ny\n")
+# 账号沿用不问 · 12 端口沿用 · 不用本机域名 · 输目标 · 12 密钥沿用 · 7 端口沿用 · 7 沿用刚定的目标 · 7 密钥沿用
+r1Out=$(runMenu "5\ny\nn\ndl.google.com:443\ny\ny\ny\ny\n")
 r1Rc=$?
 [[ ${r1Rc} -ne 0 ]] && tail -n 20 <<<"${r1Out}"
 assert_equals "0" "${r1Rc}" "菜单 5 换目标退出码 0"
@@ -433,8 +433,8 @@ xhttpLink=$(base64 -d "${WORK}/sub-default.txt" 2>/dev/null | grep -m1 'security
 assert_contains "${xhttpLink}" "sni=dl.google.com" "菜单 5：通用订阅里 XHTTP 的链接带上新目标"
 assert_equals "204" "$(probeXhttpLink "${xhttpLink}")" "菜单 5：按新目标的 XHTTP 链接经服务端访问外网"
 rm -f /etc/nginx/conf.d/reality_dest.conf && nginx -s reload
-# 账号沿用 · 12 端口沿用 · 不沿用 dl.google.com · 用本机域名 · 12 密钥沿用 · 7 端口沿用 · 用本机域名 · 7 密钥沿用
-r2Out=$(runMenu "5\ny\ny\nn\ny\ny\ny\ny\ny\n")
+# 账号沿用不问 · 12 端口沿用 · 不沿用 dl.google.com · 用本机域名 · 12 密钥沿用 · 7 端口沿用 · 用本机域名 · 7 密钥沿用
+r2Out=$(runMenu "5\ny\nn\ny\ny\ny\ny\ny\n")
 r2Rc=$?
 [[ ${r2Rc} -ne 0 ]] && tail -n 20 <<<"${r2Out}"
 assert_equals "0" "${r2Rc}" "菜单 5 换回本机域名退出码 0"
@@ -583,8 +583,8 @@ assert_equals "hysteria2 trojan tuic vless vless vless vmess" "${probedTypes}" "
 assert_contains "$(runMenu "4\n\n")" "as a native Xray inbound" "菜单 4：旧版旁挂的重装项写明会换成 Xray 原生"
 runMenu "4\n3\n1\n30000-30010\n" >/dev/null
 assert_equals "1 yes" "$(hopCount) $([[ -f "${sbHop}" ]] && echo yes || echo no)" "旁挂 6 的跳跃钩子挂在 sing-box 上"
-# 沿用账号 y、沿用 6 的端口 y、BBR、不混淆
-m4Out=$(runMenu "4\n1\ny\ny\n\n\n")
+# 账号沿用不问（旁挂的 6 与主协议同一份账号，也不出差异提示）、沿用 6 的端口 y、BBR、不混淆
+m4Out=$(runMenu "4\n1\ny\n\n\n")
 m4Rc=$?
 [[ ${m4Rc} -ne 0 ]] && tail -n 20 <<<"${m4Out}"
 assert_equals "0" "${m4Rc}" "4 → 1 换成 17 退出码 0"
@@ -796,8 +796,8 @@ sbRealityBefore=$(sbRealityTarget)
 sbRealityKeepBefore=$(sbRealityKeep)
 sbOthersBefore=$(sbOtherFragments)
 assert_equals "${DOMAIN_B}@127.0.0.1:31305" "${sbRealityBefore}" "sing-box 全装时 7 以本机域名为目标，握手拨回环上的伪装站"
-# 账号沿用 · 不用本机域名 · 输目标 · 密钥沿用 · 端口沿用（上次是本机域名，不问沿用目标）
-sbR1Out=$(runMenu "5\ny\nn\ndl.google.com:443\ny\ny\n")
+# 账号沿用不问 · 不用本机域名 · 输目标 · 密钥沿用 · 端口沿用（上次是本机域名，不问沿用目标）
+sbR1Out=$(runMenu "5\nn\ndl.google.com:443\ny\ny\n")
 sbR1Rc=$?
 [[ ${sbR1Rc} -ne 0 ]] && tail -n 20 <<<"${sbR1Out}"
 assert_equals "0" "${sbR1Rc}" "sing-box 菜单 5 换目标退出码 0"
@@ -815,8 +815,8 @@ assert_equals "dl.google.com" "$(jq -r --arg t "${sbRealityTag}" '.outbounds[] |
     "sing-box 菜单 5：订阅里 Reality 节点的 server_name 跟着换"
 assert_equals "204" "$(probeOutbound "${WORK}/sub-sb.json" "${sbRealityTag}")" "sing-box 菜单 5：换了目标的 Reality 节点真握手、访问外网"
 rm -f /etc/nginx/conf.d/reality_dest.conf && nginx -s reload
-# 账号沿用 · 不沿用 dl.google.com · 用本机域名 · 密钥沿用 · 端口沿用
-sbR2Out=$(runMenu "5\ny\nn\ny\ny\ny\n")
+# 账号沿用不问 · 不沿用 dl.google.com · 用本机域名 · 密钥沿用 · 端口沿用
+sbR2Out=$(runMenu "5\nn\ny\ny\ny\n")
 sbR2Rc=$?
 [[ ${sbR2Rc} -ne 0 ]] && tail -n 20 <<<"${sbR2Out}"
 assert_equals "0" "${sbR2Rc}" "sing-box 菜单 5 换回本机域名退出码 0"
