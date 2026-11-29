@@ -745,14 +745,14 @@ chain://ss2022@1.2.3.4:12345?key=BASE64_ENCODED_KEY&method=2022-blake3-aes-128-g
 **通过链接添加：3 → 6 → 1。** 支持这些格式：
 
 ```
-ss://...           (Shadowsocks)
-trojan://...       (Trojan)
-socks5://...       (SOCKS5，也接受 socks://)
+ss://...           (Shadowsocks，不支持带插件的)
+trojan://...       (Trojan：TLS 或 Reality，传输支持 TCP、WS、gRPC、HTTPUpgrade)
+socks5://...       (SOCKS5，也接受 socks://，带不带认证都行)
 vless://...        (VLESS：TLS、Reality 或不加密，传输支持 TCP、WS、gRPC、HTTPUpgrade)
 vmess://...        (VMess：TLS 或不加密，传输同上)
 ```
 
-出口由 sing-box 连接，sing-box 不支持的节点在粘贴时就会被拒绝并说明原因，比如 XHTTP 传输和 VLESS Encryption。对端是 Xray 26.9.9 及以上的 Reality 节点，本机的 sing-box 要 1.14.5 或更新才连得上（[原因](#更新回退与备份)），旧了先在菜单 16 升级。添加后用下面的测试确认。
+出口由 sing-box 连接，sing-box 不支持的节点在粘贴时就会被拒绝并说明原因，比如 XHTTP 传输、VLESS Encryption 和带插件（`plugin=`）的 Shadowsocks。服务器地址是 IPv6 的写成 `[地址]:端口`。对端是 Xray 26.9.9 及以上的 Reality 节点，本机的 sing-box 要 1.14.5 或更新才连得上（[原因](#更新回退与备份)），旧了先在菜单 16 升级。添加后用下面的测试确认。
 
 粘贴后脚本显示解析结果，确认后添加：
 

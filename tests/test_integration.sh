@@ -1189,7 +1189,7 @@ echo ""
 
 echo -e "${BLUE}[真机修复] 链式、安装路径、订阅${NC}"
 
-VPS_FN_NAMES="chainHopOutbounds chainRelayRouteJson chainExitSourceInject isValidRedirectUrl _linkBase64Decode _linkPercentDecode _linkQueryGet _linkRefuse _linkCheckEndpoint _linkTlsJson _linkTransportJson parseVlessLink _vmessField parseVmessLink isValidDomain isValidIP parseSSLink parseTrojanLink parseSOCKS5Link _chainTCPProbe cleanUp chainRefuseCoreSwitch singBoxFragmentsHaveInbounds configuredPorts portsTakenFor customUserEmail initRealityShortIds"
+VPS_FN_NAMES="chainHopOutbounds chainRelayRouteJson chainExitSourceInject isValidRedirectUrl _linkBase64Decode _linkPercentDecode _linkSplit _linkQueryGet _linkRefuse _linkCheckEndpoint _linkTlsJson _linkTransportJson parseVlessLink _vmessField parseVmessLink isValidDomain isValidIP parseSSLink parseTrojanLink parseSOCKS5Link _chainTCPProbe cleanUp chainRefuseCoreSwitch singBoxFragmentsHaveInbounds configuredPorts portsTakenFor customUserEmail initRealityShortIds"
 VPS_FNS=$(sed -n "$(for _f in ${VPS_FN_NAMES}; do printf '/^%s() {/,/^}/p\n' "${_f}"; done)" install.sh)
 assert_equals "$(wc -w <<<"${VPS_FN_NAMES}" | tr -d ' ')" "$(grep -c '^[a-zA-Z0-9_]*() {$' <<<"${VPS_FNS}")" "真机修复：每个函数都抽到了"
 # 订阅与 Reality 回落的渲染函数 heredoc 里有顶格的 }，按下一个函数的开头截取（同 installSubscribe 那段）
@@ -1310,13 +1310,41 @@ assert_equals "aes-128-gcm|pass" \
 # --- ss / trojan / socks5 链接的地址也过校验：它会进测试节点的 TCP 探测，带命令替换的地址曾被 bash -c 执行 ---
 _vpsBad=""
 for _l in 'parseSSLink ss://YWVzLTEyOC1nY206cGFzcw@$(id):443#n' 'parseSSLink ss://YWVzLTEyOC1nY206cGFzcw@x;id;:443#n' 'parseTrojanLink trojan://pw@$(id):443#n' \
-    'parseTrojanLink trojan://pw@a b:443#n' 'parseSOCKS5Link socks5://u:p@`id`:1080#n' 'parseSOCKS5Link socks5://[2001:db8::1]:1080#n' 'parseTrojanLink trojan://pw@192.0.2.5:70000#n'; do
+    'parseTrojanLink trojan://pw@a b:443#n' 'parseSOCKS5Link socks5://u:p@`id`:1080#n' 'parseSOCKS5Link socks5://[2001:db8::1:1080#n' 'parseTrojanLink trojan://pw@192.0.2.5:70000#n'; do
     _vpsBad+="$(run_vps "${_l%% *} '${_l#* }'" 2>/dev/null | jq -r '.server // empty' 2>/dev/null)|"
 done
-assert_equals "|||||||" "${_vpsBad}" "旧三种链接：地址带命令替换、分号、空格、被切坏的 IPv6，或端口越界，都不产出节点"
+assert_equals "|||||||" "${_vpsBad}" "旧三种链接：地址带命令替换、分号、空格、方括号没闭合，或端口越界，都不产出节点"
 assert_equals "192.0.2.5|443|example.com|1080" \
     "$(run_vps "parseTrojanLink 'trojan://pw@192.0.2.5:443?sni=a.example#n'; parseSOCKS5Link 'socks5://u:p@example.com:1080#n'" | jq -r '.server, .server_port' | paste -sd'|' -)" \
     "旧三种链接：正常的 IP 与域名照旧解析"
+
+EXT_UUID_EARLY=0f3c8a4e-1b2d-4c5e-8f90-123456789abc
+# --- 三种链接与 vless 共用一套拆分：IPv6、传输层、编码过的密码、base64 认证；sing-box 连不了的当场拒 ---
+assert_equals "2001:db8::1|8388|2001:db8::1|443|2001:db8::1|1080" \
+    "$(run_vps "parseSSLink 'ss://YWVzLTEyOC1nY206cGFzcw@[2001:db8::1]:8388#n'; parseTrojanLink 'trojan://pw@[2001:db8::1]:443#n'; parseSOCKS5Link 'socks5://[2001:db8::1]:1080#n'" | jq -r '.server, .server_port' | paste -sd'|' -)" \
+    "旧三种链接：方括号里的 IPv6 拆成地址与端口"
+assert_equals '{"type":"ws","path":"/ws","headers":{"Host":"cdn.example.com"}}|null|p@ss/w' \
+    "$(run_vps "parseTrojanLink 'trojan://p%40ss%2Fw@192.0.2.5:443?type=ws&path=%2Fws&host=cdn.example.com#n'" | jq -r '"\(.transport | tojson)|\(.tls.alpn | tojson)|\(.password)"')" \
+    "Trojan 链接：type=ws 带上传输层、不补含 h2 的 alpn，密码按百分号解码"
+assert_equals '["h2","http/1.1"]|null|a.example' \
+    "$(run_vps "parseTrojanLink 'trojan://pw@192.0.2.5:443/?xsni=evil.example&sni=a.example#n'" | jq -r '"\(.tls.alpn | tojson)|\(.transport | tojson)|\(.tls.server_name)"')" \
+    "Trojan 链接：裸 TCP 照旧带 h2,http/1.1；sni 按整个键名取，端口后的斜杠不碍事"
+assert_equals "user|pa:ss|u@x|p:w" \
+    "$(run_vps "parseSOCKS5Link 'socks://$(printf 'user:pa:ss' | base64 | tr -d '=\n')@192.0.2.5:1080#n'; parseSOCKS5Link 'socks5://u%40x:p%3Aw@192.0.2.5:1080#n'" | jq -r '.username, .password' | paste -sd'|' -)" \
+    "SOCKS5 链接：整段 base64 的认证与百分号编码的认证都解出来，不存成无认证"
+assert_equals "p@ss|example.com|中文 node" \
+    "$(run_vps "python3() { return 127; }; parseSSLink 'ss://$(printf 'aes-256-gcm:p@ss@example.com:443' | base64 | tr -d '\n')#%E4%B8%AD%E6%96%87%20node'" | jq -r '"\(.password)|\(.server)|\(.name)"')" \
+    "SS 链接：旧式整段 base64 按最后一个 @ 切；名字不靠 python3 也解得开"
+assert_equals "ok[1A[2Kfake|ax1b[2Kb|plain" \
+    "$(run_vps "parseVlessLink 'vless://${EXT_UUID_EARLY}@192.0.2.5:443?security=tls#ok%1B%5B1A%1B%5B2Kfake'; parseTrojanLink 'trojan://pw@192.0.2.5:443#a%5Cx1b%5B2Kb'; parseVmessLink 'vmess://$(printf '{"ps":"pl\\u001bain","add":"192.0.2.5","port":443,"id":"%s"}' "${EXT_UUID_EARLY}" | base64 | tr -d '\n')'" | jq -r '.name' | paste -sd'|' -)" \
+    "链接里的节点名：ESC 等控制字符与反斜杠去掉，不能拿光标控制序列盖掉屏幕上的服务器地址"
+_vpsRefused=""
+for _l in 'parseTrojanLink trojan://pw@192.0.2.5:443?type=xhttp#n' 'parseTrojanLink trojan://pw@192.0.2.5:443?security=none#n' \
+    'parseSSLink ss://YWVzLTEyOC1nY206cGFzcw@192.0.2.5:8388/?plugin=obfs-local%3Bobfs%3Dhttp#n'; do
+    _vpsRefused+="$(run_vps "${_l%% *} '${_l#* }'" 2>&1 | sed 's/\x1b\[[0-9;]*m//g' | grep -o '用不了：[a-zA-Z]* = [a-z-]*\|"server"' | paste -sd',' -)|"
+done
+assert_equals "用不了：type = xhttp|用不了：security = none|用不了：plugin = obfs-local|" "${_vpsRefused}" \
+    "旧三种链接：sing-box 没有的传输、不带 TLS 的 Trojan、带插件的 SS 都拒绝并说出是哪一项，不产出节点"
 _vpsMark="${MOCK_ROOT}/vps_probe_mark"
 rm -f "${_vpsMark}"
 run_vps "command() { [[ \"\$2\" == nc ]] && return 1; builtin command \"\$@\"; }; _chainTCPProbe 'x;touch ${_vpsMark};' 9 1" >/dev/null 2>&1
@@ -4336,6 +4364,28 @@ ca_ext_nodes() {
 ca_ext_nodes
 _out=$(run_ca 'generateExternalOutboundConfig n2 x; echo "rc=$?"' 2>&1)
 assert_contains "${_out}" "删除后重新添加" "外部节点（旧版写坏的节点）：生成出站时拦下并说清楚怎么办"
+jq -cn '{nodes: [{id: "n1", name: "tws", type: "trojan", server: "192.0.2.20", server_port: 443, password: "p",
+    tls: {enabled: true, server_name: "a.example"}, transport: {type: "ws", path: "/ws"}}]}' >"${CA_ROOT}/sing-box/conf/external_node_info.json"
+assert_equals '{"type":"ws","path":"/ws"}|a.example|x' "$(run_ca 'generateExternalOutboundConfig n1 x' | jq -r '"\(.transport | tojson)|\(.tls.server_name)|\(.tag)"')" \
+    "外部节点（Trojan 带传输层）：出站带上 transport，不然握手对不上"
+
+# --- 外部节点库写不进去：不报已添加、不报已删除；删除与测试的序号只收正整数 ---
+ca_ext_nodes
+_caNodes=$(cat "${CA_ROOT}/sing-box/conf/external_node_info.json")
+_caAddFns=$(sed -n '/^addExternalNodeToFile() {/,/^}/p; /^addExternalNodeByLink() {/,/^}/p; /^generateNodeId() {/,/^}/p; /^_linkSplit() {/,/^}/p; /^_linkPercentDecode() {/,/^}/p; /^_linkBase64Decode() {/,/^}/p; /^_linkQueryGet() {/,/^}/p; /^parseSOCKS5Link() {/,/^}/p' install.sh)
+_out=$(printf 'socks5://192.0.2.9:1080#new\ny\n' | run_ca "${_caAddFns}"$'\n''addExternalNodeByLink; echo rc=$?' 2>&1)
+assert_equals "rc=0|good,old,new" "$(grep -o 'rc=[0-9]' <<<"${_out}")|$(jq -r '[.nodes[].name] | join(",")' "${CA_ROOT}/sing-box/conf/external_node_info.json")" "链接添加外部节点：写进节点库"
+: >"${CA_ROOT}/sing-box/conf/external_node_info.json"
+_out=$(printf 'socks5://192.0.2.9:1080#new\ny\n' | run_ca "${_caAddFns}"$'\n''addExternalNodeByLink; echo rc=$?' 2>&1)
+assert_equals "rc=1||0" "$(grep -o 'rc=[0-9]' <<<"${_out}")|$(grep -o '节点已添加' <<<"${_out}")|$(wc -c <"${CA_ROOT}/sing-box/conf/external_node_info.json" | tr -d ' ')" \
+    "链接添加外部节点（节点库读不懂）：返回 1、不报添加成功，也不把空文件当成写好了"
+printf '%s\n' "${_caNodes}" >"${CA_ROOT}/sing-box/conf/external_node_info.json"
+_out=$(printf -- '-1\ny\n' | run_ca "${_caDel}" 2>&1)
+assert_equals "rc=1|good,old" "$(grep -o 'rc=[0-9]' <<<"${_out}")|$(jq -r '[.nodes[].name] | join(",")' "${CA_ROOT}/sing-box/conf/external_node_info.json")" \
+    "删外部节点（序号 -1）：拒绝，不去删倒数第一个"
+printf '%s\n' "${_caNodes}" >"${CA_ROOT}/sing-box/conf/external_node_info.json"
+_out=$(printf -- '-1\n' | run_ca 'listExternalNodes() { :; }; getExternalNodeCount() { echo 2; }; _chainTCPProbe() { echo PROBED; }; testExternalNodeConnection; echo rc=$?' 2>&1)
+assert_equals "rc=1|" "$(grep -o 'rc=[0-9]' <<<"${_out}")|$(grep PROBED <<<"${_out}")" "外部节点测试（序号 -1）：拒绝，不去探测倒数第一个"
 
 # --- 旧版入口状态（单链路、多跳、外部节点唯一出口）转成只有一条出口的入口：出口叫 chain_1，默认出口与账号映射照搬 ---
 # ca_migrate_entry OLD_STATE [OLD_FRAGMENT] → 以 OLD_STATE 为旧状态跑一次迁移，输出留在 _out，末行是「rc=返回值|是否真转了」

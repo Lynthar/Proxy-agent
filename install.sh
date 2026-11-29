@@ -14396,47 +14396,17 @@ getExternalNodeCount() {
     jq -r '.nodes | length' "${EXTERNAL_NODE_FILE}" 2>/dev/null || echo "0"
 }
 
-# 添加外部节点到配置文件
-# 原子写入: mktemp + jq 返回码检查 + 结果 JSON 语法验证 + 原子 rename
-# 失败时保留原文件不变并返回 1
+# addExternalNodeToFile NODE_JSON → 往外部节点库加一个节点；写不成返回 1，原文件不动
 addExternalNodeToFile() {
-    local nodeJson="$1"
     initExternalNodeFile || return 1
-
-    local tempFile
-    tempFile=$(mktemp "${EXTERNAL_NODE_FILE}.XXXXXX") || return 1
-    if ! jq --argjson node "${nodeJson}" '.nodes += [$node]' "${EXTERNAL_NODE_FILE}" > "${tempFile}" 2>/dev/null; then
-        rm -f "${tempFile}"
-        echoContent red " ---> $(t CHAIN_INFO_WRITE_FAIL "${EXTERNAL_NODE_FILE}")"
-        return 1
-    fi
-    if ! jq -e . "${tempFile}" >/dev/null 2>&1; then
-        rm -f "${tempFile}"
-        echoContent red " ---> $(t CHAIN_INFO_WRITE_FAIL "${EXTERNAL_NODE_FILE}")"
-        return 1
-    fi
-    mv "${tempFile}" "${EXTERNAL_NODE_FILE}" || return 1
+    chainFileModify "${EXTERNAL_NODE_FILE}" '.nodes += [$node]' --argjson node "$1" || return 1
     chmod 600 "${EXTERNAL_NODE_FILE}"
 }
 
-# 删除外部节点（与 addExternalNodeToFile 同样的原子保障）
+# removeExternalNodeFromFile ID → 从外部节点库删掉这个节点；写不成返回 1，原文件不动
 removeExternalNodeFromFile() {
-    local nodeId="$1"
     initExternalNodeFile || return 1
-
-    local tempFile
-    tempFile=$(mktemp "${EXTERNAL_NODE_FILE}.XXXXXX") || return 1
-    if ! jq --arg id "${nodeId}" '.nodes = [.nodes[] | select(.id != $id)]' "${EXTERNAL_NODE_FILE}" > "${tempFile}" 2>/dev/null; then
-        rm -f "${tempFile}"
-        echoContent red " ---> $(t CHAIN_INFO_WRITE_FAIL "${EXTERNAL_NODE_FILE}")"
-        return 1
-    fi
-    if ! jq -e . "${tempFile}" >/dev/null 2>&1; then
-        rm -f "${tempFile}"
-        echoContent red " ---> $(t CHAIN_INFO_WRITE_FAIL "${EXTERNAL_NODE_FILE}")"
-        return 1
-    fi
-    mv "${tempFile}" "${EXTERNAL_NODE_FILE}" || return 1
+    chainFileModify "${EXTERNAL_NODE_FILE}" '.nodes = [.nodes[] | select(.id != $id)]' --arg id "$1" || return 1
     chmod 600 "${EXTERNAL_NODE_FILE}"
 }
 
@@ -14527,7 +14497,7 @@ addExternalNodeSS() {
         '{id: $id, name: $name, type: "shadowsocks", server: $server, server_port: $server_port, method: $method, password: $password, enabled: true, created_at: $created_at}')
 
     # 添加到配置文件
-    addExternalNodeToFile "${nodeJson}"
+    addExternalNodeToFile "${nodeJson}" || return 1
 
     echoContent green "\n ---> $(t EXT_NODE_ADDED): ${nodeName}"
     echoContent yellow " ---> ID: ${nodeId}"
@@ -14594,7 +14564,7 @@ addExternalNodeSOCKS() {
     fi
 
     # 添加到配置文件
-    addExternalNodeToFile "${nodeJson}"
+    addExternalNodeToFile "${nodeJson}" || return 1
 
     echoContent green "\n ---> $(t EXT_NODE_ADDED): ${nodeName}"
     echoContent yellow " ---> ID: ${nodeId}"
@@ -14668,7 +14638,7 @@ addExternalNodeTrojan() {
         '{id: $id, name: $name, type: "trojan", server: $server, server_port: $server_port, password: $password, tls: {enabled: true, server_name: $sni, insecure: $insecure, alpn: ["h2", "http/1.1"]}, enabled: true, created_at: $created_at}')
 
     # 添加到配置文件
-    addExternalNodeToFile "${nodeJson}"
+    addExternalNodeToFile "${nodeJson}" || return 1
 
     echoContent green "\n ---> $(t EXT_NODE_ADDED): ${nodeName}"
     echoContent yellow " ---> ID: ${nodeId}"
@@ -14691,226 +14661,143 @@ _linkBase64Decode() {
     printf '%s' "${s}" | base64 -d 2>/dev/null
 }
 
-# _linkPercentDecode S → 百分号解码。带反斜杠的原样返回：%b 会把它当转义，链接内容不可信
+# _linkPercentDecode S → 百分号解码，只换 %HH。带反斜杠的原样返回：%b 会把它当转义，链接内容不可信
 _linkPercentDecode() {
     if [[ "$1" != *\\* ]]; then
-        printf '%b' "${1//%/\\x}"
+        printf '%b' "$(printf '%s' "$1" | sed 's/%\([0-9A-Fa-f][0-9A-Fa-f]\)/\\x\1/g')"
     else
         printf '%s' "$1"
     fi
 }
 
-# 解析 SS 链接
-parseSSLink() {
-    local link="$1"
-
-    # 移除 ss:// 前缀
-    link="${link#ss://}"
-
-    # 分离名称 (# 后面的部分)
-    local name=""
-    if [[ "${link}" == *"#"* ]]; then
-        name=$(echo "${link}" | sed 's/.*#//' | python3 -c "import sys, urllib.parse; print(urllib.parse.unquote(sys.stdin.read().strip()))" 2>/dev/null || echo "${link##*#}")
-        link="${link%%#*}"
+# _linkSplit REST → 去掉协议头的链接拆进 linkName（已解码）、linkQuery、linkUser、linkHost、linkPort，调用方先把这五个声明成 local。
+# userinfo 按最后一个 @ 切：密码里可以有 @，地址里不会有。IPv6 认方括号；不带括号的按最后一个冒号切出端口。
+# 名字去掉控制字符与反斜杠：它会被 echo -e 打到屏幕上，带光标控制序列的名字能盖掉上面显示的服务器地址
+_linkSplit() {
+    local rest=$1 hostPort
+    linkName=
+    linkQuery=
+    linkUser=
+    if [[ "${rest}" == *"#"* ]]; then
+        linkName=$(_linkPercentDecode "${rest#*#}" | tr -d '[:cntrl:]\\')
+        rest=${rest%%#*}
     fi
-
-    # 分离服务器和端口
-    local serverPart=""
-    local userInfo=""
-
-    if [[ "${link}" == *"@"* ]]; then
-        userInfo="${link%%@*}"
-        serverPart="${link#*@}"
+    if [[ "${rest}" == *"?"* ]]; then
+        linkQuery=${rest#*\?}
+        rest=${rest%%\?*}
+    fi
+    hostPort=${rest}
+    if [[ "${rest}" == *"@"* ]]; then
+        linkUser=${rest%@*}
+        hostPort=${rest##*@}
+    fi
+    hostPort=${hostPort%%/*}
+    linkPort=${hostPort##*:}
+    if [[ "${hostPort}" == \[*\]:* ]]; then
+        linkHost=${hostPort%%]*}
+        linkHost=${linkHost#\[}
     else
-        # 整个是 base64 编码的（兼容 url-safe / standard 两种字母表）
-        local decoded
-        decoded=$(_linkBase64Decode "${link}")
-        if [[ -n "${decoded}" && "${decoded}" == *"@"* ]]; then
-            userInfo="${decoded%%@*}"
-            serverPart="${decoded#*@}"
+        linkHost=${hostPort%:*}
+    fi
+}
+
+# parseSSLink LINK → 节点 JSON。认三种写法：SIP002（base64 的 method:password）、SIP022（百分号编码的明文）、旧式整段 base64。
+# 带 plugin 的拒绝：丢掉插件存下来的节点连不上
+parseSSLink() {
+    local rest=${1#ss://} head decoded user="" method password plugin
+    local linkName linkQuery linkUser linkHost linkPort
+    head=${rest%%[#?]*}
+    if [[ "${head}" != *"@"* ]]; then
+        decoded=$(_linkBase64Decode "${head}" | tr -d '\0')
+        [[ "${decoded}" == *"@"* ]] || return 1
+        user=${decoded%@*}
+        rest="@${decoded##*@}${rest#"${head}"}"
+    fi
+    _linkSplit "${rest}"
+    if [[ -z "${user}" ]]; then
+        # base64 字母表里没有 : 和 %，带这两个字符的是 SIP022 的明文；当 base64 解会得到乱码，或把 %2F 原样留在密码里
+        if [[ "${linkUser}" == *":"* || "${linkUser}" == *"%"* ]]; then
+            user=$(_linkPercentDecode "${linkUser}")
         else
-            echo ""
-            return 1
+            user=$(_linkBase64Decode "${linkUser}" | tr -d '\0')
         fi
     fi
-
-    # 解析 userInfo (可能是 base64 编码的 method:password)
-    local method=""
-    local password=""
-
-    # SIP022（2022-blake3-*）的 userinfo 不做 base64，是百分号编码的 method:password；base64 字母表里没有 : 和 %，
-    # 带这两个字符的先按明文解码，不然 base64 解出乱码，或者 %2F 原样进了密码，认证必然失败
-    local decodedUser
-    if [[ "${userInfo}" == *":"* || "${userInfo}" == *"%"* ]]; then
-        decodedUser=$(_linkPercentDecode "${userInfo}")
-    else
-        decodedUser=$(_linkBase64Decode "${userInfo}")
-    fi
-    if [[ -n "${decodedUser}" && "${decodedUser}" == *":"* ]]; then
-        method="${decodedUser%%:*}"
-        password="${decodedUser#*:}"
-    else
-        echo ""
+    [[ "${user}" == *":"* && -n "${user%%:*}" ]] || return 1
+    method=${user%%:*}
+    password=${user#*:}
+    _linkCheckEndpoint "${linkHost}" "${linkPort}" || return 1
+    plugin=$(_linkQueryGet "${linkQuery}" plugin)
+    if [[ -n "${plugin}" ]]; then
+        _linkRefuse plugin "${plugin%%;*}"
         return 1
     fi
-
-    # 分离服务器和端口（处理可能的查询参数）
-    serverPart="${serverPart%%\?*}"
-    serverPart="${serverPart%%/*}"
-
-    local server="${serverPart%%:*}"
-    local port="${serverPart##*:}"
-
-    if [[ -z "${server}" || -z "${port}" || -z "${method}" ]] || ! [[ "${port}" =~ ^[0-9]+$ ]]; then
-        echo ""
-        return 1
-    fi
-    _linkCheckEndpoint "${server}" "${port}" || return 1
-
-    # 如果没有名称，使用服务器地址
-    if [[ -z "${name}" ]]; then
-        name="SS-${server}"
-    fi
-
-    # 输出 JSON
-    jq -n \
-        --arg name "${name}" \
-        --arg server "${server}" \
-        --argjson server_port "${port}" \
-        --arg method "${method}" \
-        --arg password "${password}" \
+    jq -n --arg name "${linkName:-SS-${linkHost}}" --arg server "${linkHost}" --argjson server_port "${linkPort}" \
+        --arg method "${method}" --arg password "${password}" \
         '{name: $name, type: "shadowsocks", server: $server, server_port: $server_port, method: $method, password: $password}'
 }
 
-# 解析 Trojan 链接
+# parseTrojanLink LINK → 节点 JSON，同 parseVlessLink。裸 TCP 没写 alpn 时用 h2,http/1.1；
+# 带传输层的不补：ws 与 httpupgrade 协商成 h2 就连不上
 parseTrojanLink() {
-    local link="$1"
-
-    # 移除 trojan:// 前缀
-    link="${link#trojan://}"
-
-    # 分离名称
-    local name=""
-    if [[ "${link}" == *"#"* ]]; then
-        name=$(echo "${link}" | sed 's/.*#//' | python3 -c "import sys, urllib.parse; print(urllib.parse.unquote(sys.stdin.read().strip()))" 2>/dev/null || echo "${link##*#}")
-        link="${link%%#*}"
-    fi
-
-    # 分离参数
-    local params=""
-    if [[ "${link}" == *"?"* ]]; then
-        params="${link#*\?}"
-        link="${link%%\?*}"
-    fi
-
-    # 解析密码和服务器
-    local password="${link%%@*}"
-    local serverPart="${link#*@}"
-
-    local server="${serverPart%%:*}"
-    local port="${serverPart##*:}"
-
-    # 解析参数
-    local sni="${server}"
-    local insecure="false"
-
-    if [[ -n "${params}" ]]; then
-        # 解析 sni/peer/host
-        # 用纯 bash 参数展开提取，避免 grep -oP（Alpine/BusyBox grep 不支持 -P/\K，
-        # 会让 sni 解析失败、server_name 变空）。与本仓库别处（如 parseChainCode）一致。
-        if [[ "${params}" == *"sni="* ]]; then
-            sni="${params#*sni=}"
-            sni="${sni%%&*}"
-        elif [[ "${params}" == *"peer="* ]]; then
-            sni="${params#*peer=}"
-            sni="${sni%%&*}"
-        fi
-
-        # 解析 allowInsecure
-        if [[ "${params}" == *"allowInsecure=1"* || "${params}" == *"allowInsecure=true"* ]]; then
-            insecure="true"
-        fi
-    fi
-
-    if [[ -z "${server}" || -z "${port}" || -z "${password}" ]] || ! [[ "${port}" =~ ^[0-9]+$ ]]; then
-        echo ""
+    local linkName linkQuery linkUser linkHost linkPort
+    local password security headerType hostHeader insecure=false sni alpn type tls transport value
+    _linkSplit "${1#trojan://}"
+    password=$(_linkPercentDecode "${linkUser}")
+    [[ -n "${password}" ]] || return 1
+    _linkCheckEndpoint "${linkHost}" "${linkPort}" || return 1
+    security=$(_linkQueryGet "${linkQuery}" security)
+    if [[ "${security}" == "none" ]]; then
+        _linkRefuse security "${security}"
         return 1
     fi
-    _linkCheckEndpoint "${server}" "${port}" || return 1
-
-    if [[ -z "${name}" ]]; then
-        name="Trojan-${server}"
+    headerType=$(_linkQueryGet "${linkQuery}" headerType)
+    if [[ -n "${headerType}" && "${headerType}" != "none" ]]; then
+        _linkRefuse headerType "${headerType}"
+        return 1
     fi
+    hostHeader=$(_linkQueryGet "${linkQuery}" host)
+    for value in "$(_linkQueryGet "${linkQuery}" allowInsecure)" "$(_linkQueryGet "${linkQuery}" insecure)"; do
+        [[ "${value}" == "1" || "${value}" == "true" ]] && insecure=true
+    done
+    sni=$(_linkQueryGet "${linkQuery}" sni)
+    sni=${sni:-$(_linkQueryGet "${linkQuery}" peer)}
+    type=$(_linkQueryGet "${linkQuery}" type)
+    alpn=$(_linkQueryGet "${linkQuery}" alpn)
+    case "${type}" in
+    "" | tcp | raw) alpn=${alpn:-h2,http/1.1} ;;
+    esac
+    tls=$(_linkTlsJson "${security:-tls}" "${sni:-${hostHeader:-${linkHost}}}" "$(_linkQueryGet "${linkQuery}" fp)" "${alpn}" "${insecure}" \
+        "$(_linkQueryGet "${linkQuery}" pbk)" "$(_linkQueryGet "${linkQuery}" sid)") || return 1
+    transport=$(_linkTransportJson "${type}" "$(_linkQueryGet "${linkQuery}" path)" "${hostHeader}" "$(_linkQueryGet "${linkQuery}" serviceName)") || return 1
 
-    jq -n \
-        --arg name "${name}" \
-        --arg server "${server}" \
-        --argjson server_port "${port}" \
-        --arg password "${password}" \
-        --arg sni "${sni}" \
-        --argjson insecure "${insecure}" \
-        '{name: $name, type: "trojan", server: $server, server_port: $server_port, password: $password, tls: {enabled: true, server_name: $sni, insecure: $insecure, alpn: ["h2", "http/1.1"]}}'
+    jq -n --arg name "${linkName:-Trojan-${linkHost}}" --arg server "${linkHost}" --argjson port "${linkPort}" --arg password "${password}" \
+        --argjson tls "${tls}" --argjson transport "${transport}" '
+        {name: $name, type: "trojan", server: $server, server_port: $port, password: $password, tls: $tls}
+        + (if $transport == null then {} else {transport: $transport} end)'
 }
 
-# 解析 SOCKS5 链接
+# parseSOCKS5Link LINK → 节点 JSON。认证写成 user:pass，或整段 base64 的 user:pass；只有用户名的按空密码存
 parseSOCKS5Link() {
-    local link="$1"
-
-    # 移除 socks5:// 或 socks:// 前缀
-    link="${link#socks5://}"
-    link="${link#socks://}"
-
-    # 分离名称
-    local name=""
-    if [[ "${link}" == *"#"* ]]; then
-        name=$(echo "${link}" | sed 's/.*#//' | python3 -c "import sys, urllib.parse; print(urllib.parse.unquote(sys.stdin.read().strip()))" 2>/dev/null || echo "${link##*#}")
-        link="${link%%#*}"
-    fi
-
-    local username=""
-    local password=""
-    local serverPart=""
-
-    if [[ "${link}" == *"@"* ]]; then
-        local userInfo="${link%%@*}"
-        serverPart="${link#*@}"
-
-        if [[ "${userInfo}" == *":"* ]]; then
-            username="${userInfo%%:*}"
-            password="${userInfo#*:}"
+    local rest=${1#socks5://} username="" password="" decoded
+    local linkName linkQuery linkUser linkHost linkPort
+    _linkSplit "${rest#socks://}"
+    _linkCheckEndpoint "${linkHost}" "${linkPort}" || return 1
+    if [[ "${linkUser}" == *":"* ]]; then
+        username=$(_linkPercentDecode "${linkUser%%:*}")
+        password=$(_linkPercentDecode "${linkUser#*:}")
+    elif [[ -n "${linkUser}" ]]; then
+        decoded=$(_linkBase64Decode "${linkUser}" | tr -d '\0')
+        if [[ "${decoded}" == *":"* && "${decoded}" != *[![:print:]]* ]]; then
+            username=${decoded%%:*}
+            password=${decoded#*:}
+        else
+            username=$(_linkPercentDecode "${linkUser}")
         fi
-    else
-        serverPart="${link}"
     fi
-
-    local server="${serverPart%%:*}"
-    local port="${serverPart##*:}"
-
-    if [[ -z "${server}" || -z "${port}" ]] || ! [[ "${port}" =~ ^[0-9]+$ ]]; then
-        echo ""
-        return 1
-    fi
-    _linkCheckEndpoint "${server}" "${port}" || return 1
-
-    if [[ -z "${name}" ]]; then
-        name="SOCKS5-${server}"
-    fi
-
-    if [[ -n "${username}" ]]; then
-        jq -n \
-            --arg name "${name}" \
-            --arg server "${server}" \
-            --argjson server_port "${port}" \
-            --arg username "${username}" \
-            --arg password "${password}" \
-            '{name: $name, type: "socks", server: $server, server_port: $server_port, version: "5", username: $username, password: $password}'
-    else
-        jq -n \
-            --arg name "${name}" \
-            --arg server "${server}" \
-            --argjson server_port "${port}" \
-            '{name: $name, type: "socks", server: $server, server_port: $server_port, version: "5"}'
-    fi
+    jq -n --arg name "${linkName:-SOCKS5-${linkHost}}" --arg server "${linkHost}" --argjson server_port "${linkPort}" \
+        --arg username "${username}" --arg password "${password}" '
+        {name: $name, type: "socks", server: $server, server_port: $server_port, version: "5"}
+        + (if $username == "" then {} else {username: $username, password: $password} end)'
 }
 
 # _linkQueryGet QUERY KEY → 按整个键名取查询参数并解码，没有就打印空串
@@ -14992,25 +14879,9 @@ _linkTransportJson() {
 
 # parseVlessLink LINK → 节点 JSON，字段形状就是 sing-box 出站。sing-box 连不了的节点在这里拒，留到合并时整个 sing-box 都起不来
 parseVlessLink() {
-    local link=${1#vless://} name= query= uuid hostPort host port
-    if [[ "${link}" == *"#"* ]]; then
-        name=$(_linkPercentDecode "${link##*#}")
-        link=${link%%#*}
-    fi
-    if [[ "${link}" == *"?"* ]]; then
-        query=${link#*\?}
-        link=${link%%\?*}
-    fi
-    uuid=${link%%@*}
-    hostPort=${link#*@}
-    hostPort=${hostPort%/}
-    if [[ "${hostPort}" == \[* ]]; then
-        host=${hostPort%%]*}
-        host=${host#\[}
-    else
-        host=${hostPort%%:*}
-    fi
-    port=${hostPort##*:}
+    local linkName linkQuery linkUser linkHost linkPort
+    _linkSplit "${1#vless://}"
+    local name=${linkName} query=${linkQuery} uuid=${linkUser} host=${linkHost} port=${linkPort}
     if [[ ! "${uuid}" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; then
         _linkRefuse uuid "${uuid}"
         return 1
@@ -15064,7 +14935,7 @@ parseVmessLink() {
     fi
 
     local name host port uuid alterId security headerType hostHeader insecure=false tls transport value
-    name=$(_vmessField "${json}" ps)
+    name=$(_vmessField "${json}" ps | tr -d '[:cntrl:]\\')
     host=$(_vmessField "${json}" add)
     port=$(_vmessField "${json}" port)
     uuid=$(_vmessField "${json}" id)
@@ -15179,7 +15050,7 @@ addExternalNodeByLink() {
     nodeId=$(generateNodeId)
     nodeJson=$(echo "${nodeJson}" | jq --arg id "${nodeId}" --arg time "$(date -Iseconds)" '. + {id: $id, enabled: true, created_at: $time}')
 
-    addExternalNodeToFile "${nodeJson}"
+    addExternalNodeToFile "${nodeJson}" || return 1
 
     local nodeName
     nodeName=$(echo "${nodeJson}" | jq -r '.name')
@@ -15256,6 +15127,10 @@ deleteExternalNode() {
     if [[ -z "${selectIndex}" || "${selectIndex}" == "0" ]]; then
         return
     fi
+    if [[ ! "${selectIndex}" =~ ^[1-9][0-9]*$ ]]; then
+        echoContent red " ---> $(t EXT_INVALID_SELECTION)"
+        return 1
+    fi
 
     # 获取节点ID
     local nodeId
@@ -15282,7 +15157,7 @@ deleteExternalNode() {
         return
     fi
 
-    removeExternalNodeFromFile "${nodeId}"
+    removeExternalNodeFromFile "${nodeId}" || return 1
     echoContent green " ---> $(t EXT_NODE_DELETED): ${nodeName}"
 }
 
@@ -15383,6 +15258,7 @@ generateExternalOutboundConfig() {
                 --argjson port "${port}" \
                 --arg password "${password}" \
                 --argjson tls "${tlsConfig}" \
+                --argjson transport "$(jq -c '.transport // null' <<<"${node}")" \
                 '{
                     type: "trojan",
                     tag: $tag,
@@ -15390,7 +15266,7 @@ generateExternalOutboundConfig() {
                     server_port: $port,
                     password: $password,
                     tls: $tls
-                }'
+                } + (if $transport == null then {} else {transport: $transport} end)'
             ;;
         "vless" | "vmess")
             # 节点是按 sing-box 出站的形状存的，这里只挑出站字段：id、name、enabled 这些 sing-box 不认，合并会失败
@@ -15416,6 +15292,10 @@ testExternalNodeConnection() {
 
     if [[ -z "${selectIndex}" || "${selectIndex}" == "0" ]]; then
         return
+    fi
+    if [[ ! "${selectIndex}" =~ ^[1-9][0-9]*$ ]]; then
+        echoContent red " ---> $(t EXT_INVALID_SELECTION)"
+        return 1
     fi
 
     local node
