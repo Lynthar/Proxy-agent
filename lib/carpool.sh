@@ -220,7 +220,6 @@ carpoolValidateMembers() {
                         if ($v.protocols | type) != "array" or ($v.protocols | length) == 0 or ($v.protocols | all(type == "number" and . == floor) | not) then "BAD_PROTOCOLS\t\($name)"
                         else
                           ( $v.protocols[] | select(. as $p | $allowed | index($p) | not) | "PROTOCOL_UNSUPPORTED\t\($name)\t\(.)" ),
-                          ( $v.protocols[] | select(. as $p | ($allowed | index($p)) != null and ($installed | index($p)) == null) | "PROTOCOL_NOT_INSTALLED\t\($name)\t\(.)" ),
                           ( [0, 7][] | select(. as $p | ($installed | index($p)) != null and ($v.protocols | index($p)) == null) | "PROTOCOL_REQUIRED\t\($name)\t\(.)" )
                         end
                       else empty end ),
@@ -264,7 +263,6 @@ carpoolValidateMembers() {
             BAD_EXPIRE) t CARPOOL_ERR_BAD_EXPIRE "${a}" ;;
             BAD_PROTOCOLS) t CARPOOL_ERR_BAD_PROTOCOLS "${a}" ;;
             PROTOCOL_UNSUPPORTED) t CARPOOL_ERR_PROTOCOL_UNSUPPORTED "${a}" "${b}" ;;
-            PROTOCOL_NOT_INSTALLED) t CARPOOL_ERR_PROTOCOL_NOT_INSTALLED "${a}" "${b}" ;;
             PROTOCOL_REQUIRED) t CARPOOL_ERR_PROTOCOL_REQUIRED "${a}" "${b}" ;;
             BAD_UUID) t CARPOOL_ERR_BAD_UUID "${a}" ;;
             UUID_TAKEN) t CARPOOL_ERR_UUID_TAKEN "${a}" ;;
@@ -274,6 +272,14 @@ carpoolValidateMembers() {
         echo
     done <<<"${raw}"
     [[ -z "${failed}" ]]
+}
+
+# carpoolPendingProtocols FILE INSTALLED → 成员的 protocols 里点了名、本机还没装的协议，一行一个「成员名<TAB>协议 ID」。
+# 这样写合法：和 "all" 一样到对账时才按已装的解析，装上之后那个成员才用得上。当成错的话，卸掉一个协议整份文件就校验不过
+carpoolPendingProtocols() {
+    jq -r --argjson installed "$(carpoolInstalledProtocolsJson "$2")" '
+      (.members // {}) | to_entries[] | .key as $name | .value.protocols
+      | select(type == "array") | .[] | select(. as $p | $installed | index($p) | not) | "\($name)\t\(.)"' "$1" 2>/dev/null
 }
 
 # carpoolNormalizeMembers FILE → 默认值填好、配额换成字节的 JSON；先过校验再调。protocols 省略即 "all"，原样保留到对账时再按已装解析：

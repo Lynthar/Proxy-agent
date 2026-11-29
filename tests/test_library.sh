@@ -20,6 +20,8 @@ for cmd in curl wget uname find systemctl id; do
     ln -s command "$WORK/blocked/$cmd"
 done
 export LIBRARY_TEST_CALLS="$WORK/calls"
+# 下一行起 PATH 上的 find 是桩，deployed 查残留要用真的
+REAL_FIND="$(command -v find)"
 export PATH="$WORK/blocked:$PATH"
 
 for arg in '' doctor --dry-run RenewTLS; do
@@ -33,6 +35,7 @@ source "$1" "$2"
 [[ "$(umask)" == 0077 ]]
 [[ "$currentClients" == preserved ]]
 [[ "$XRAY_CONF_DIR" == "$PROXY_AGENT_DIR/xray/conf" ]]
+[[ "$_SCRIPT_OWN_LIB" == 1 && -z "${_LIB_DIR:-}" ]]
 declare -F initXrayConfig initSingBoxConfig initVar >/dev/null
 initVar
 [[ -z "$currentClients" ]]
@@ -111,7 +114,7 @@ chmod 755 "$WORK/served/curl"
 # deployed DIR → DIR 里的 lib/、shell/lang/、VERSION 与这棵树逐个相同，没有落地用的中间文件
 deployed() {
     diff -r "$ROOT/lib" "$1/lib" >/dev/null && diff -r "$ROOT/shell/lang" "$1/shell/lang" >/dev/null && cmp -s "$ROOT/VERSION" "$1/VERSION" \
-        && [[ -z "$(find "$1" -name '*.new' -o -name '*.old')" ]]
+        && [[ -z "$("$REAL_FIND" "$1" -name '*.new' -o -name '*.old')" ]]
 }
 (LIBRARY_TEST_SITE="$WORK/site" PATH="$WORK/served:$PATH" PROXY_AGENT_DIR="$WORK/fresh" \
     bash "$WORK/nolib/install.sh" </dev/null >/dev/null 2>"$WORK/boot-fresh.err") || true
@@ -133,6 +136,18 @@ if ! grep -qF '来自上次安装' "$WORK/boot-stale2.err" || ! grep -qF '[boots
     cat "$WORK/boot-stale2.err" >&2
     exit 1
 fi
+# 那份脚本和拉到的 lib 同一次落地：进菜单之前就退出的入口（doctor）跑完，安装根里不能是上次装的脚本配新 lib
+mkdir -p "$WORK/stale3" "$WORK/installed3/lib"
+cp "$ROOT/install.sh" "$WORK/stale3/"
+cp "$ROOT/lib/"*.sh "$WORK/installed3/lib/"
+echo '# the script from the last install' > "$WORK/installed3/install.sh"
+(LIBRARY_TEST_SITE="$WORK/site" PATH="$WORK/served:$PATH" PROXY_AGENT_DIR="$WORK/installed3" \
+    bash "$WORK/stale3/install.sh" doctor </dev/null >/dev/null 2>"$WORK/boot-stale3.err") || true
+if ! deployed "$WORK/installed3" || ! cmp -s "$ROOT/install.sh" "$WORK/installed3/install.sh"; then
+    echo 'a lone install.sh that re-bootstraps an installed root should land itself together with the lib/' >&2
+    cat "$WORK/boot-stale3.err" >&2
+    exit 1
+fi
 # 包被改过（SHA256 对不上）：一个文件都不部署
 echo tampered >> "$WORK/site/lib_bundle.tar.gz"
 (LIBRARY_TEST_SITE="$WORK/site" PATH="$WORK/served:$PATH" PROXY_AGENT_DIR="$WORK/fresh2" \
@@ -148,4 +163,4 @@ if [[ ! -s "$WORK/calls-nolib" ]] || awk '$2 != "0022"' "$WORK/calls-nolib" | gr
     cat "$WORK/calls-nolib" >&2
     exit 1
 fi
-echo '14 library loading cases passed'
+echo '15 library loading cases passed'

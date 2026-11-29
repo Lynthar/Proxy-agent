@@ -58,8 +58,10 @@ if [[ ! -d "${_LIB_DIR}" && -d "${_LIB_FALLBACK_DIR}" ]]; then
     _LIB_DIR="${_LIB_FALLBACK_DIR}"
 fi
 
-# lib/ 的模块，按加载顺序（不可换）。加模块改这里和下面的 _required_lib_fns
+# lib/ 的模块，按加载顺序（不可换）。加模块改这里、下面带 .sh 的那行和 _required_lib_fns
 _LIB_MODULES=(i18n constants utils json-utils system-detect protocol-registry carpool topo)
+# v1.5.x 的回滚只装「目标版本的 install.sh 里出现过 <模块>.sh 字样」的模块，没出现的会被它从安装根删掉：
+# i18n.sh constants.sh utils.sh json-utils.sh system-detect.sh protocol-registry.sh carpool.sh topo.sh
 
 # releaseFetch URL FILE → 把 URL 下到 FILE，有 curl 用 curl，没有用 wget
 releaseFetch() {
@@ -100,6 +102,9 @@ releaseTreeStage() {
             break
         fi
     done
+    if [[ -z "${why}" ]] && ! command -v tar >/dev/null 2>&1; then
+        why="没有 tar，装上 tar 再跑 / tar is not installed: install tar and run again"
+    fi
     # 不还原包里的属主：root 解包默认照搬，旧版 release 的包归 CI runner 的 uid，root 要 source 的脚本就归了它
     if [[ -z "${why}" ]] && ! tar --no-same-owner -xzf "${dir}/lib_bundle.tar.gz" -C "${dir}" 2>/dev/null; then
         why="lib_bundle.tar.gz 解不开 / cannot unpack lib_bundle.tar.gz"
@@ -197,6 +202,11 @@ if [[ -z "${_lib_health_ok}" && -z "${PROXY_AGENT_NO_BOOTSTRAP:-}" ]]; then
     fi
     _boot_ok=
     if _stage="$(releaseTreeStage "")"; then
+        # 这份脚本不在安装根里：和拉到的 lib 同一次落地。只换 lib 的话，进菜单之前就退出的入口（doctor、topo、--dry-run）
+        # 会在安装根留下旧脚本配新 lib，pasly 与定时任务跑的就是这一对
+        if [[ -f "${_SCRIPT_PATH}" && "$(cd "${_SCRIPT_DIR}" && pwd -P)" != "$(cd "${PROXY_AGENT_DIR}" 2>/dev/null && pwd -P)" ]]; then
+            cp "${_SCRIPT_PATH}" "${_stage}/install.sh" 2>/dev/null || rm -f "${_stage}/install.sh"
+        fi
         if scriptTreeCommit "${_stage}"; then
             _boot_ok=1
             _LIB_DIR="${_LIB_FALLBACK_DIR}"
@@ -251,6 +261,13 @@ if [[ ${#_missing_lib_fns[@]} -gt 0 ]]; then
     printf '\033[33m请确认 lib/ 目录与 install.sh 同级，或位于 %s。\033[0m\n' "${_LIB_FALLBACK_DIR}" >&2
     printf '\033[33mEnsure lib/ is co-located with install.sh, or installed under %s.\033[0m\n' "${_LIB_FALLBACK_DIR}" >&2
     exit 1
+fi
+
+# 加载的是不是脚本同级的那份 lib（clone 的目录、解开的源码包）：aliasInstall 靠它决定整套换进安装根还是只换脚本。
+# 要在这里记下：下面清理之后 _LIB_DIR 就没有了
+_SCRIPT_OWN_LIB=
+if [[ "${_LIB_DIR}" == "${_SCRIPT_DIR}/lib" ]]; then
+    _SCRIPT_OWN_LIB=1
 fi
 
 # 清理临时变量
@@ -1535,7 +1552,7 @@ revokePort() {
 }
 
 # inboundDefaultDenies → 0 = 入站默认拒绝：iptables 的 INPUT 策略是 DROP 或有一条无条件的 DROP / REJECT，
-# 或 nft 里挂在 input 钩子上的链策略是 drop。只给 allowPort 判断要不要提示用
+# 或 nft 里挂在 input 钩子上的链策略是 drop。看的是内核此刻的规则，不管是谁下的（手工下的 iptables 规则也算）
 inboundDefaultDenies() {
     local rules nl=$'\n' iptRe nftRe
     iptRe="(^|${nl})(-P INPUT DROP|-A INPUT -j (DROP|REJECT))"
@@ -1659,18 +1676,30 @@ externalListeners() {
     }' | sort -u
 }
 
-# offerUfw → Debian / Ubuntu 装机时还没有防火墙在管（firewalld、nftables 服务都没开；调用方已排除 ufw 与 netfilter-persistent），
-# 就在终端里问要不要装 ufw 并启用，默认不要。0 = ufw 装上了，调用方不能再装与它互斥的 iptables-persistent；
-# 不是终端、答 N、装不上都返回 1。启用前先放行 sshd 的端口（一个都认不出就放行 22），不然当前的 SSH 会被锁在外面
+# offerUfw → Debian / Ubuntu 装机时还没有防火墙在管（firewalld、nftables 服务没开，入站也不是默认拒绝；调用方已排除 ufw 与 netfilter-persistent），
+# 就在终端里问要不要装 ufw 并启用，默认不要。0 = ufw 装上了（没能启用也算），调用方不能再装与它互斥的 iptables-persistent；不是终端、答 N、
+# 装不上都返回 1。启用前放行 sshd 的端口（一个都认不出就放行 22）与本脚本在用的端口，不然连不进来；启用失败就 ufw disable 撤下半套规则
 offerUfw() {
-    local sshPorts others answer port rule rules chainPort chainSource
+    local sshPorts ours others answer port file net rule rules chainPort chainSource
     stdinIsTty || return 1
-    if systemctl is-active --quiet firewalld 2>/dev/null || systemctl is-active --quiet nftables 2>/dev/null; then
+    # 入站已经默认拒绝（手工下的 iptables 规则这类）就不问：ufw 的链接在已有的 DROP 后面，放行全不生效。
+    # 返回 1 由调用方装 iptables-persistent，allowPort 那一支把放行插在 INPUT 最前面
+    if systemctl is-active --quiet firewalld 2>/dev/null || systemctl is-active --quiet nftables 2>/dev/null || inboundDefaultDenies; then
         return 1
     fi
     sshPorts=$(sshListenPorts | grep -E '^[0-9]+$' | sort -un)
     [[ -n "${sshPorts}" ]] || sshPorts=22
-    others=$(externalListeners | awk -v skip=" $(tr '\n' ' ' <<<"${sshPorts}") " -v ours=" $(proxyPortsInUse | tr '\n' ' ') " '{
+    # 本脚本在用的端口：协议入站与订阅，「添加新端口」的附加端口（给 Hysteria2 的那份是 UDP），nginx 的 80 跳转。
+    # 这次没重装的不会再走 allowPort，所以启用前一起放行；看配置不看监听，安装途中 nginx、内核可能正停着
+    ours=$(proxyPortsInUse)
+    for file in "${XRAY_CONF_DIR}"/02_dokodemodoor_inbounds_*.json; do
+        [[ -f "${file}" ]] || continue
+        net=tcp
+        [[ "${file##*/}" == 02_dokodemodoor_inbounds_hysteria_* ]] && net=udp
+        port=$(jq -er '.inbounds[0].port | numbers' "${file}" 2>/dev/null) && ours+=$'\n'"${port}/${net}"
+    done
+    [[ -f "${nginxConfigPath}http_redirect.conf" ]] && ours+=$'\n80/tcp'
+    others=$(externalListeners | awk -v skip=" $(tr '\n' ' ' <<<"${sshPorts}") " -v ours=" $(tr '\n' ' ' <<<"${ours}") " '{
         split($1, p, "/"); if (index(skip, " " p[1] " ") || index(ours, " " $1 " ")) next; print
     }')
     echoContent yellow "\n$(t UFW_OFFER "${sshPorts//$'\n'/, }")"
@@ -1686,9 +1715,8 @@ offerUfw() {
     fi
     ufw default deny incoming >/dev/null
     ufw default allow outgoing >/dev/null
-    # 本脚本已经在用的端口一起放行：这次没重装的协议不会再走 allowPort，漏了它们一启用就连不进来。
     # 出口 / 中继收链路的端口不在协议入站里，照向导放行它时的写法另加（限了来源的带来源）
-    rules=$(sed 's|$|/tcp|' <<<"${sshPorts}"; proxyPortsInUse)
+    rules=$(sed 's|$|/tcp|' <<<"${sshPorts}"; printf '%s\n' "${ours}")
     chainPort=$(jq -r '.inbounds[0].listen_port // empty' "${SINGBOX_FRAGMENT_DIR}/chain_inbound.json" 2>/dev/null)
     chainSource=$(chainInboundAllowedIP)
     if [[ -n "${chainPort}" && -n "${chainSource}" ]]; then
@@ -1708,6 +1736,8 @@ offerUfw() {
     if ufw --force enable >/dev/null 2>&1 && ufw status | grep "Status: active" >/dev/null; then
         echoContent green " ---> $(t UFW_ENABLED "${sshPorts//$'\n'/, }")"
     else
+        # 启用失败时 ufw 只把开关改回 no，已加载的规则留在内核里、INPUT 策略停在 DROP，不关掉入站就被半套规则挡着
+        ufw disable >/dev/null 2>&1
         echoContent yellow " ---> $(t UFW_ENABLE_FAILED)"
     fi
     return 0
@@ -1998,10 +2028,16 @@ showInstallStatus() {
 }
 
 # chainRefuseCoreSwitch TARGET_CORE → 本机是链式入口时拒绝换内核：入口在两种内核下结构不同，换过去旧内核那半被删，
-# 留下的那半再没有流量进来，链路静默失效。出口 / 中继只在 sing-box 片段里，换内核不受影响
+# 留下的那半再没有流量进来，链路静默失效。出口 / 中继只在 sing-box 片段里，换内核不受影响。
+# 协议卸光了（coreKind 为空）出口表还可以留着：这时按 has_xray 认它是给哪个内核建的，不然装上另一个内核它就静默不生效
 chainRefuseCoreSwitch() {
-    [[ -n "${coreKind}" && "${coreKind}" != "$1" ]] || return 0
+    local builtFor=${coreKind}
     [[ -f "${CHAIN_MULTI_INFO}" ]] || return 0
+    if [[ -z "${builtFor}" ]]; then
+        builtFor=2
+        if jq -e '.has_xray == true' "${CHAIN_MULTI_INFO}" >/dev/null 2>&1; then builtFor=1; fi
+    fi
+    [[ "${builtFor}" != "$1" ]] || return 0
     echoContent red " ---> $(t CHAIN_REFUSE_CORE_SWITCH)"
     exit 1
 }
@@ -3613,13 +3649,9 @@ renewalTLS() {
 
         if ! openssl x509 -in "${checkCertFile}" -noout -checkend "${renewWindow}" >/dev/null 2>&1; then
             echoContent yellow " ---> 重新生成证书"
+            # 只停 nginx（standalone 验证要占 80）。内核留着跑、续成了才由 reloadCore 换：
+            # 先停的话，新配置起不来（旁挂 sing-box 的片段合并不过）时没人再拉它，定时任务里就是一直断着
             handleNginx stop
-
-            if [[ "${coreKind}" == "1" ]]; then
-                handleXray stop
-            elif [[ "${coreKind}" == "2" ]]; then
-                handleSingBox stop
-            fi
 
             # 这是唯一的续期入口（acme.sh 自身的 cron 已被 installCronTLS 删除），
             # 写半截/错配直接 reload 会断线到下次人工介入——先备份，验证不过就还原旧证书再拉起服务
@@ -3644,19 +3676,19 @@ renewalTLS() {
                 renewFailed=true
             fi
 
-            if [[ -n "${renewFailed}" ]]; then
-                if [[ -f "${renewCertFile}.renew-bak" && -f "${renewKeyFile}.renew-bak" ]]; then
-                    cp -fp "${renewCertFile}.renew-bak" "${renewCertFile}"
-                    cp -fp "${renewKeyFile}.renew-bak" "${renewKeyFile}"
-                fi
-                rm -f "${renewCertFile}.renew-bak" "${renewKeyFile}.renew-bak"
-                reloadCore
-                handleNginx start
-                return 1
+            # 内核重载了新证书才算续完。reloadCore 失败会 exit，放子 shell 里：重载不了就把旧证书放回去，
+            # 下一次任务看到它还在窗口内会重来；留着新的，内核内存里那张旧的到期前没人再来换
+            if [[ -z "${renewFailed}" ]] && ! (reloadCore); then
+                echoContent red " ---> $(t TLS_RENEW_RELOAD_FAILED)"
+                renewFailed=true
+            fi
+            if [[ -n "${renewFailed}" && -f "${renewCertFile}.renew-bak" && -f "${renewKeyFile}.renew-bak" ]]; then
+                cp -fp "${renewCertFile}.renew-bak" "${renewCertFile}"
+                cp -fp "${renewKeyFile}.renew-bak" "${renewKeyFile}"
             fi
             rm -f "${renewCertFile}.renew-bak" "${renewKeyFile}.renew-bak"
-            reloadCore
             handleNginx start
+            [[ -z "${renewFailed}" ]] || return 1
         else
             echoContent green " ---> 证书有效"
         fi
@@ -4187,6 +4219,8 @@ updateXray() {
         fi
         rm -f "${xrayZipFile}" "${xrayDgstFile}" "${xrayBakBin}"
         chmod 755 ${XRAY_BIN}
+        # 换内核时开头那次读不到挪走的二进制、coreKind 是空的：起内核时的拼车对账与后面的订阅补建都靠它
+        readInstallType
         handleXray stop
         handleXray start
         # 换内核之后老写法的节点可能被拒，进菜单时没建成的订阅这里再补一次
@@ -4506,12 +4540,17 @@ ensureXrayDirectFinalRules() {
     jsonModifyFile "${file}" "(.outbounds[] | select(.tag == \"z_direct_outbound\")).settings.finalRules = ${XRAY_DIRECT_FINAL_RULES}" false
 }
 
-# ensureXhttpTlsTrustedXff → 老安装的 15 入站补上 trustedXForwardedFor：nginx 转进来的请求都带 XFF，没有它新内核每个请求记一条 Warning
-ensureXhttpTlsTrustedXff() {
-    local file="${XRAY_CONF_DIR}/15_VLESS_XHTTP_TLS_inbounds.json"
-    [[ -f "${file}" ]] || return 0
-    jq -e '.inbounds[0].streamSettings.sockopt.trustedXForwardedFor == null' "${file}" >/dev/null 2>&1 || return 0
-    jsonModifyFile "${file}" '.inbounds[0].streamSettings.sockopt.trustedXForwardedFor = ["X-Forwarded-For"]' false
+# ensureXrayTrustedXff → 老安装的 1 / 3 / 15 入站补上 trustedXForwardedFor，已经有的不动：回落与 nginx 转进来的请求都带 XFF，
+# 没有它新内核每个请求记一条 Warning。有文件写不成返回 1
+ensureXrayTrustedXff() {
+    local id file rc=0
+    for id in 1 3 15; do
+        file="${XRAY_CONF_DIR}/$(getProtocolConfigFileName "${id}")"
+        [[ -f "${file}" ]] || continue
+        jq -e '.inbounds[0].streamSettings.sockopt.trustedXForwardedFor == null' "${file}" >/dev/null 2>&1 || continue
+        jsonModifyFile "${file}" '.inbounds[0].streamSettings.sockopt.trustedXForwardedFor = ["X-Forwarded-For"]' false || rc=1
+    done
+    return "${rc}"
 }
 
 # localBlockApiPort → 拼车统计 API 的端口（12_stats_api.json 的 api.listen），没开拼车时为空
@@ -4745,7 +4784,7 @@ handleXray() {
         ensureRealityMinClientVer
         ensureXrayDirectStrategy
         ensureXrayDirectFinalRules
-        ensureXhttpTlsTrustedXff
+        ensureXrayTrustedXff
         ensureCorePortTargets || echoContent yellow " ---> $(t CORE_PORT_TARGET_FAILED)"
         ensureCarpoolXray
         # 旧入口状态先转成现在的形状、旧分流工具的文件删掉，改了就把 sing-box 一起重启：下面写的 Xray 路由要和它的路由成对生效
@@ -5079,6 +5118,11 @@ initHysteria2Network() {
     if [[ -n "${gecko}" ]]; then
         echoContent yellow "$(t HY2_OBFS_GECKO)"
     fi
+    # gecko 沿用不到认不得它的内核上：片段照样写得出，合并却过不了，换内核的那一步已经把另一个删了，两个都起不来
+    if [[ "${keptObfsType}" == "gecko" && -z "${gecko}" ]]; then
+        echoContent yellow " ---> $(t HY2_OBFS_GECKO_DROPPED)"
+        keptObfsType=
+    fi
     # 重装时原来开着混淆：回车沿用。回车算关闭的话，一路回车就让拿着分享链接的客户端全断
     if [[ -n "${keptObfsType}" && -n "${keptObfsPassword}" ]]; then
         read -r -p "$(t HY2_OBFS_KEEP_PROMPT "${keptObfsType}")" choice
@@ -5366,28 +5410,34 @@ addPortHopping() {
                     echoContent red " ---> 端口跳跃添加失败"
                     exit 1
                 fi
-            else
-                local hopRule=()
-                read -ra hopRule <<<"$(portHoppingRule "${type}" "${portStart}" "${portEnd}" "${targetPort}")"
-                iptables -t nat -A "${hopRule[@]}"
-                if ! iptables-save | grep "Proxy-agent_${type}_portHopping" >/dev/null; then
-                    echoContent red " ---> 端口跳跃添加失败"
-                    exit 1
-                fi
-                if ! ip6tables -t nat -S PREROUTING >/dev/null 2>&1 || ! ip6tables -t nat -A "${hopRule[@]}"; then
-                    echoContent yellow " ---> $(t PORT_HOPPING_NO_IPV6)"
-                fi
-                if command -v netfilter-persistent >/dev/null 2>&1; then
-                    netfilter-persistent save >/dev/null 2>&1
-                fi
-                # 挂不上的话规则只活到重启，要明说，不能只报成功
-                if ! portHoppingBootHook "${type}" on "${portStart}" "${portEnd}" "${targetPort}"; then
-                    echoContent yellow " ---> $(t PORT_HOPPING_NOT_PERSISTENT)"
-                fi
+            elif ! portHoppingApply "${type}" "${portStart}" "${portEnd}" "${targetPort}"; then
+                echoContent red " ---> 端口跳跃添加失败"
+                exit 1
             fi
             echoContent green " ---> 端口跳跃添加成功"
         fi
     fi
+}
+
+# portHoppingApply TYPE START END TARGET → 在 iptables 上加跳跃规则（IPv4、IPv6 各一条）、存盘、挂开机补规则的钩子。
+# IPv4 那条没加上返回 1；IPv6 加不上、钩子挂不上只提示：挂不上的话规则只活到重启，要明说，不能只报成功
+portHoppingApply() {
+    local hopRule=()
+    read -ra hopRule <<<"$(portHoppingRule "$1" "$2" "$3" "$4")"
+    iptables -t nat -A "${hopRule[@]}"
+    if ! iptables-save | grep "Proxy-agent_$1_portHopping" >/dev/null; then
+        return 1
+    fi
+    if ! ip6tables -t nat -S PREROUTING >/dev/null 2>&1 || ! ip6tables -t nat -A "${hopRule[@]}"; then
+        echoContent yellow " ---> $(t PORT_HOPPING_NO_IPV6)"
+    fi
+    if command -v netfilter-persistent >/dev/null 2>&1; then
+        netfilter-persistent save >/dev/null 2>&1
+    fi
+    if ! portHoppingBootHook "$1" on "$2" "$3" "$4"; then
+        echoContent yellow " ---> $(t PORT_HOPPING_NOT_PERSISTENT)"
+    fi
+    return 0
 }
 
 # firewallForwardPortSpecs TARGET → 转发到本机 TARGET 端口的 udp 规则的源端口，一行一个（30000 或 30000-30999）。
@@ -5474,7 +5524,8 @@ readPortHopping() {
     else
         if iptables-save | grep "Proxy-agent_${type}_portHopping" >/dev/null; then
             local portHopping=
-            portHopping=$(iptables-save | grep "Proxy-agent_${type}_portHopping" | cut -d " " -f 8)
+            # 同一标记有两条时只认第一条：两行一起拼进订阅，链接断成几行、Clash 的 YAML 不合法
+            portHopping=$(iptables-save | awk -v mark="Proxy-agent_${type}_portHopping" 'index($0, mark) && !seen++ { print $8 }')
 
             portHoppingStart=$(echo "${portHopping}" | cut -d ":" -f 1)
             portHoppingEnd=$(echo "${portHopping}" | cut -d ":" -f 2)
@@ -5546,18 +5597,23 @@ removeProtocolPortHopping() {
     fi
 }
 
-# hysteria2HoppingFollow OLD_PORT NEW_PORT → 重装 Hysteria2 或从 6 换成 17 之后跳跃规则跟着走：端口没变，开机补规则的钩子挂到现在跑它的内核上；
-# 换了端口就删掉并提示（规则只认目标端口，留着就把区间转进没人听的端口）
+# hysteria2HoppingFollow OLD_PORT NEW_PORT → 重装 Hysteria2 或从 6 换成 17 之后跳跃规则跟着走：换了端口就删掉并提示（规则只认目标端口，
+# 留着就把区间转进没人听的端口）；端口没变就按现在的写法重加一遍，钩子随之挂到现在跑它的内核上。
+# 不重加的话，旧写法（DNAT）或指着别的端口的活规则和钩子里那条对不上，内核一启动钩子就再补一条，同一标记成了两条
 hysteria2HoppingFollow() {
     [[ -n "$1" ]] || return 0
     [[ "${release}" == "centos" ]] || command -v iptables-save >/dev/null 2>&1 || return 0
     readPortHopping hysteria2 "$1"
-    [[ -n "${hysteria2PortHoppingStart}" && -n "${hysteria2PortHoppingEnd}" ]] || return 0
+    local start=${hysteria2PortHoppingStart} end=${hysteria2PortHoppingEnd}
+    [[ -n "${start}" && -n "${end}" ]] || return 0
     if [[ "$1" != "$2" ]]; then
-        deletePortHoppingRules hysteria2 "${hysteria2PortHoppingStart}" "${hysteria2PortHoppingEnd}" "$1"
+        deletePortHoppingRules hysteria2 "${start}" "${end}" "$1"
         echoContent yellow " ---> $(t HY2_HOPPING_DROPPED "$1")"
-    elif [[ "${release}" != "centos" ]] && ! portHoppingBootHook hysteria2 on "${hysteria2PortHoppingStart}" "${hysteria2PortHoppingEnd}" "$2"; then
-        echoContent yellow " ---> $(t PORT_HOPPING_NOT_PERSISTENT)"
+    elif [[ "${release}" != "centos" ]]; then
+        deletePortHoppingRules hysteria2 "${start}" "${end}" "$2"
+        if ! portHoppingApply hysteria2 "${start}" "${end}" "$2"; then
+            echoContent yellow " ---> $(t HY2_HOPPING_READD_FAILED)"
+        fi
     fi
 }
 
@@ -6060,7 +6116,7 @@ readInstallAccount() {
 }
 
 # reuseInstallAccounts APPEND → 0 = 这次安装沿用现有账号、不另建。重装全流程与追加安装（APPEND 非空）不问，其余问一次；没有现成账号返回 1。
-# 追加时不问：答 n 会让这次写的协议用一份别的协议都没有的账号，下次加删用户时被整份名单盖掉
+# 追加时不问：答 n 会让这次写的协议用一份别的协议都没有的账号，下次加用户时被主名单整份盖掉（删用户只按名滤掉被删的人，它还留着）
 reuseInstallAccounts() {
     [[ -n "${currentUUID}" ]] || return 1
     if [[ -z "${lastInstallationConfig}" && -z "${1:-}" ]]; then
@@ -6507,6 +6563,10 @@ EOF
     if echo "${selectCustomInstallType}" | grep -q ",17," || [[ "$1" == "all" ]]; then
         if ! xrayHysteriaSupported; then
             echoContent yellow " ---> $(t HY2_XRAY_TOO_OLD "$(xrayInstalledVersion)" "${HYSTERIA_XRAY_MIN_VERSION}")"
+        elif [[ -z "${3:-}" ]] && ! hysteriaSidecarConfirm; then
+            # 没答应换：这次不装 17，旁挂的 6 连同它自己的账号原样留着。留着 17 的文件，随后的 cleanUp 会照样把 6 删掉
+            rm -f "${hy17File}"
+            echoContent yellow " ---> $(t HY2_MIGRATE_SKIPPED)"
         else
             echoContent skyBlue "\n================== $(t CONFIG_PROTOCOL_TITLE "$(getProtocolDisplayName 17)") ==================\n"
             local hy17OldPort=${hysteria2InboundPort} hy17Site= hy17Json=
@@ -6524,7 +6584,10 @@ EOF
                 echoContent red " ---> $(t HY2_WRITE_FAILED)"
                 exit 1
             fi
-            hysteria2HoppingFollow "${hy17OldPort}" "${hysteria17Port}"
+            # 追加安装（菜单 4）先过内核校验、不过就把 17 原样撤回：跳跃规则留给它验过之后再动
+            if [[ -z "${3:-}" ]]; then
+                hysteria2HoppingFollow "${hy17OldPort}" "${hysteria17Port}"
+            fi
         fi
     elif [[ -z "${3:-}" && -f "${hy17File}" ]]; then
         removeProtocolPortHopping hysteria2 "${hy17File}"
@@ -8659,7 +8722,7 @@ applyAccountChangeAllProtocols() {
     fi
 
     # 提交前内核级校验，失败即回滚。先 xray（-test 无副作用）后 sing-box（merge 会写 config.json，
-    # 但 handleSingBox start 每次重新 merge，回滚后的下一次启动会覆盖掉它）
+    # 但 handleSingBox start 每次重新 merge，回滚后的下一次启动会覆盖掉它）。没碰 sing-box 的文件也要它合并得出来：见 sidecarBlocksReload
     if [[ -n "${touchedXray}" && "${coreKind}" == "1" ]] && ! xrayConfigTest; then
         echoContent red " ---> $(t ACCOUNT_TX_VALIDATE_FAILED)"
         jsonTxRollback
@@ -8671,6 +8734,10 @@ applyAccountChangeAllProtocols() {
             jsonTxRollback
             return 1
         fi
+    elif sidecarBlocksReload; then
+        echoContent red " ---> $(t ACCOUNT_TX_VALIDATE_FAILED)"
+        jsonTxRollback
+        return 1
     fi
 
     jsonTxCommit
@@ -9426,7 +9493,7 @@ carpoolDisable() {
 
 # carpoolApply → 应用 members.json：校验 → 显示差异 → 删除 / 换 UUID 逐项确认（非 tty 拒绝）→ 持锁重建成员表并判定 → settle
 carpoolApply() {
-    local installed map fileMembers errors normalized state accounts diff answer events name force=
+    local installed map fileMembers errors normalized state accounts diff answer events name protocolId force=
     if ! carpoolEnabled; then
         echoContent yellow " ---> $(t CARPOOL_NOT_ENABLED)"
         return 1
@@ -9440,6 +9507,9 @@ carpoolApply() {
         echo "${errors}"
         return 1
     fi
+    while IFS=$'\t' read -r name protocolId; do
+        [[ -n "${name}" ]] && echoContent yellow " ---> $(t CARPOOL_PROTOCOL_PENDING "${name}" "${protocolId}")"
+    done < <(carpoolPendingProtocols "${CARPOOL_MEMBERS_FILE}" "${installed}")
     normalized=$(carpoolNormalizeMembers "${CARPOOL_MEMBERS_FILE}")
     accounts=$(carpoolAllAccounts "${map}")
     diff=$(carpoolDiffMembers "${state}" "${normalized}" "${accounts}")
@@ -10377,6 +10447,8 @@ rollbackScript() {
         return 1
     fi
     [[ -z "${stageDir}" ]] || rm -rf "${stageDir}"
+    # 回退到的版本未必认订阅的版本标记（重建订阅不写它）：留着的话，再升回本版时会当成订阅已是本版建的而不重建
+    rm -f "${SUBSCRIBE_BUILT_VERSION_FILE}"
     echoContent green "\n ---> $(t SCRIPT_ROLLBACK_SUCCESS)!"
 
     if [[ "${sourceType}" == "local" ]]; then
@@ -10861,34 +10933,20 @@ aliasInstall() {
     [[ -f "${src}" && -d "${PROXY_AGENT_DIR}" ]] || return 0
     [[ "$(cd "${_SCRIPT_DIR}" && pwd -P)" == "$(cd "${PROXY_AGENT_DIR}" && pwd -P)" ]] && return 0
     if grep -Eq "作者[:：]Lynthar|Proxy-agent" "${src}"; then
-        if ! cp -f "${src}" "${PROXY_AGENT_DIR}/install.sh" || ! chmod 700 "${PROXY_AGENT_DIR}/install.sh"; then
+        # 和更新、回滚走同一条落地的路（抄成 .new 再改名）：原地覆盖会改到定时任务正在读的那份脚本，抄到一半失败留下半新半旧的一套。
+        # 同级的 lib/ 是这次加载的那份（clone 的目录）才整套换；不是的话只换脚本，那个目录未必是本项目的，整个换进去模块就没了
+        local stage="${_SCRIPT_DIR}" landed=
+        if [[ -z "${_SCRIPT_OWN_LIB}" ]]; then
+            stage=$(mktemp -d -t proxy-agent-stage-XXXXXX 2>/dev/null) || stage=
+            [[ -z "${stage}" ]] || cp "${src}" "${stage}/install.sh" 2>/dev/null || rm -f "${stage}/install.sh"
+        fi
+        if [[ -n "${stage}" ]] && scriptTreeCommit "${stage}"; then
+            landed=1
+        fi
+        [[ -z "${stage}" || "${stage}" == "${_SCRIPT_DIR}" ]] || rm -rf "${stage}"
+        if [[ -z "${landed}" ]]; then
             echoContent red " ---> $(t INSTALL_STAGE_FAIL "install.sh")"
             exit 1
-        fi
-
-        # 复制 VERSION 文件（如果存在于脚本目录）
-        if [[ -f "${_SCRIPT_DIR}/VERSION" ]]; then
-            if ! cp -f "${_SCRIPT_DIR}/VERSION" ${PROXY_AGENT_DIR}/VERSION; then
-                echoContent yellow " ---> $(t INSTALL_STAGE_FAIL "VERSION")"
-            fi
-        fi
-
-        # 复制 lib 目录（如果存在）；失败致命——pasly 会因找不到 lib 函数崩溃
-        if [[ -d "${_SCRIPT_DIR}/lib" ]]; then
-            mkdir -p ${PROXY_AGENT_DIR}/lib
-            if ! cp -rf "${_SCRIPT_DIR}/lib/"*.sh ${PROXY_AGENT_DIR}/lib/; then
-                echoContent red " ---> $(t INSTALL_STAGE_FAIL "lib/*.sh")"
-                exit 1
-            fi
-        fi
-
-        # 复制 shell/lang 目录；失败致命——i18n 全失效
-        if [[ -d "${_SCRIPT_DIR}/shell/lang" ]]; then
-            mkdir -p ${PROXY_AGENT_DIR}/shell/lang
-            if ! cp -rf "${_SCRIPT_DIR}/shell/lang/"*.sh ${PROXY_AGENT_DIR}/shell/lang/; then
-                echoContent red " ---> $(t INSTALL_STAGE_FAIL "shell/lang/*.sh")"
-                exit 1
-            fi
         fi
 
         local paslyType=
@@ -12762,8 +12820,8 @@ validateIpCidrs() {
     for cidr in "${cidrArray[@]}"; do
         cidr=$(echo "${cidr}" | xargs)  # trim whitespace
 
-        # IPv4 CIDR 格式: x.x.x.x/prefix
-        if [[ "${cidr}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}$ ]]; then
+        # IPv4 CIDR 格式: x.x.x.x/prefix。前缀不许前导零（单独的 0 除外）：sing-box 不认，bash 还会把 08 当成坏的八进制
+        if [[ "${cidr}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}/(0|[1-9][0-9]?)$ ]]; then
             # 验证 IP 部分
             local ip="${cidr%/*}"
             local prefix="${cidr#*/}"
@@ -12780,9 +12838,19 @@ validateIpCidrs() {
             if [[ ${prefix} -gt 32 ]]; then
                 return 1
             fi
-        # IPv6 CIDR 格式: xxxx:xxxx::/prefix
-        elif [[ "${cidr}" =~ ^([0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}/[0-9]{1,3}$ && "${cidr}" != *:::* ]]; then
-            local prefix="${cidr#*/}"
+        # IPv6 CIDR 格式: xxxx:xxxx::/prefix。每段 1–4 位十六进制，至多一个 ::；有 :: 时其余至多 7 段，没有时正好 8 段
+        elif [[ "${cidr}" =~ ^[0-9a-fA-F:]+/(0|[1-9][0-9]{0,2})$ ]]; then
+            local addr="${cidr%/*}" prefix="${cidr#*/}" part='([0-9a-fA-F]{1,4}(:[0-9a-fA-F]{1,4})*)?' left right
+            if [[ "${addr}" == *::* ]]; then
+                # :: 两边各是若干完整的段：右边再出现 :: 或单个冒号打头 / 结尾都对不上
+                IFS=':' read -ra left <<<"${addr%%::*}"
+                IFS=':' read -ra right <<<"${addr#*::}"
+                if [[ ! "${addr%%::*}" =~ ^${part}$ || ! "${addr#*::}" =~ ^${part}$ ]] || ((${#left[@]} + ${#right[@]} > 7)); then
+                    return 1
+                fi
+            elif [[ ! "${addr}" =~ ^[0-9a-fA-F]{1,4}(:[0-9a-fA-F]{1,4}){7}$ ]]; then
+                return 1
+            fi
             if [[ ${prefix} -gt 128 ]]; then
                 return 1
             fi
@@ -12884,6 +12952,10 @@ setupMultiChainEntry() {
         echoContent yellow " ---> $(t CHAIN_SETUP_CANCELLED)"
         return 0
     fi
+    # 出口机不收配置码，要在清旧表之前拒：清了的话它收进来的链路流量连同 chain_route.json 一起没了
+    if [[ "${configMode}" == "2" ]] && ! chainRefuseRemoteOnExit; then
+        return 1
+    fi
     if [[ -n "${reconfigure}" ]]; then
         rm -f ${CHAIN_MULTI_INFO}
         rm -f ${SINGBOX_FRAGMENT_DIR}/chain_outbound_*.json
@@ -12953,9 +13025,8 @@ setupMultiChainInteractive() {
     finalizeMultiChainConfig
 }
 
-# 批量导入配置码
+# 批量导入配置码。出口机只收本机出口：调用方先过 chainRefuseRemoteOnExit 再调
 setupMultiChainBatch() {
-    chainRefuseRemoteOnExit || return 1
     echoContent skyBlue "\n$(t CHAIN_BATCH_TITLE)"
     echoContent red "=============================================================="
     echoContent yellow "$(t CHAIN_BATCH_HINT)"
@@ -13435,8 +13506,8 @@ addRuleToConfig() {
         --arg type "${ruleType}" --arg value "${ruleValue}" --arg chain "${chainName}"
 }
 
-# chainCleanDomains LIST → 逗号分隔的域名去掉两头空白与空项后打印；有一项不是域名返回 1（中间带空格的也算：那是拿空格当了分隔）。
-# 空项写进规则，sing-box 整份配置都不认
+# chainCleanDomains LIST → 逗号分隔的域名去掉两头空白与空项、转成小写后打印；有一项不是域名返回 1（中间带空格的也算：那是拿空格当了分隔）。
+# 空项写进规则，sing-box 整份配置都不认；sing-box 的域名规则区分大小写、请求的域名是小写，带大写的规则永远不命中
 chainCleanDomains() {
     local item list out=()
     IFS=',' read -ra list <<<"$1"
@@ -13444,7 +13515,7 @@ chainCleanDomains() {
         read -r item <<<"${item}"
         [[ -n "${item}" ]] || continue
         isValidDomain "${item#.}" || return 1
-        out+=("${item}")
+        out+=("${item,,}")
     done
     ((${#out[@]} > 0)) || return 1
     (IFS=,; echo "${out[*]}")
@@ -13882,13 +13953,13 @@ generateMultiChainRouteConfig() {
             match=$(jq -cn --argjson rs "${rulesetNames}" '{rule_set: $rs}')
 
         elif [[ "${ruleType}" == "custom" ]]; then
-            # 自定义域名规则
+            # 自定义域名规则：存量状态里的大写也转小写，sing-box 按大写写的规则永远不命中
             local domains="[]"
             IFS=',' read -ra domainArray <<< "${ruleValue}"
             for domain in "${domainArray[@]}"; do
                 domain=$(echo "${domain}" | xargs)  # trim
                 [[ -n "${domain}" ]] || continue
-                domains=$(echo "${domains}" | jq --arg d "${domain}" '. + [$d]')
+                domains=$(echo "${domains}" | jq --arg d "${domain}" '. + [$d | ascii_downcase]')
             done
 
             # 一项都不剩的规则不写：没有条件的规则会把所有流量都收走
@@ -14987,10 +15058,6 @@ parseVmessLink() {
     [[ "${value}" == "1" || "${value}" == "true" ]] && insecure=true
     value=$(_vmessField "${json}" sni)
     tls=$(_linkTlsJson "$(_vmessField "${json}" tls)" "${value:-${hostHeader:-${host}}}" "$(_vmessField "${json}" fp)" "$(_vmessField "${json}" alpn)" "${insecure}" "" "") || return 1
-    # sing-box 在 TLS 上把 auto（或不写）换成 zero，Xray 26.7.11 起的服务端拒收：换成 Xray 客户端的 auto 会选的那种
-    if [[ "${tls}" != "null" && ( -z "${security}" || "${security}" == "auto" ) ]]; then
-        security=aes-128-gcm
-    fi
     transport=$(_linkTransportJson "$(_vmessField "${json}" net)" "$(_vmessField "${json}" path)" "${hostHeader}" "$(_vmessField "${json}" path)") || return 1
 
     jq -n --arg name "${name:-VMess-${host}}" --arg server "${host}" --argjson port "${port}" --arg uuid "${uuid}" --argjson alterId "$((10#${alterId:-0}))" \
@@ -15289,9 +15356,12 @@ generateExternalOutboundConfig() {
                 } + (if $transport == null then {} else {transport: $transport} end)'
             ;;
         "vless" | "vmess")
-            # 节点是按 sing-box 出站的形状存的，这里只挑出站字段：id、name、enabled 这些 sing-box 不认，合并会失败
+            # 节点是按 sing-box 出站的形状存的，这里只挑出站字段：id、name、enabled 这些 sing-box 不认，合并会失败。
+            # VMess 带 TLS 时 sing-box 把 auto（或不写）换成 zero，Xray 26.7.11 起的服务端拒收：换成 Xray 客户端的 auto 会选的那种
             jq --arg tag "${tag}" '{type, tag: $tag, server, server_port, uuid}
-                + with_entries(select(.key as $k | ["flow", "security", "alter_id", "packet_encoding", "tls", "transport"] | index($k)))' <<<"${node}"
+                + with_entries(select(.key as $k | ["flow", "security", "alter_id", "packet_encoding", "tls", "transport"] | index($k)))
+                + (if .type == "vmess" and .tls != null and ((.security // "") as $s | $s == "" or $s == "auto")
+                   then {security: "aes-128-gcm"} else {} end)' <<<"${node}"
             ;;
     esac
 }
@@ -15474,15 +15544,26 @@ singBoxAutostart() {
     return 0
 }
 
+# singBoxWanted → 0 = sing-box 有东西要跑：本机是 sing-box 内核，或 Xray 机上它的片段里还有入站（6 / 9、链式的桥与出口）
+singBoxWanted() {
+    [[ "${currentInstallProtocolType}" == *",20,"* || "${coreKind}" == "2" || -n "${singBoxConfigPath}" ]] || singBoxFragmentsHaveInbounds
+}
+
+# sidecarBlocksReload → 0 = Xray 与旁挂的 sing-box 都在跑，sing-box 的片段却合并不出来（原因由合并打出）。两个内核的配置要成对换，
+# 这时 reloadCore 一个都不动；写 Xray 配置的事务提交前也要问它，不然改动落了盘却重载不进去，之后的对账看盘上已是新的就不再重载。
+# Xray 没在跑时不拦：没有「按原配置继续跑」可言，拦了就是把调用方停掉的 Xray 留在停着
+sidecarBlocksReload() {
+    [[ "${coreKind}" == "1" ]] && xrayDaemonRunning && singBoxDaemonRunning && singBoxWanted && ! singBoxMergeConfig
+}
+
 reloadCore() {
     readInstallType
     # Xray 内核上 sing-box 是旁挂：片段里还有入站就跟着重启，一个都不剩就停掉并关掉自启——链式拆掉后不能留一条通到出口的桥
     local withSingBox=
-    if echo "${currentInstallProtocolType}" | grep -q ",20," || [[ "${coreKind}" == "2" || -n "${singBoxConfigPath}" ]] || singBoxFragmentsHaveInbounds; then
+    if singBoxWanted; then
         withSingBox=1
     fi
-    # 两个内核的配置要成对换：sing-box 的新配置合并不出来，就连 Xray 也不动，两边都按原配置继续跑
-    if [[ -n "${withSingBox}" && "${coreKind}" == "1" ]] && singBoxDaemonRunning && ! singBoxMergeConfig; then
+    if sidecarBlocksReload; then
         echoContent red " ---> $(t SINGBOX_MERGE_FAILED_KEPT)"
         exit 1
     fi
@@ -17762,6 +17843,24 @@ hysteriaSidecarAccountDiff() {
         | select(length > 1) | join(" ")'
 }
 
+# hysteriaSidecarConfirm → 旁挂的 6 换成 17 之前：名单有出入（hysteriaSidecarAccountDiff）就一类一行列出来、问一次。
+# 没有出入或答了 y 返回 0，否则返回 1；每个会换掉 6 的入口都先过它，不说一声就换，只在 6 上的人直接连不上
+hysteriaSidecarConfirm() {
+    local accountDiff kind names answer
+    accountDiff=$(hysteriaSidecarAccountDiff)
+    [[ -n "${accountDiff}" ]] || return 0
+    echoContent yellow "\n$(t HY2_MIGRATE_ACCOUNTS_DIFFER)"
+    while read -r kind names; do
+        case "${kind}" in
+        lost) echoContent yellow "  - $(t HY2_MIGRATE_LOST "${names}")" ;;
+        gained) echoContent yellow "  - $(t HY2_MIGRATE_GAINED "${names}")" ;;
+        changed) echoContent yellow "  - $(t HY2_MIGRATE_CHANGED "${names}")" ;;
+        esac
+    done <<<"${accountDiff}"
+    read -r -p "$(t HY2_MIGRATE_CONFIRM)" answer
+    isYesInput "${answer}"
+}
+
 # xrayHysteriaInstall → Xray 机上装或重装 17：证书与订阅地址取自 0，账号从 0 / 7 映射，旁挂的 6 随之换掉。拼车开着也能装，成员由对账放进去
 xrayHysteriaInstall() {
     if [[ "${currentInstallProtocolType}" != *",0,"* ]]; then
@@ -17772,27 +17871,14 @@ xrayHysteriaInstall() {
         echoContent red " ---> $(t HY2_XRAY_TOO_OLD "$(xrayInstalledVersion)" "${HYSTERIA_XRAY_MIN_VERSION}")"
         exit 1
     fi
-    local accountDiff kind names answer
-    accountDiff=$(hysteriaSidecarAccountDiff)
-    if [[ -n "${accountDiff}" ]]; then
-        echoContent yellow "\n$(t HY2_MIGRATE_ACCOUNTS_DIFFER)"
-        while read -r kind names; do
-            case "${kind}" in
-            lost) echoContent yellow "  - $(t HY2_MIGRATE_LOST "${names}")" ;;
-            gained) echoContent yellow "  - $(t HY2_MIGRATE_GAINED "${names}")" ;;
-            changed) echoContent yellow "  - $(t HY2_MIGRATE_CHANGED "${names}")" ;;
-            esac
-        done <<<"${accountDiff}"
-        read -r -p "$(t HY2_MIGRATE_CONFIRM)" answer
-        if ! isYesInput "${answer}"; then
-            echoContent yellow " ---> $(t HY2_MIGRATE_CANCELLED)"
-            exit 0
-        fi
+    if ! hysteriaSidecarConfirm; then
+        echoContent yellow " ---> $(t HY2_MIGRATE_CANCELLED)"
+        exit 0
     fi
     totalProgress=2
     domain=${currentHost}
     selectCustomInstallType=",17,"
-    local hy17File="${XRAY_CONF_DIR}/17_hysteria_inbounds.json" hy17Old=
+    local hy17File="${XRAY_CONF_DIR}/17_hysteria_inbounds.json" hy17Old= hy17OldPort=${hysteria2InboundPort}
     [[ -f "${hy17File}" ]] && hy17Old=$(cat "${hy17File}")
     initXrayConfig custom 1 true
     # 下一步要删旁挂的 6：先让内核认一遍新配置，不认就把 17 退回去，在跑的 Xray 与 6 都没动过
@@ -17805,6 +17891,7 @@ xrayHysteriaInstall() {
         echoContent red " ---> $(t HY2_VALIDATE_FAILED)"
         exit 1
     fi
+    hysteria2HoppingFollow "${hy17OldPort}" "${hysteria17Port}"
     cleanUp singBoxProtocolsDel 1
     reloadCore
     # 订阅装过就按原 salt 重建：不然新装的协议进不了用户手里的订阅

@@ -676,7 +676,14 @@ cp_expect_error '{"members": {"alice": {"protocols": []}}}' 'protocols 必须是
 cp_expect_error '{"members": {"alice": {"protocols": [0, "7"]}}}' 'protocols 必须是 "all"' "校验: protocols 混字符串"
 cp_expect_error '{"members": {"alice": {"protocols": [0, 7, 6]}}}' "成员 alice 的协议 6 不能纳入拼车" "校验: 6 不能入拼车"
 cp_expect_error '{"members": {"alice": {"protocols": [0, 7, 99]}}}' "协议 99 不能纳入拼车" "校验: 不存在的 ID"
-cp_expect_error '{"members": {"alice": {"protocols": [0, 7, 1]}}}' "成员 alice 的协议 1 本机未安装" "校验: 协议未安装" ",0,7,"
+printf '%s\n' '{"members": {"alice": {"protocols": [0, 7, 1, 12]}, "bob": {"protocols": [0, 7]}, "carol": {}}}' > "${_cpMembers}"
+assert_equals "0|" "$(carpoolValidateMembers "${_cpMembers}" ",0,7,"; echo "$?")|$(carpoolValidateMembers "${_cpMembers}" ",0,7," 2>&1)" "校验: 子集里点了名、本机没装的协议不算错（卸掉一个协议不该让整份文件校验不过）"
+assert_equals "alice 1|alice 12" "$(carpoolPendingProtocols "${_cpMembers}" ",0,7," | tr '\t' ' ' | paste -sd'|' -)" "待生效的协议: 一行一个成员名与协议 ID，\"all\" 与全装了的成员不列"
+assert_equals "" "$(carpoolPendingProtocols "${_cpMembers}" ",0,1,7,12,")" "待生效的协议: 都装了就什么都不打印"
+_cpPendState=$(jq -c '{members: (.members | with_entries(.value = {status: "active", uuid: "u", protocols: (.value.protocols // "all")}))}' "${_cpMembers}")
+assert_equals '["alice","bob","carol"]|["alice","carol"]' \
+    "$(carpoolExpectedClients 0 "${_cpPendState}" '[]' | jq -c '[.[].email | sub("-[^-]*$"; "")]')|$(carpoolExpectedClients 1 "${_cpPendState}" '[]' | jq -c '[.[].email | sub("-[^-]*$"; "")]')" \
+    "待生效的协议: 对账按协议放人，已装的 0 三个人都有；1 装上之后只有点了它的 alice 和 \"all\" 的 carol"
 cp_expect_error '{"members": {"alice": {"protocols": [7, 12]}}}' "protocols 必须包含已安装的协议 0" "校验: 0 必含"
 cp_expect_error '{"members": {"alice": {"protocols": [0, 12]}}}' "protocols 必须包含已安装的协议 7" "校验: 7 必含"
 assert_equals "0" "$(printf '%s\n' '{"members": {"alice": {"protocols": [1, 12]}}}' > "${_cpMembers}"; carpoolValidateMembers "${_cpMembers}" ",1,12,"; echo $?)" "校验: 没装 0/7 时就不要求它们"

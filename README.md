@@ -104,7 +104,7 @@ sing-box 的 shadowsocks 出站，还开了 sing-box 特有的 h2mux 多路复�
 没有单一配置文件——配置由菜单交互生成，落在 `/etc/Proxy-agent/` 下（`xray/conf/`、
 `sing-box/conf/config/`、`tls/`、`subscribe/`、`backup/`）。
 
-七个环境变量：
+五个环境变量：
 
 | 变量 | 作用 |
 |---|---|
@@ -150,7 +150,7 @@ sing-box 的 shadowsocks 出站，还开了 sing-box 特有的 h2mux 多路复�
 
 这是个以 root 运行、改 systemd 和防火墙、还会自己更新自己的脚本。
 
-**自更新和自举都校验 SHA256**，失配就从 `backup/` 恢复旧脚本，或者干脆不动目标位置。
+**自更新和自举都校验 SHA256**，失配就整套不换，本机的脚本和模块原样不动。
 
 **它会替你装几样第三方组件**：acme.sh 走官方安装方式，BBR 走第三方脚本，Xray 和
 sing-box 的二进制从各自 GitHub release 拉。sing-box 拉最新稳定版；Xray-core 默认钉在
