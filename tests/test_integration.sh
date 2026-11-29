@@ -1631,7 +1631,7 @@ assert_equals "未检测到已安装核心" "$(doctor_cert_rows "")" "doctor 证
 rm -rf "${DOCTOR_TLS}"
 
 # --- doctor：在用证书与配置安全。真 openssl 造证书，函数原文执行 ---
-DS_FNS=$(sed -n '/^_doctorConfigFiles() {/,/^}/p;/^_doctorJqFiles() {/,/^}/p;/^_doctorCertsInUse() {/,/^}/p;/^_doctorCheckOneCert() {/,/^}/p;/^_doctorCheckCert() {/,/^}/p;/^auditUuidWeak() {/,/^}/p;/^_doctorCheckSecurity() {/,/^}/p;/^_doctorCheckConfig() {/,/^}/p;/^_doctorCheckRealityLocalDest() {/,/^}/p;/^verifyCertExpiry() {/,/^}/p;/^verifyCertKeyMatch() {/,/^}/p' install.sh)
+DS_FNS=$(sed -n '/^_doctorConfigFiles() {/,/^}/p;/^_doctorJqFiles() {/,/^}/p;/^_doctorCertsInUse() {/,/^}/p;/^_doctorCheckOneCert() {/,/^}/p;/^_doctorCheckCert() {/,/^}/p;/^auditUuidWeak() {/,/^}/p;/^_doctorCheckSecurity() {/,/^}/p;/^_doctorCheckConfig() {/,/^}/p;/^_doctorCheckRealityLocalDest() {/,/^}/p;/^_doctorCheckChainWiring() {/,/^}/p;/^xrayChainUnwired() {/,/^}/p;/^verifyCertExpiry() {/,/^}/p;/^verifyCertKeyMatch() {/,/^}/p' install.sh)
 DC_ROOT="${MOCK_ROOT}/doctor-sec.root"
 DS_CA="${MOCK_ROOT}/doctor-sec.ca"
 rm -rf "${DS_CA}" && mkdir -p "${DS_CA}"
@@ -1754,6 +1754,16 @@ assert_equals "" "$(run_dc _doctorCheckConfig | grep 'Reality local target')" "d
 printf '%s\n' '{"inbounds":[{"tls":{"reality":{"handshake":{"server":"127.0.0.1","server_port":31305}}}}]}' >"${DC_ROOT}/sing-box/conf/config/07_VLESS_vision_reality_inbounds.json"
 assert_contains "$(DS_CORE=2 DS_LISTEN="443" run_dc _doctorCheckConfig)" "fail|Reality local target|nothing listens on 127.0.0.1:31305," \
     "doctor 配置：sing-box 的 7 以本机域名为目标时也查"
+# doctor 配置：有出口表又装了 Xray 协议时，Xray 没接进出口表要红（Xray 账号从本机直连，菜单里照样列着出口）
+dc_reset
+printf '%s\n' '{"inbounds":[{"port":443}]}' >"${DC_ROOT}/xray/conf/07_VLESS_vision_reality_inbounds.json"
+assert_equals "" "$(run_dc _doctorCheckConfig | grep 'exit table')" "doctor 配置：没有出口表时没有接线这一行"
+printf '%s\n' '{"chains":[]}' >"${DC_ROOT}/sing-box/conf/chain_multi_info.json"
+assert_contains "$(run_dc _doctorCheckConfig)" "fail|Xray wired into exit table|the exit table exists but Xray is not wired in" "doctor 配置：出口表在、Xray 没接线红"
+printf '%s\n' '{"outbounds":[]}' >"${DC_ROOT}/xray/conf/chain_outbound.json"
+assert_contains "$(run_dc _doctorCheckConfig)" "pass|Xray wired into exit table|" "doctor 配置：接了线绿"
+rm -f "${DC_ROOT}/xray/conf/07_VLESS_vision_reality_inbounds.json" "${DC_ROOT}/xray/conf/chain_outbound.json"
+assert_equals "" "$(DS_CORE=2 run_dc _doctorCheckConfig | grep 'exit table')" "doctor 配置：没装 Xray 协议的机器没有接线这一行"
 rm -rf "${DC_ROOT}" "${DS_CA}"
 
 OVERRIDE_LAYOUT=$(env PROXY_AGENT_DIR=/tmp/pa-override bash -c \
@@ -3646,7 +3656,7 @@ echo ""
 
 echo -e "${YELLOW}=== 测试按账号选出口 ===${NC}"
 
-CA_FN_NAMES="singBoxProbeExitIP localBlockApiPort singBoxDaemonPid singBoxDaemonRunning localGlobalAddrs writeXrayRouting localBlockInject chainAccountReadState chainAccountBridges chainAccountAssignPorts writeXrayChainConfig chainAccountInject chainAccountApply xrayConfigTest chainAccountSave chainAccountForget accountAllNames chainAccountExitLabel chainAccountExitMenu writeChainInfoAtomic chainFileModify chainReadName chainReadFirstRule chainLinkBuild chainStoreExit chainFinishAdd addExternalNodeAsChain addChainToConfig chainPickExit chainRestartSingBox chainReadPublicIP writeChainInbound chainInboundAllowedIP chainExitCode chainRelayCode chainPrintHops chainInitEntryState validateChainName removeMultiChainOutbound xrayChainUnwire chainReadRule chainRuleLabel getPresetDisplayName validateIpCidrs updateChainKey showMultiChainSummary multiChainAddChain testMultiChainConnection testExternalNodeConnection selectSSMethod generateExternalOutboundConfig getExternalNodeById initExternalNodeFile getPresetRulesets multiChainRuleSetUrl multiChainRuleSetsAvailable multiChainRuleSetStatus legacyRoutingClear addXrayOutbound isValidIP isLocalBlockedIP ipv6Hex xrayChainUnwired multiChainEnsureXrayWired externalNodeUsers deleteExternalNode getExternalNodeCount removeExternalNodeFromFile finalizeMultiChainConfig chainRouteLazyResolve migrateChainRouteResolve chainExitDefs chainExitTarget chainExitIsSni chainWarpEnsureRegistered chainWarpFragment chainLocalExitFragment addLocalExitAsChain multiChainAddOne singBoxProbeEndpointIP migrateChainEntryState chainHopOutbounds chainReadManualExit addSingleChainOutbound chainIsExitMachine chainRefuseRemoteOnExit _linkCheckEndpoint _linkRefuse isValidDomain _chainTCPProbe chainCleanDomains chainRevertTable chainDeleteRule"
+CA_FN_NAMES="singBoxProbeExitIP localBlockApiPort singBoxDaemonPid singBoxDaemonRunning localGlobalAddrs writeXrayRouting localBlockInject chainAccountReadState chainAccountBridges chainAccountAssignPorts writeXrayChainConfig chainAccountInject chainAccountApply xrayConfigTest chainAccountSave chainAccountForget accountAllNames chainAccountExitLabel chainAccountExitMenu writeChainInfoAtomic chainFileModify chainReadName chainReadFirstRule chainLinkBuild chainStoreExit chainFinishAdd addExternalNodeAsChain addChainToConfig chainPickExit chainRestartSingBox chainReadPublicIP writeChainInbound chainInboundAllowedIP chainExitCode chainRelayCode chainPrintHops chainInitEntryState validateChainName removeMultiChainOutbound xrayChainUnwire chainReadRule chainRuleLabel getPresetDisplayName validateIpCidrs updateChainKey showMultiChainSummary multiChainAddChain testMultiChainConnection testExternalNodeConnection selectSSMethod generateExternalOutboundConfig getExternalNodeById initExternalNodeFile getPresetRulesets multiChainRuleSetUrl multiChainRuleSetsAvailable multiChainRuleSetStatus legacyRoutingClear addXrayOutbound isValidIP isLocalBlockedIP ipv6Hex xrayChainUnwired multiChainEnsureXrayWired externalNodeUsers deleteExternalNode getExternalNodeCount removeExternalNodeFromFile finalizeMultiChainConfig chainRouteLazyResolve migrateChainRouteResolve chainExitDefs chainExitTarget chainExitIsSni chainWarpEnsureRegistered chainWarpFragment chainLocalExitFragment addLocalExitAsChain multiChainAddOne singBoxProbeEndpointIP migrateChainEntryState chainHopOutbounds chainReadManualExit addSingleChainOutbound chainIsExitMachine chainRefuseRemoteOnExit _linkCheckEndpoint _linkRefuse isValidDomain _chainTCPProbe chainCleanDomains chainRevertTable chainCommitTable chainDeleteRule"
 CA_FNS=$(sed -n "$(for _f in ${CA_FN_NAMES}; do printf '/^%s() {/,/^}/p\n' "${_f}"; done)" install.sh)
 assert_equals "$(wc -w <<<"${CA_FN_NAMES}" | tr -d ' ')" "$(grep -c '^[a-zA-Z0-9_]*() {$' <<<"${CA_FNS}")" "按账号选出口：每个函数都抽到了"
 CA_ROOT="${MOCK_ROOT}/chainacct.root"
@@ -3922,6 +3932,14 @@ assert_equals "us|direct" "$(jq -r .route.final "${CA_F}/chain_route.json")|$(jq
 ca_multi '{"default_chain": "us", "rules": [{"type": "custom", "value": "a.com", "chain": "us"}]}'
 run_ca "${_caRoute}" >/dev/null 2>&1
 assert_equals "null" "$(jq -r '.experimental' "${CA_F}/chain_route.json")" "多链路路由：没有远程规则集就不写 experimental"
+# 生成不出来（状态读不懂）：返回 1，原来的路由片段一个字节都不动；写成空文件的话调用方看不出、合并才报
+_caRouteBefore=$(cat "${CA_F}/chain_route.json")
+_caMultiBak=$(cat "${CA_MULTI}")
+printf '%s\n' 'not json' >"${CA_MULTI}"
+_out=$(run_ca "${_caRoute}; echo rc=\$?" 2>&1)
+assert_equals "rc=1|same" "$(tail -n 1 <<<"${_out}")|$([[ "$(cat "${CA_F}/chain_route.json")" == "${_caRouteBefore}" ]] && echo same || echo changed)" \
+    "多链路路由（出口表读不懂）：返回 1，原来的 chain_route.json 不动"
+printf '%s\n' "${_caMultiBak}" >"${CA_MULTI}"
 
 # --- 惰性解析：桥上不解析，第一条按 IP 的规则前才 resolve；旧文件合并前迁移 ---
 CA_LAZY='{"action":"resolve","strategy":"prefer_ipv4"}'
@@ -4029,13 +4047,13 @@ assert_equals "rc=1" "$(tail -n 1 <<<"${_out}")" "按账号选出口：指到解
 # 向导：本机没有那一族网络、SNI 填内网地址、SNI 想当默认出口都拒；通过的写片段、状态与规则
 ca_multi '{"chains": []}'
 _caAdd='generateNextChainName() { echo chain_1; }; isChainNameExists() { false; }; isValidIP() { [[ "$1" != bad ]]; }; isLocalBlockedIP() { [[ "$1" == 10.* ]]; }
-    hostHasRouteTo() { [[ "$1" == "${CA_ROUTE:-none}" ]]; }; addRuleToConfig() { echo "rule $*" >>"${CA_CALLS}"; }'
+    hostHasRouteTo() { [[ "$1" == "${CA_ROUTE:-none}" ]]; }'
 _out=$(printf '2\n' | run_ca "${_caAdd}; addLocalExitAsChain local; echo rc=\$?" 2>&1)
 assert_contains "${_out}" "这台机器没有 IPv6 网络" "加本机 IPv6 出口：本机没有 IPv6 路由时拒绝（不然规则命中的流量进黑洞）"
 assert_equals "rc=1|0" "$(tail -n 1 <<<"${_out}")|$(jq '.chains | length' "${CA_MULTI}")" "加本机 IPv6 出口：拒绝时状态不动"
 _out=$(printf '2\nv6out\n2\nb.com\n' | CA_ROUTE=2001:500:2::c run_ca "${_caAdd}; addLocalExitAsChain local; echo rc=\$?" 2>&1)
-assert_equals 'rc=0|{"name":"v6out","source":"local","family":"ipv6"}|ipv6_only|rule custom b.com v6out' \
-    "$(tail -n 1 <<<"${_out}")|$(jq -c '.chains[0]' "${CA_MULTI}")|$(jq -r '.outbounds[0].domain_resolver.strategy' "${CA_F}/chain_outbound_v6out.json")|$(cat "${CA_CALLS}")" \
+assert_equals 'rc=0|{"name":"v6out","source":"local","family":"ipv6"}|ipv6_only|[{"type":"custom","value":"b.com","chain":"v6out"}]' \
+    "$(tail -n 1 <<<"${_out}")|$(jq -c '.chains[0]' "${CA_MULTI}")|$(jq -r '.outbounds[0].domain_resolver.strategy' "${CA_F}/chain_outbound_v6out.json")|$(jq -c '.rules' "${CA_MULTI}")" \
     "加本机 IPv6 出口：状态、出站片段、规则都写上"
 _out=$(printf '10.0.0.5\nsnbad\n2\na.com\n' | run_ca "${_caAdd}; addLocalExitAsChain sni; echo rc=\$?" 2>&1)
 assert_equals "rc=1|1" "$(tail -n 1 <<<"${_out}")|$(jq '.chains | length' "${CA_MULTI}")" "加解锁 SNI 出口：内网地址在输入处拒"
@@ -4053,8 +4071,8 @@ ca_multi '{"chains": []}'
 jq -cn '{nodes: [{id: "n1", name: "used", type: "trojan", server: "192.0.2.30", server_port: 443, password: "p"}, {id: "n2", name: "free", type: "socks", server: "192.0.2.31", server_port: 1080}]}' \
     >"${CA_ROOT}/sing-box/conf/external_node_info.json"
 _out=$(printf '2\nextout\n2\nc.com\n' | run_ca "${_caAdd}; addExternalNodeAsChain; echo rc=\$?" 2>&1)
-assert_equals 'rc=0|{"name":"extout","ip":"192.0.2.31","port":1080,"source":"external","external_node_id":"n2","external_type":"socks"}|extout|rule custom c.com extout' \
-    "$(tail -n 1 <<<"${_out}")|$(jq -c '.chains[0]' "${CA_MULTI}")|$(jq -r '.outbounds[0].tag' "${CA_F}/chain_outbound_extout.json")|$(cat "${CA_CALLS}")" \
+assert_equals 'rc=0|{"name":"extout","ip":"192.0.2.31","port":1080,"source":"external","external_node_id":"n2","external_type":"socks"}|extout|[{"type":"custom","value":"c.com","chain":"extout"}]' \
+    "$(tail -n 1 <<<"${_out}")|$(jq -c '.chains[0]' "${CA_MULTI}")|$(jq -r '.outbounds[0].tag' "${CA_F}/chain_outbound_extout.json")|$(jq -c '.rules' "${CA_MULTI}")" \
     "加外部节点出口：出口表条目、出站片段、规则都写上"
 assert_contains "${_out}" "外部节点: free (socks)" "加外部节点出口：结果里写明用的是哪个节点"
 _out=$(printf '203.0.113.9\n4000\nkey1\n\n\n5\n' | run_ca "${_caAdd}; addSingleChainOutbound manual; echo rc=\$?" 2>&1)
@@ -4090,6 +4108,29 @@ assert_equals "rc=1|direct|routeConfig merge routeConfig" "$(tail -n 1 <<<"${_ou
 _out=$(ca_set_default '3\n')
 assert_equals "rc=0|w4|routeConfig merge reloadCore" "$(tail -n 1 <<<"${_out}")|$(jq -r '.default_chain' "${CA_MULTI}")|$(paste -sd ' ' - <"${CA_CALLS}")" \
     "设默认出口（排除故障后重试）：真的去合并并重启，不是假成功"
+# 路由生成不出来和合并不过一样处理：改回、不合并、不重启
+_out=$(printf '1\n' | CA_SD="${_caSetDefault}" run_ca 'eval "${CA_SD}"; generateMultiChainRouteConfig() { echo routeConfig >>"${CA_CALLS}"; return 1; }; : >"${CA_CALLS}"; setDefaultChain; echo rc=$?' 2>&1)
+assert_equals "rc=1|w4|routeConfig routeConfig" "$(tail -n 1 <<<"${_out}")|$(jq -r '.default_chain' "${CA_MULTI}")|$(paste -sd ' ' - <"${CA_CALLS}")" \
+    "设默认出口（路由生成失败）：状态改回原来的默认，不去合并、不重启内核"
+# 装了 Xray 协议、Xray 侧却没接线：换默认出口时接上，不然报已设置而 Xray 账号照旧从本机直连；状态页在接上之前标出来
+ca_multi "{\"chains\": ${CA_EXITS}, \"has_xray\": false}"
+echo '{"inbounds":[]}' >"${CA_X}/07_VLESS_vision_reality_inbounds.json"
+_out=$(CA_ST="$(sed -n '/^showMultiChainStatus() {/,/^}/p' install.sh)" run_ca 'eval "${CA_ST}"; singBoxDaemonRunning() { return 0; }; showMultiChainStatus' 2>&1)
+assert_equals "1" "$(grep -c 'Xray 的协议没接进来' <<<"${_out}")" "出口状态（Xray 没接线）：标出 Xray 账号在直连"
+# 接了线之后合并不过：刚接的线一起拆。留着的话 Xray 下次启动把流量交给 sing-box 里还没有的桥，重试成功后 has_xray 也一直是 false
+_caWireFail='eval "${CA_SD}"; writeChainBridgeInbound() { echo "{}" >"${SINGBOX_FRAGMENT_DIR}/chain_bridge_inbound.json"; }; setDefaultChain; echo rc=$?'
+_out=$(printf '3\n' | CA_MERGE_RC=1 CA_SD="${_caSetDefault}" run_ca "${_caWireFail}" 2>&1)
+assert_equals "rc=1|direct|false|no|no|0" \
+    "$(tail -n 1 <<<"${_out}")|$(jq -r '.default_chain' "${CA_MULTI}")|$(jq -r '.has_xray' "${CA_MULTI}")|$([[ -f "${CA_X}/chain_outbound.json" ]] && echo yes || echo no)|$([[ -f "${CA_F}/chain_bridge_inbound.json" ]] && echo yes || echo no)|$(grep -c chain_proxy "${CA_X}/09_routing.json")" \
+    "设默认出口（Xray 没接线、合并失败）：出口表改回，刚接的线（Xray 出站、桥入站、路由）一起拆掉"
+_out=$(printf '3\n' | CA_SD="${_caSetDefault}" run_ca 'eval "${CA_SD}"; writeChainBridgeInbound() { echo "bridge $1" >>"${CA_CALLS}"; }; : >"${CA_CALLS}"; setDefaultChain; echo rc=$?' 2>&1)
+assert_equals "rc=0|w4|true|yes|bridge 31111 routeConfig merge reloadCore" \
+    "$(tail -n 1 <<<"${_out}")|$(jq -r '.default_chain' "${CA_MULTI}")|$(jq -r '.has_xray' "${CA_MULTI}")|$([[ -f "${CA_X}/chain_outbound.json" ]] && echo yes || echo no)|$(paste -sd ' ' - <"${CA_CALLS}")" \
+    "设默认出口（Xray 没接线）：先接上 Xray（桥入站、has_xray、Xray 出站），再生成路由、合并、重载"
+_out=$(CA_ST="$(sed -n '/^showMultiChainStatus() {/,/^}/p' install.sh)" run_ca 'eval "${CA_ST}"; singBoxDaemonRunning() { return 0; }; showMultiChainStatus' 2>&1)
+assert_equals "0" "$(grep -c 'Xray 的协议没接进来' <<<"${_out}")" "出口状态（Xray 已接线）：不出这一行"
+rm -f "${CA_X}/07_VLESS_vision_reality_inbounds.json" "${CA_X}/chain_outbound.json" "${CA_X}/09_routing.json" "${CA_X}/local_block_tail_outbound.json"
+ca_multi "{\"chains\": ${CA_EXITS}}"
 # 规则输入：空项与非域名在输入处拦下；空项进了规则，sing-box 整份配置都不认，之后每次重启都撞上
 assert_equals "rc=0|custom|netflix.com|自定义域名" "$(_caRule "" '2\nnetflix.com, \n')" "选规则（自定义域名）：结尾的逗号加空格不留下空项"
 assert_equals "rc=0|custom|a.com,.b.org|自定义域名" "$(_caRule "" '2\n a.com,, .b.org\n')" "选规则（自定义域名）：去空白、丢空项，前导点照收"
@@ -4112,6 +4153,13 @@ run_ca "chainRevertTable '${_caBefore}'" >/dev/null 2>&1
 assert_equals "$(jq -cS . <<<"${_caBefore}")|no|yes|routeConfig" \
     "$(jq -cS . "${CA_MULTI}")|$([[ -e "${CA_F}/chain_outbound_newone.json" ]] && echo yes || echo no)|$([[ -e "${CA_F}/chain_outbound_us.json" ]] && echo yes || echo no)|$(cat "${CA_CALLS}")" \
     "出口表回滚：状态写回原样，新加的出口片段收掉、原有的留着，路由按原样重新生成"
+# 表写不回去：新出口的片段不收，不然剩下一张指着不存在出站的表
+jq '.chains += [{name: "newone", ip: "198.51.100.9", port: 5009}]' <<<"${_caBefore}" >"${CA_MULTI}"
+echo '{"outbounds":[]}' >"${CA_F}/chain_outbound_newone.json"
+_out=$(run_ca "writeChainInfoAtomic() { return 1; }; chainRevertTable '${_caBefore}'; echo rc=\$?" 2>&1)
+assert_equals "rc=1|yes" "$(tail -n 1 <<<"${_out}")|$([[ -e "${CA_F}/chain_outbound_newone.json" ]] && echo yes || echo no)" "出口表回滚（表写不回去）：返回 1，新出口的片段留着"
+rm -f "${CA_F}/chain_outbound_newone.json"
+printf '%s\n' "${_caBefore}" >"${CA_MULTI}"
 ca_multi '{}'
 # 入口删光了出口，表照留：列表里不能冒出空条目，测试不去测一个空出口
 ca_multi '{"chains": [], "default_chain": "us"}'
@@ -4284,6 +4332,22 @@ assert_equals "1|1" "$(grep -c '→ 出口(203.0.113.5:23456) → 互联网' <<<
 _out=$(printf '%s\n\n' "${_caRelayCode}" | CA_PUBIP=192.0.2.88 _caSetupRun 'rm -f "${CHAIN_RELAY_INFO}" "${SINGBOX_FRAGMENT_DIR}"/chain_*.json; setupChainRelay; echo rc=$?')
 assert_equals "rc=0|3|192.0.2.77:23456,203.0.113.5:23456" "$(tail -n 1 <<<"${_out}")|$(jq -r '.total_hops' "${CA_RELAY}")|$(jq -r '[.downstream_hops[] | "\(.ip):\(.port)"] | join(",")' "${CA_RELAY}")" \
     "配中继（下游本身是中继）：新格式的中继码能被再上一级读进去"
+# 中继改成出口：中继留下的下游出站片段（带下游密钥）一起收掉
+_out=$(printf 'y\n\n1\n1\n' | CA_PUBIP=203.0.113.5 _caSetupRun 'chainReleasePort() { :; }; setupChainExit; echo rc=$?')
+assert_equals "rc=0|no|no" "$(tail -n 1 <<<"${_out}")|$([[ -e "${CA_RELAY}" ]] && echo yes || echo no)|$([[ -e "${CA_F}/chain_outbound.json" ]] && echo yes || echo no)" \
+    "中继改成出口：中继状态与它的下游出站片段都收掉"
+# 路由生成不出来：出口不往下配，不合并、不重启
+ca_reset
+_out=$(printf '\n1\n1\n' | CA_PUBIP=203.0.113.5 _caSetupRun 'generateMultiChainRouteConfig() { return 1; }; setupChainExit; echo rc=$?')
+assert_equals "rc=1|1|" "$(tail -n 1 <<<"${_out}")|$(grep -c '链式路由配置生成失败' <<<"${_out}")|$(cat "${CA_CALLS}")" "配出口（路由生成失败）：报出来并返回 1，没放行端口、没合并"
+# 中继重配时下游出站生成不出来：入站还没动，上游手里的旧密钥照常能用
+ca_reset
+run_ca 'writeChainInbound 40001 m oldkey' >/dev/null 2>&1
+: >"${CA_CALLS}"
+_out=$(printf 'y\n%s\n\n' "${_caExitCode}" | CA_PUBIP=192.0.2.77 _caSetupRun 'chainHopOutbounds() { return 1; }; setupChainRelay; echo rc=$?')
+assert_equals "rc=1|40001 oldkey|no|" \
+    "$(tail -n 1 <<<"${_out}")|$(jq -r '.inbounds[0] | "\(.listen_port) \(.password)"' "${CA_F}/chain_inbound.json")|$([[ -e "${CA_RELAY}" ]] && echo yes || echo no)|$(cat "${CA_CALLS}")" \
+    "配中继（下游出站生成失败）：入站的端口与密钥没换，没写中继状态、没放行、没重启"
 ca_reset
 printf '%s\n' '{"role":"relay"}' >"${CA_RELAY}"
 _caEntrySetupNew=$(sed -n '/^setupMultiChainEntry() {/,/^}/p' install.sh)
@@ -4404,6 +4468,14 @@ assert_equals 'chain_1|198.51.100.7|5000|k1' "$(jq -r '.outbounds[-1] | "\(.tag)
 assert_equals "routeConfig" "$(cat "${CA_CALLS}")" "迁移入口：路由随之重新生成"
 assert_contains "${_out}" "[chain_1]" "迁移入口：告诉用户原来的出口现在叫什么"
 assert_equals "0" "$(grep -c '按协议分流' <<<"${_out}")" "迁移入口：没开过按协议分流的不提它"
+# 路由生成不出来：返回 1、旧状态留着；下次启动走「转到一半」那支接着做，账号映射还在
+ca_ext_nodes
+printf '%s\n' '{"schema_version":1,"role":"entry","exit_ip":"198.51.100.7","exit_port":5000,"method":"2022-blake3-aes-128-gcm","password":"k1","bridge_port":31111,"has_xray":true,"accounts":{"bob":"chain_outbound"}}' >"${CA_ENTRY}"
+printf '%s\n' '{"outbounds":[{"type":"shadowsocks","tag":"chain_outbound"}]}' >"${CA_F}/chain_outbound.json"
+_out=$(run_ca 'generateMultiChainRouteConfig() { return 1; }; chainEntryMigrated=false; migrateChainEntryState; echo "rc=$?|${chainEntryMigrated}"' 2>&1)
+assert_equals "rc=1|false|left" "$(tail -n 1 <<<"${_out}")|$(ca_old_gone)" "迁移入口（路由生成失败）：返回 1，旧状态与旧出站片段留着"
+_out=$(run_ca 'chainEntryMigrated=false; migrateChainEntryState; echo "rc=$?|${chainEntryMigrated}"' 2>&1)
+assert_equals 'rc=0|true|gone|{"bob":"chain_1"}' "$(tail -n 1 <<<"${_out}")|$(ca_old_gone)|$(jq -c '.accounts' "${CA_MULTI}")" "迁移入口（上次停在生成路由）：再启动时接着做完，账号映射没丢"
 ca_migrate_entry '{"role":"entry","exit_ip":"198.51.100.7","exit_port":5000,"method":"m","password":"k1","has_xray":false,"default_chain":"direct","accounts":{"bob":"chain_outbound"}}'
 assert_equals 'direct|false|{"bob":"chain_1"}' "$(jq -r '"\(.default_chain)|\(.has_xray)|\(.accounts | tojson)"' "${CA_MULTI}")" "迁移入口（默认直连）：默认出口仍是直连"
 ca_migrate_entry '{"role":"entry","mode":"multi_hop","hop_count":2,"hops":[{"ip":"192.0.2.1","port":40000,"key":"kr","method":"m"},{"ip":"198.51.100.30","port":44074,"key":"ke","method":"m"}],"has_xray":true}'

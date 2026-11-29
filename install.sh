@@ -10907,8 +10907,7 @@ installSniffing() {
     if [[ "${coreKind}" == "1" ]]; then
         if [[ -f "${configPath}02_VLESS_TCP_inbounds.json" ]]; then
             if ! grep -q "destOverride" <"${configPath}02_VLESS_TCP_inbounds.json"; then
-                sniffing=$(jq -r '.inbounds[0].sniffing = {"enabled":true,"destOverride":["http","tls","quic"]}' "${configPath}02_VLESS_TCP_inbounds.json")
-                echo "${sniffing}" | jq . >"${configPath}02_VLESS_TCP_inbounds.json"
+                jsonModifyFile "${configPath}02_VLESS_TCP_inbounds.json" '.inbounds[0].sniffing = {"enabled":true,"destOverride":["http","tls","quic"]}' false
             fi
         fi
     fi
@@ -11118,11 +11117,7 @@ EOF
     if [[ -f "${_directOut}" ]] && jq -e . "${_directOut}" >/dev/null 2>&1; then
         if jq -e '[.outbounds[]? | has("domain_strategy")] | any' "${_directOut}" >/dev/null 2>&1; then
             echoContent yellow " ---> $(t CHAIN_SINGBOX_DIRECT_STRIPPED)"
-            local _migrated
-            _migrated=$(jq '.outbounds |= map(del(.domain_strategy))' "${_directOut}" 2>/dev/null)
-            if [[ -n "${_migrated}" ]]; then
-                echo "${_migrated}" > "${_directOut}"
-            fi
+            jsonModifyFile "${_directOut}" '.outbounds |= map(del(.domain_strategy))' false
         fi
     fi
 
@@ -11132,11 +11127,7 @@ EOF
     if [[ -f "${_chainRoute}" ]] && jq -e . "${_chainRoute}" >/dev/null 2>&1; then
         if ! jq -e '.route | has("default_domain_resolver")' "${_chainRoute}" >/dev/null 2>&1; then
             echoContent yellow " ---> $(t CHAIN_SINGBOX_RESOLVER_ADDED)"
-            local _migrated
-            _migrated=$(jq '.route.default_domain_resolver = "google"' "${_chainRoute}" 2>/dev/null)
-            if [[ -n "${_migrated}" ]]; then
-                echo "${_migrated}" > "${_chainRoute}"
-            fi
+            jsonModifyFile "${_chainRoute}" '.route.default_domain_resolver = "google"' false
         fi
     fi
 
@@ -11324,9 +11315,12 @@ setupChainExit() {
         '{schema_version: 1, role: "exit", ip: $ip, port: $port, method: $method, password: $key, allowed_ip: $allowed, domain_strategy: $strategy}') || return 1
     writeChainInfoAtomic "${CHAIN_EXIT_INFO}" "${__chainExitInfo}" || return 1
     # 中继状态还在的话 chainExitSourceInject 不注入来源限制（分不清哪份是覆盖前留下的）
-    rm -f "${CHAIN_RELAY_INFO}"
+    rm -f "${CHAIN_RELAY_INFO}" "${SINGBOX_FRAGMENT_DIR}/chain_outbound.json"
     # 路由由统一的生成器写：经链路进来的流量走本机的出口表与规则，没有就全部直连。要在出口状态写好之后调
-    generateMultiChainRouteConfig
+    if ! generateMultiChainRouteConfig; then
+        echoContent red " ---> $(t CHAIN_RELAY_ROUTE_FAILED)"
+        return 1
+    fi
 
     # 开放防火墙端口
     if [[ -n "${allowedIP}" ]]; then
@@ -11844,19 +11838,23 @@ setupChainRelay() {
     chainKey=$(generateChainKey)
     chainReadPublicIP || return 1
 
-    # 步骤3: 生成配置
+    # 步骤3: 生成配置。下游出站与路由都算出来了才动入站：先换入站的话，后面失败时上游手里的旧密钥已经失效
     echoContent yellow "\n$(t CHAIN_RELAY_STEP_3)"
-    writeChainInbound "${chainPort}" "${chainMethod}" "${chainKey}" || return 1
-
-    local chainOutboundJson
+    local chainOutboundJson relayRouteJson
     if ! chainOutboundJson=$(chainHopOutbounds "${chainHops}") || [[ -z "${chainOutboundJson}" ]]; then
         echoContent red " ---> $(t CHAIN_RELAY_OUTBOUND_FAILED)"
         return 1
     fi
-    printf '%s\n' "${chainOutboundJson}" > ${SINGBOX_FRAGMENT_DIR}/chain_outbound.json
-
-    local relayRouteJson
-    if ! relayRouteJson=$(chainRelayRouteJson "${chainHops}") || ! jsonWriteFile "${SINGBOX_FRAGMENT_DIR}/chain_route.json" "${relayRouteJson}" false; then
+    if ! relayRouteJson=$(chainRelayRouteJson "${chainHops}") || [[ -z "${relayRouteJson}" ]]; then
+        echoContent red " ---> $(t CHAIN_RELAY_ROUTE_FAILED)"
+        return 1
+    fi
+    writeChainInbound "${chainPort}" "${chainMethod}" "${chainKey}" || return 1
+    if ! jsonWriteFile "${SINGBOX_FRAGMENT_DIR}/chain_outbound.json" "${chainOutboundJson}" false; then
+        echoContent red " ---> $(t CHAIN_RELAY_OUTBOUND_FAILED)"
+        return 1
+    fi
+    if ! jsonWriteFile "${SINGBOX_FRAGMENT_DIR}/chain_route.json" "${relayRouteJson}" false; then
         echoContent red " ---> $(t CHAIN_RELAY_ROUTE_FAILED)"
         return 1
     fi
@@ -12579,9 +12577,9 @@ migrateChainEntryState() {
     local old mode name=chain_1 hops entry="" fragment="" state nodeId
     [[ -f "${CHAIN_ENTRY_INFO}" ]] || return 0
     if [[ -f "${CHAIN_MULTI_INFO}" ]]; then
-        # 上次转到一半（新状态已经写好）：收掉旧文件、路由重新生成
+        # 上次转到一半（新状态已经写好）：路由重新生成、收掉旧文件
+        generateMultiChainRouteConfig || return 1
         rm -f "${CHAIN_ENTRY_INFO}" "${SINGBOX_FRAGMENT_DIR}/chain_outbound.json"
-        generateMultiChainRouteConfig
         chainEntryMigrated=true
         return 0
     fi
@@ -12620,8 +12618,9 @@ migrateChainEntryState() {
         rm -f "${SINGBOX_FRAGMENT_DIR}/chain_outbound_${name}.json"
         return 1
     fi
+    # 路由生成不出来就留着旧状态返回 1：下次启动走上面「转到一半」那支接着做
+    generateMultiChainRouteConfig || return 1
     rm -f "${CHAIN_ENTRY_INFO}" "${SINGBOX_FRAGMENT_DIR}/chain_outbound.json"
-    generateMultiChainRouteConfig
     chainEntryMigrated=true
     echoContent yellow " ---> $(t CHAIN_ENTRY_MIGRATED "${name}")"
     if jq -e '.protocol_routing.enabled == true' <<<"${old}" >/dev/null 2>&1; then
@@ -13339,8 +13338,8 @@ chainLinkBuild() {
         '{name: $name, ip: $ip, port: $port, method: $method, password: $key}')
 }
 
-# chainStoreExit ENTRY FRAGMENT [IS_DEFAULT=false] → 出口落盘：出站片段 chain_outbound_<名字>.json 加出口表里的条目，
-# IS_DEFAULT 为 true 时同时设成默认出口。出口表没写成就把片段收回：留着的话合并时多出一个没人认的出站
+# chainStoreExit ENTRY FRAGMENT [IS_DEFAULT=false] [RULE_TYPE RULE_VALUE] → 出口落盘：出站片段 chain_outbound_<名字>.json 加出口表里的条目，
+# IS_DEFAULT 为 true 时设成默认出口，给了 RULE_TYPE 就同一次写入里记下它的第一条规则。出口表没写成就把片段收回：留着的话合并时多出一个没人认的出站
 chainStoreExit() {
     local entry=$1 file
     file="${SINGBOX_FRAGMENT_DIR}/chain_outbound_$(jq -r '.name' <<<"${entry}").json"
@@ -13348,8 +13347,9 @@ chainStoreExit() {
         echoContent red " ---> $(t EXT_CONFIG_FAILED)"
         return 1
     fi
-    if ! chainFileModify "${CHAIN_MULTI_INFO}" '.chains += [$e] | if $d then .default_chain = $e.name else . end' \
-        --argjson e "${entry}" --argjson d "${3:-false}"; then
+    if ! chainFileModify "${CHAIN_MULTI_INFO}" '.chains += [$e] | if $d then .default_chain = $e.name else . end
+        | if $type == "" then . else .rules += [{type: $type, value: $value, chain: $e.name}] end' \
+        --argjson e "${entry}" --argjson d "${3:-false}" --arg type "${4:-}" --arg value "${5:-}"; then
         rm -f "${file}"
         return 1
     fi
@@ -13358,13 +13358,13 @@ chainStoreExit() {
 # chainFinishAdd ENTRY FRAGMENT DETAIL → 添加向导的收尾：出口落盘（chainRuleType 是 default 就设成默认出口）、记下第一条规则、
 # 打印结果。DETAIL 是结果里说明这个出口通向哪的那一行
 chainFinishAdd() {
-    local entry=$1 name isDefault=false
+    local entry=$1 name isDefault=false ruleType=""
     name=$(jq -r '.name' <<<"${entry}")
-    [[ "${chainRuleType}" == "default" ]] && isDefault=true
-    chainStoreExit "${entry}" "$2" "${isDefault}" || return 1
     case "${chainRuleType}" in
-        preset | custom | ip_cidr | geoip | geosite) addRuleToConfig "${chainRuleType}" "${chainRuleValue}" "${name}" || return 1 ;;
+        default) isDefault=true ;;
+        preset | custom | ip_cidr | geoip | geosite) ruleType=${chainRuleType} ;;
     esac
+    chainStoreExit "${entry}" "$2" "${isDefault}" "${ruleType}" "${chainRuleValue}" || return 1
     echoContent green "\n ---> $(t CHAIN_ADDED): [${name}]$([[ "${isDefault}" == "true" ]] && echo " ($(t DEFAULT_CHAIN))")"
     echoContent green "   $3"
     echoContent green "   $(t RULES): $(chainRuleLabel "${chainRuleType}" "${chainRuleValue}")"
@@ -13378,12 +13378,34 @@ addChainToConfig() {
 # chainRevertTable OLD_STATE → 出口表改了、sing-box 却不认：写回 OLD_STATE，收掉它里面没有的出口片段，路由按它重新生成。
 # 留着没生效的改动，之后每次重启内核都会撞上同一个错
 chainRevertTable() {
-    local old=$1 name
+    local old=$1 added name
     [[ -n "${old}" ]] || return 0
-    for name in $(jq -r --argjson old "${old}" '[.chains[].name] - [$old.chains[].name] | .[]' "${CHAIN_MULTI_INFO}" 2>/dev/null); do
+    added=$(jq -r --argjson old "${old}" '[.chains[].name] - [$old.chains[].name] | .[]' "${CHAIN_MULTI_INFO}" 2>/dev/null)
+    # 表写回了才收片段：先收的话，写回失败就剩一张指着不存在出站的表
+    writeChainInfoAtomic "${CHAIN_MULTI_INFO}" "${old}" || return 1
+    for name in ${added}; do
         rm -f "${SINGBOX_FRAGMENT_DIR}/chain_outbound_${name}.json"
     done
-    writeChainInfoAtomic "${CHAIN_MULTI_INFO}" "${old}" && generateMultiChainRouteConfig
+    generateMultiChainRouteConfig
+}
+
+# chainCommitTable OLD_STATE FAIL_MESSAGE → 出口表改完之后让它生效：没接的 Xray 接上、生成路由、sing-box 合并，都过了才重载内核。
+# 任一步不过就把出口表改回 OLD_STATE、这次刚接的线拆掉，打印 FAIL_MESSAGE 并返回 1，内核不动
+chainCommitTable() {
+    local wiredNow=""
+    xrayChainUnwired && wiredNow=1
+    if ! multiChainEnsureXrayWired || ! generateMultiChainRouteConfig || ! singBoxMergeConfig; then
+        # 线不拆的话 Xray 下次启动就把流量交给 sing-box 里还没有的桥；has_xray 又随表改回去了，重试时接线那步认为已经接好、不再补
+        if [[ -n "${wiredNow}" ]]; then
+            rm -f "${XRAY_CONF_DIR}/chain_outbound.json"
+            jq -e '.has_xray == true' <<<"$1" >/dev/null 2>&1 || rm -f "${SINGBOX_FRAGMENT_DIR}/chain_bridge_inbound.json"
+            writeXrayRouting
+        fi
+        chainRevertTable "$1"
+        echoContent red " ---> $2"
+        return 1
+    fi
+    reloadCore
 }
 
 # 添加规则到配置
@@ -13726,8 +13748,10 @@ finalizeMultiChainConfig() {
 
     multiChainRestoreAccounts "${infoFile}" || return 1
 
-    # 生成路由配置
-    generateMultiChainRouteConfig
+    if ! generateMultiChainRouteConfig; then
+        echoContent red " ---> $(t CHAIN_RELAY_ROUTE_FAILED)"
+        return 1
+    fi
 
     # 如果有 Xray，创建 SOCKS5 桥接入站并先接好 Xray：之后 sing-box 起不来时 Xray 用户是断网，不是静默直连
     # sniff/resolve 在 generateMultiChainRouteConfig 路由配置中以 action 形式注入
@@ -13757,11 +13781,12 @@ chainIsExitMachine() {
 }
 
 # generateMultiChainRouteConfig → 写 chain_route.json：入口的出口表与分流规则，加上本机当链式出口时收进来的那一路。
-# 出口机没有入口状态时当成「没有出口、没有规则、默认直连」；经链路进来的流量和本机自己的流量走同一张规则表
+# 出口机没有入口状态时当成「没有出口、没有规则、默认直连」；经链路进来的流量和本机自己的流量走同一张规则表。
+# 状态读不懂或路由没生成出来返回 1，原来的 chain_route.json 不动：调用方必须查，不查的话旧路由照样合并得过、改动却没生效
 generateMultiChainRouteConfig() {
     local state='{"chains":[],"rules":[],"default_chain":"direct","has_xray":false}' isEntry=false exitStrategy=""
     if [[ -f "${CHAIN_MULTI_INFO}" ]]; then
-        state=$(cat "${CHAIN_MULTI_INFO}")
+        state=$(jq -ce 'select(type == "object")' "${CHAIN_MULTI_INFO}" 2>/dev/null) || return 1
         isEntry=true
     fi
 
@@ -13908,7 +13933,7 @@ generateMultiChainRouteConfig() {
 
     # 确保 direct 出站存在（不写 domain_strategy，详见 ensureSingBoxInstalled 注释）
     if [[ ! -f "${SINGBOX_FRAGMENT_DIR}/01_direct_outbound.json" ]]; then
-        jq -n '{outbounds: [{type: "direct", tag: "direct"}]}' >"${SINGBOX_FRAGMENT_DIR}/01_direct_outbound.json"
+        singBoxConfigPath="${SINGBOX_FRAGMENT_DIR}/" ensureDirectOutbound || return 1
     fi
 
     # 生成最终路由配置
@@ -13933,7 +13958,7 @@ generateMultiChainRouteConfig() {
             })
         } + (if ($ruleSets | length) > 0 then {experimental: {cache_file: {enabled: true, path: $cache}}} else {} end)' | chainRouteLazyResolve)
 
-    echo "${routeConfig}" > ${SINGBOX_FRAGMENT_DIR}/chain_route.json
+    jsonWriteFile "${SINGBOX_FRAGMENT_DIR}/chain_route.json" "${routeConfig}" false
 }
 
 # 配置 Xray 链式转发
@@ -14149,6 +14174,7 @@ showMultiChainStatus() {
     echoContent green "╠══════════════════════════════════════════════════════════════╣"
     echoContent yellow "  $(t CHAIN_STATUS_ROLE): $(t CHAIN_STATUS_ROLE_ENTRY)"
     echoContent yellow "  $(t CHAIN_STATUS_RUN): ${status}"
+    xrayChainUnwired && echoContent yellow "  ⚠ $(t CHAIN_STATUS_XRAY_UNWIRED)"
     echoContent yellow "  $(t CHAIN_STATUS_COUNT): ${chainCount}"
     echoContent yellow "  $(t CHAIN_DEFAULT_OUTBOUND): ${defaultChain}"
     echoContent green "╠══════════════════════════════════════════════════════════════╣"
@@ -14183,14 +14209,7 @@ multiChainAddChain() {
         2) return 0 ;;
         *) return 1 ;;
     esac
-    multiChainEnsureXrayWired || return 1
-    generateMultiChainRouteConfig
-    if ! singBoxMergeConfig; then
-        chainRevertTable "${tableBefore}"
-        echoContent red " ---> $(t CHAIN_MERGE_FAILED_ADD)"
-        return 1
-    fi
-    reloadCore
+    chainCommitTable "${tableBefore}" "$(t CHAIN_MERGE_FAILED_ADD)" || return 1
     echoContent green " ---> $(t CHAIN_CONFIG_UPDATED)"
 }
 
@@ -14219,15 +14238,8 @@ multiChainAdvancedMenu() {
     3)
         tableBefore=$(cat "${CHAIN_MULTI_INFO}" 2>/dev/null)
         configureMultiChainRules || return 1
-        multiChainEnsureXrayWired
-        generateMultiChainRouteConfig
-        if singBoxMergeConfig; then
-            reloadCore
-            echoContent green " ---> $(t CHAIN_CONFIG_UPDATED)"
-        else
-            chainRevertTable "${tableBefore}"
-            echoContent red " ---> $(t CHAIN_MERGE_FAILED_RULES)"
-        fi
+        chainCommitTable "${tableBefore}" "$(t CHAIN_MERGE_FAILED_RULES)" || return 1
+        echoContent green " ---> $(t CHAIN_CONFIG_UPDATED)"
         ;;
     4)
         setDefaultChain
@@ -14299,9 +14311,8 @@ removeMultiChainOutbound() {
     else
         multiChainEnsureXrayWired
     fi
-    generateMultiChainRouteConfig
-    # 删除语义：物理删除已完成，merge 失败说明剩余配置仍有问题，告警不阻断
-    if ! singBoxMergeConfig; then
+    # 不改回：删除后还合并不过，原因在剩下的配置里，改回的话坏出口就没法一个个删掉来修
+    if ! generateMultiChainRouteConfig || ! singBoxMergeConfig; then
         echoContent yellow " ---> $(t CHAIN_REMOVE_ONE_MERGE_WARN)"
     fi
     reloadCore
@@ -14330,15 +14341,7 @@ setDefaultChain() {
     local tableBefore
     tableBefore=$(cat "${infoFile}")
     chainFileModify "${infoFile}" '.default_chain = $name' --arg name "${newDefault}" || return 1
-
-    # 重新生成路由配置
-    generateMultiChainRouteConfig
-    if ! singBoxMergeConfig; then
-        chainRevertTable "${tableBefore}"
-        echoContent red " ---> $(t CHAIN_MERGE_FAILED_DEFAULT)"
-        return 1
-    fi
-    reloadCore
+    chainCommitTable "${tableBefore}" "$(t CHAIN_MERGE_FAILED_DEFAULT)" || return 1
 
     echoContent green " ---> $(t CHAIN_DEFAULT_SET_DONE "${newDefault}")"
 }
@@ -18312,6 +18315,18 @@ _doctorCheckConfig() {
     fi
     _doctorRow "$(t DOCTOR_CHECK_PROTOCOLS)" pass "${count}"
     _doctorCheckRealityLocalDest
+    _doctorCheckChainWiring
+}
+
+# _doctorCheckChainWiring → 有出口表又装了 Xray 协议的机器上，Xray 得接进出口表：没接时 Xray 账号从本机直连，菜单里却照样列着出口。
+# 没有出口表或没装 Xray 协议不出这一行
+_doctorCheckChainWiring() {
+    [[ -f "${CHAIN_MULTI_INFO}" && -n "$(scanInstalledProtocols "${XRAY_CONF_DIR}/" 2>/dev/null | tr -d ',')" ]] || return 0
+    if xrayChainUnwired; then
+        _doctorRow "$(t DOCTOR_CHECK_CHAIN_WIRING)" fail "$(t DOCTOR_DETAIL_CHAIN_UNWIRED)"
+    else
+        _doctorRow "$(t DOCTOR_CHECK_CHAIN_WIRING)" pass "chain_outbound.json"
+    fi
 }
 
 # _doctorCheckRealityLocalDest → 目标是本机域名（在 127.0.0.1 上）的 Reality 入站，那个端口得有人听：
