@@ -2143,22 +2143,15 @@ done
 echo ""
 
 # ============================================================================
-# lib 模块清单：install.sh 里每一处手打的清单都必须与 ls lib/ 一致（自举健康检查、损坏清理、raw 文件表、
-# source 顺序、回滚下载、自更新下载、doctor 各有一份，少一处新模块就在那条路径上不落地）
+# lib 模块清单：install.sh 里只有 _LIB_MODULES 一处（自举健康检查、source 顺序、doctor 都读它），必须与 ls lib/ 一致。
+# 更新与回滚整个目录换，不认清单
 # ============================================================================
 
 echo -e "${BLUE}[lib] 模块清单 ↔ ls lib/${NC}"
 
 LIB_ON_DISK=$(ls lib/*.sh | sed 's#^lib/##; s/\.sh$//' | sort | tr '\n' ' ')
-LIB_LIST_LINES=$(grep -nE 'for [_a-z]+ in i18n constants [a-z -]+; do|libFiles=\(' install.sh)
-assert_equals "8" "$(wc -l <<<"${LIB_LIST_LINES}" | tr -d ' ')" "install.sh 里有 8 处模块清单"
-while IFS= read -r _line; do
-    _mods=$(sed -E 's/.* in (i18n[a-z -]*); do.*/\1/; s/.*libFiles=\(([^)]*)\).*/\1/; s/\.sh//g' <<<"${_line}" | tr ' ' '\n' | sort | tr '\n' ' ')
-    assert_equals "${LIB_ON_DISK}" "${_mods}" "模块清单与 lib/ 一致: install.sh:${_line%%:*}"
-done <<<"${LIB_LIST_LINES}"
-for _m in ${LIB_ON_DISK}; do
-    assert_equals "yes" "$(grep -qF -- "${_m}.sh" install.sh && echo yes || echo no)" "install.sh 里写着 ${_m}.sh（从 GitHub 回滚靠它判断目标版本有没有这个模块）"
-done
+assert_equals "1" "$(grep -cE 'i18n constants|i18n\.sh constants\.sh' install.sh)" "install.sh 里手写的模块清单只有一处"
+assert_equals "${LIB_ON_DISK}" "$(sed -n 's/^_LIB_MODULES=(\(.*\))$/\1/p' install.sh | tr ' ' '\n' | sort | tr '\n' ' ')" "_LIB_MODULES 与 lib/ 一致"
 assert_contains "$(sed -n '/^_required_lib_fns=(/,/^)/p' install.sh)" "carpoolJudge" "_required_lib_fns 含拼车入口函数，lib/carpool.sh 没加载会在启动时报出"
 
 echo ""
@@ -5860,49 +5853,169 @@ assert_equals "server_name sub.example.org;|yes" "$(grep -m1 -o 'server_name [^ 
 
 echo ""
 
-echo -e "${YELLOW}=== 测试 rollbackScript 从 GitHub 回滚 ===${NC}"
+echo -e "${YELLOW}=== 测试脚本更新与回滚：release 整套下到暂存目录，校验过了才换进安装根 ===${NC}"
 
-RB_FN=$(sed -n '/^rollbackScript() {/,/^}/p' install.sh)
-assert_not_empty "${RB_FN}" "rollbackScript：抽到函数原文"
-RB_ROOT="${MOCK_ROOT}/rollback.root"
-RB_TAG="${MOCK_ROOT}/rollback.tag"
+REL_FNS=$(sed -n '/^releaseFetch() {/,/^}/p;/^releaseTreeStage() {/,/^}/p;/^scriptTreeCommit() {/,/^}/p;/^compareVersions() {/,/^}/p;/^rollbackScript() {/,/^}/p;/^updateV2RayAgent() {/,/^}/p' install.sh)
+assert_equals "6" "$(grep -c '^[a-zA-Z0-9]*() {$' <<<"${REL_FNS}")" "更新与回滚：六个函数都抽到原文"
+REL_SITE="${MOCK_ROOT}/rel.site"
+REL_ROOT="${MOCK_ROOT}/rel.root"
+REL_TMP="${MOCK_ROOT}/rel.tmp"
+REL_LOG="${MOCK_ROOT}/rel.log"
+REL_SRC="${MOCK_ROOT}/rel.src"
 
-# $1：目标 tag 的 install.sh 提不提 carpool.sh（yes|no）；$2：那个 tag 下有没有 lib/carpool.sh（yes|no）。输出退出码
-run_rb() {
+# mk_rel WHERE VERSION MODULE… → 在假的 release 站点的 WHERE（download/<tag> 或 latest/download）下摆四个资产；REL_BREAK 点名的模块写成语法不通的
+mk_rel() {
+    local dir="${REL_SITE}/$1" ver=$2 m work="${MOCK_ROOT}/rel.work"
+    shift 2
+    rm -rf "${work}" "${dir}" && mkdir -p "${dir}" "${work}/lib" "${work}/shell/lang"
+    for m in "$@"; do echo "# ${ver} ${m}" >"${work}/lib/${m}.sh"; done
+    [[ -z "${REL_BREAK:-}" ]] || echo 'if then' >"${work}/lib/${REL_BREAK}.sh"
+    echo "# ${ver} zh" >"${work}/shell/lang/zh_CN.sh"
+    echo "# ${ver} en" >"${work}/shell/lang/en_US.sh"
+    echo "${ver}" >"${work}/VERSION"
+    echo "# ${ver} install" >"${dir}/install.sh"
+    tar -czf "${dir}/lib_bundle.tar.gz" -C "${work}" lib shell VERSION
+    (cd "${dir}" && sha256sum install.sh >install.sh.sha256 && sha256sum lib_bundle.tar.gz >lib_bundle.tar.gz.sha256)
+    rm -rf "${work}"
+}
+# mk_root → 一个 1.5.0 的安装根，模块比 1.4.1 多一个 carpool；顺手清掉取过的地址记录与临时目录
+mk_root() {
     local m
-    rm -rf "${RB_ROOT}" "${RB_TAG}"
-    mkdir -p "${RB_ROOT}/lib" "${RB_ROOT}/shell/lang" "${RB_TAG}/lib" "${RB_TAG}/shell/lang"
-    for m in i18n constants utils json-utils system-detect protocol-registry carpool; do
-        echo "# new ${m}" >"${RB_ROOT}/lib/${m}.sh"
-        echo "# old ${m}" >"${RB_TAG}/lib/${m}.sh"
-    done
-    [[ "$2" == yes ]] || rm -f "${RB_TAG}/lib/carpool.sh"
-    printf 'libFiles=(i18n.sh constants.sh utils.sh json-utils.sh system-detect.sh protocol-registry.sh%s)\n' "$([[ "$1" == yes ]] && echo ' carpool.sh')" >"${RB_TAG}/install.sh"
-    echo '# zh' >"${RB_TAG}/shell/lang/zh_CN.sh"
-    echo '# en' >"${RB_TAG}/shell/lang/en_US.sh"
-    echo 1.5.0 >"${RB_ROOT}/VERSION"
-    printf '1\ny\n' | env PROXY_AGENT_DIR="${RB_ROOT}" RB_TAG="${RB_TAG}" RB_FN="${RB_FN}" V2RAY_LANG=zh_CN bash -c '
+    rm -rf "${REL_ROOT}" "${REL_TMP}" "${REL_LOG}" && mkdir -p "${REL_ROOT}/lib" "${REL_ROOT}/shell/lang" "${REL_TMP}"
+    for m in i18n utils carpool; do echo "# 1.5.0 ${m}" >"${REL_ROOT}/lib/${m}.sh"; done
+    echo "# 1.5.0 zh" >"${REL_ROOT}/shell/lang/zh_CN.sh"
+    echo 1.5.0 >"${REL_ROOT}/VERSION"
+    echo "# 1.5.0 install" >"${REL_ROOT}/install.sh"
+}
+REL_OLD_STATE="1.5.0|# 1.5.0 install|carpool.sh=# 1.5.0 carpool i18n.sh=# 1.5.0 i18n utils.sh=# 1.5.0 utils "
+# rel_state → 安装根现在的样子：版本号|install.sh 的内容|lib 里每个文件与它的第一行
+rel_state() {
+    echo "$(cat "${REL_ROOT}/VERSION")|$(cat "${REL_ROOT}/install.sh")|$(cd "${REL_ROOT}/lib" && for f in *; do printf '%s=%s ' "${f}" "$(head -1 "${f}")"; done)"
+}
+rel_inode() { ls -i "${REL_ROOT}/install.sh" | awk '{print $1}'; }
+# run_rel CODE → 子 shell 里执行 CODE：curl 是从假站点取文件的桩（取过的地址记进 REL_LOG），临时目录收在 REL_TMP
+run_rel() {
+    env PROXY_AGENT_DIR="${REL_ROOT}" TMPDIR="${REL_TMP}" REL_SITE="${REL_SITE}" REL_LOG="${REL_LOG}" REL_SRC="${REL_SRC}" REL_FNS="${REL_FNS}" V2RAY_LANG=zh_CN bash -c '
         source lib/i18n.sh; source lib/utils.sh
-        listScriptVersions() { scriptVersionList=("github:v1.4.1"); }
-        backupScript() { echo "${PROXY_AGENT_DIR}/backup/x"; }
-        verifyInstallSHA256() { return 0; }
-        wget() {
+        eval "${REL_FNS}"
+        curl() {
             local out url
-            while [[ $# -gt 0 ]]; do case "$1" in -O) out=$2; shift 2 ;; -*) shift ;; *) url=$1; shift ;; esac; done
-            [[ -f "${RB_TAG}/${url#*/v1.4.1/}" ]] || return 8
-            cp "${RB_TAG}/${url#*/v1.4.1/}" "${out}"
+            while [[ $# -gt 0 ]]; do case "$1" in -o) out=$2; shift 2 ;; --connect-timeout | -m) shift 2 ;; -*) shift ;; *) url=$1; shift ;; esac; done
+            echo "${url#*/releases/}" >>"${REL_LOG}"
+            [[ -f "${REL_SITE}/${url#*/releases/}" ]] || return 22
+            cp "${REL_SITE}/${url#*/releases/}" "${out}"
         }
-        eval "${RB_FN}"
+        '"$1"
+}
+
+mk_rel download/v1.4.1 1.4.1 i18n utils
+mk_rel latest/download 1.6.0 i18n utils carpool topo
+mk_root
+_out=$(run_rel 'd=$(releaseTreeStage v1.4.1 script); echo "rc=$? $(cd "${d}" && find . -type f | LC_ALL=C sort | tr "\n" " ")"; rm -rf "${d}"' 2>&1)
+assert_equals "rc=0 ./VERSION ./install.sh ./lib/i18n.sh ./lib/utils.sh ./shell/lang/en_US.sh ./shell/lang/zh_CN.sh " "${_out}" "暂存：给了 tag、要脚本时整套下来，解开后只剩要落地的文件（压缩包与 .sha256 不留）"
+assert_equals "download/v1.4.1/lib_bundle.tar.gz download/v1.4.1/lib_bundle.tar.gz.sha256 download/v1.4.1/install.sh download/v1.4.1/install.sh.sha256" "$(paste -sd' ' "${REL_LOG}")" \
+    "暂存：四个资产都从那个 tag 的 release 取"
+rm -f "${REL_LOG}"
+_out=$(run_rel 'd=$(releaseTreeStage ""); echo "rc=$? $(cat "${d}/VERSION") $([[ -e "${d}/install.sh" ]] && echo script || echo noscript)"; rm -rf "${d}"' 2>&1)
+assert_equals "rc=0 1.6.0 noscript|latest/download/lib_bundle.tar.gz latest/download/lib_bundle.tar.gz.sha256" "${_out}|$(paste -sd' ' "${REL_LOG}")" \
+    "暂存：不给 tag 取最新 release、不要脚本时只下模块包（自举走这条，不经 GitHub API）"
+
+# rel_bad FRAGMENT WHAT → 现在的 v1.4.1 是坏的：暂存得返回 1、说出原因、不留临时目录；验完把 v1.4.1 摆回好的
+rel_bad() {
+    _out=$(run_rel 'd=$(releaseTreeStage v1.4.1 script); echo "rc=$? dir=${d}"' 2>&1)
+    assert_equals "rc=1 dir=|0" "$(tail -1 <<<"${_out}")|$(find "${REL_TMP}" -mindepth 1 | wc -l | tr -d ' ')" "暂存（$2）：返回 1，不留临时目录"
+    assert_contains "${_out}" "$1" "暂存（$2）：说出原因"
+    mk_rel download/v1.4.1 1.4.1 i18n utils
+}
+echo tampered >>"${REL_SITE}/download/v1.4.1/lib_bundle.tar.gz"
+rel_bad "lib_bundle.tar.gz 的 SHA256 对不上" "模块包被改过"
+echo tampered >>"${REL_SITE}/download/v1.4.1/install.sh"
+rel_bad "install.sh 的 SHA256 对不上" "脚本被改过"
+rm -f "${REL_SITE}/download/v1.4.1/install.sh.sha256"
+rel_bad "下载失败" "release 少一个资产"
+REL_BREAK=utils mk_rel download/v1.4.1 1.4.1 i18n utils
+rel_bad "lib/utils.sh" "包的 SHA256 对、里面有个模块语法不通"
+rm -f "${REL_LOG}"
+_out=$(run_rel 'releaseTreeStage "v1;id" script; echo "rc=$?"' 2>&1)
+assert_equals "rc=1|no" "$(tail -1 <<<"${_out}")|$([[ -e "${REL_LOG}" ]] && echo yes || echo no)" "暂存：不像版本号的 tag 直接拒绝，一个请求都不发"
+
+# 落地：先在安装根里抄成 .new，全抄完才改名换上
+mk_root
+rm -rf "${REL_SRC}" && mkdir -p "${REL_SRC}/lib" "${REL_SRC}/shell/lang"
+echo "# new i18n" >"${REL_SRC}/lib/i18n.sh"
+echo "# new zh" >"${REL_SRC}/shell/lang/zh_CN.sh"
+echo 9.9.9 >"${REL_SRC}/VERSION"
+echo "# new install" >"${REL_SRC}/install.sh"
+_inode=$(rel_inode)
+_out=$(run_rel 'scriptTreeCommit "${REL_SRC}"; echo "rc=$?"')
+assert_equals "rc=0|9.9.9|# new install|i18n.sh=# new i18n |# new zh" "${_out}|$(rel_state)|$(cat "${REL_ROOT}/shell/lang/zh_CN.sh")" "落地：四样都换成新的，lib 整个换（新版本没有的 utils、carpool 不留）"
+assert_equals "700|replaced|" "$(stat -c %a "${REL_ROOT}/install.sh" 2>/dev/null || stat -f %Lp "${REL_ROOT}/install.sh")|$([[ "$(rel_inode)" != "${_inode}" ]] && echo replaced || echo rewritten)|$(find "${REL_ROOT}" -name '*.new' -o -name '*.old' | head -1)" \
+    "落地：install.sh 是改名换上的新文件（正在跑的那份不被原地改写），权限 700，不留 .new / .old"
+assert_equals "# new i18n|9.9.9" "$(cat "${REL_SRC}/lib/i18n.sh")|$(cat "${REL_SRC}/VERSION")" "落地：来源目录不动（本地备份回滚完还在）"
+mk_root
+_out=$(run_rel 'mkdir -p "${TMPDIR}/only" "${TMPDIR}/none" && echo 2.0.0 >"${TMPDIR}/only/VERSION"; scriptTreeCommit "${TMPDIR}/only"; echo "rc=$?"; scriptTreeCommit "${TMPDIR}/none"; echo "rc=$?"' | paste -sd' ' -)
+assert_equals "rc=0 rc=1|2.0.0|${REL_OLD_STATE#*|}" "${_out}|$(rel_state)" "落地：来源里有哪样换哪样；一样都没有返回 1（空的备份不能报成回退成功）"
+mk_root
+_out=$(run_rel 'cp() { [[ "$2" != */VERSION ]] && command cp "$@"; }; scriptTreeCommit "${REL_SRC}"; echo "rc=$?"')
+assert_equals "rc=1|${REL_OLD_STATE}|" "${_out}|$(rel_state)|$(find "${REL_ROOT}" -name '*.new' | head -1)" "落地：抄到一半失败（磁盘满）时安装根原样不动，抄了一半的 .new 清掉"
+
+# run_rb PICK → rollbackScript 选中 PICK（github:<tag> 或 local:<目录>）并确认；备份函数被调时往 REL_LOG 记一笔。打印退出码
+run_rb() {
+    printf '1\ny\n' | REL_PICK="$1" run_rel '
+        listScriptVersions() { scriptVersionList=("${REL_PICK}"); }
+        backupScript() { echo backup >>"${REL_LOG}"; echo "${PROXY_AGENT_DIR}/backup/x"; }
         rollbackScript' >/dev/null 2>&1
     echo $?
 }
+mk_root
+assert_equals "0|1.4.1|# 1.4.1 install|i18n.sh=# 1.4.1 i18n utils.sh=# 1.4.1 utils " "$(run_rb github:v1.4.1)|$(rel_state)" \
+    "rollbackScript（GitHub）：脚本、模块、版本号都是目标版本的，目标版本没有的模块（carpool）不留"
+assert_equals "# 1.4.1 zh|0" "$(cat "${REL_ROOT}/shell/lang/zh_CN.sh")|$(find "${REL_TMP}" -mindepth 1 | wc -l | tr -d ' ')" "rollbackScript（GitHub）：语言文件一并换，暂存目录用完删掉"
+mk_root
+echo tampered >>"${REL_SITE}/download/v1.4.1/install.sh"
+assert_equals "1|${REL_OLD_STATE}|0" "$(run_rb github:v1.4.1)|$(rel_state)|$(grep -c backup "${REL_LOG}")" "rollbackScript（GitHub）：校验不过就中止，一个文件都不动，也不先留一份用不上的备份"
+mk_rel download/v1.4.1 1.4.1 i18n utils
+mk_root
+REL_BAK="${REL_ROOT}/backup/v1.4.0_20260101_000000"
+mkdir -p "${REL_BAK}/lib" "${REL_BAK}/shell/lang"
+echo "# 1.4.0 i18n" >"${REL_BAK}/lib/i18n.sh"
+echo "# 1.4.0 zh" >"${REL_BAK}/shell/lang/zh_CN.sh"
+echo 1.4.0 >"${REL_BAK}/VERSION"
+echo "# 1.4.0 install" >"${REL_BAK}/install.sh"
+_inode=$(rel_inode)
+assert_equals "0|1.4.0|# 1.4.0 install|i18n.sh=# 1.4.0 i18n |backup" "$(run_rb "local:${REL_BAK}")|$(rel_state)|$(paste -sd' ' "${REL_LOG}")" "rollbackScript（本地）：换成备份里的那一套，不联网"
+assert_equals "# 1.4.0 install|replaced" "$(cat "${REL_BAK}/install.sh")|$([[ "$(rel_inode)" != "${_inode}" ]] && echo replaced || echo rewritten)" \
+    "rollbackScript（本地）：备份还在；install.sh 是改名换上的，不是往正在跑的文件里写"
+mk_root
+mkdir -p "${REL_ROOT}/backup/empty"
+assert_equals "1|${REL_OLD_STATE}" "$(run_rb "local:${REL_ROOT}/backup/empty")|$(rel_state)" "rollbackScript（本地）：备份里什么都没有时报失败，不说回退成功"
 
-assert_equals "0" "$(run_rb no no)" "rollbackScript（GitHub）：回到还没有 carpool 的版本照样成功"
-assert_equals "1.4.1|# old i18n" "$(cat "${RB_ROOT}/VERSION")|$(cat "${RB_ROOT}/lib/i18n.sh")" "rollbackScript（GitHub）：版本号与旧模块落盘"
-assert_equals "no" "$([[ -f "${RB_ROOT}/lib/carpool.sh" ]] && echo yes || echo no)" "rollbackScript（GitHub）：目标版本没有的模块删掉，与本地备份回滚一致"
-assert_equals "1" "$(run_rb yes no)" "rollbackScript（GitHub）：目标版本要 carpool 却下不到时中止"
-assert_equals "1.5.0|# new carpool" "$(cat "${RB_ROOT}/VERSION")|$(cat "${RB_ROOT}/lib/carpool.sh")" "rollbackScript（GitHub）：中止时一个文件都不动"
-assert_equals "0" "$(run_rb yes yes)" "rollbackScript（GitHub）：目标版本有 carpool 时照常下"
+# run_up API_VERSION [ANSWER] → updateV2RayAgent，本机是 v1.5.0；API_VERSION 是查到的最新版本号（空 = 查不到）。打印退出码
+run_up() {
+    printf '%s\n' "${2:-}" | REL_API="$1" run_rel '
+        SCRIPT_VERSION=v1.5.0 totalProgress=1
+        getLatestReleaseVersion() { echo "${REL_API}"; }
+        backupScript() { echo backup >>"${REL_LOG}"; echo "${PROXY_AGENT_DIR}/backup/x"; }
+        stdinIsTty() { return 1; }
+        menu() { echo menu >>"${REL_LOG}"; }
+        updateV2RayAgent 1' >/dev/null 2>&1
+    echo $?
+}
+mk_rel download/v1.6.0 1.6.0 i18n utils carpool topo
+mk_root
+assert_equals "0|1.6.0|# 1.6.0 install|carpool.sh=# 1.6.0 carpool i18n.sh=# 1.6.0 i18n topo.sh=# 1.6.0 topo utils.sh=# 1.6.0 utils " "$(run_up v1.6.0)|$(rel_state)" \
+    "自更新：脚本、模块、版本号整套换成最新 release 的（版本号取包里的 VERSION）"
+assert_equals "download/v1.6.0/lib_bundle.tar.gz download/v1.6.0/lib_bundle.tar.gz.sha256 download/v1.6.0/install.sh download/v1.6.0/install.sh.sha256 backup" "$(paste -sd' ' "${REL_LOG}")" \
+    "自更新：只取那个 tag 的四个 release 资产（不再逐个文件从 raw 取），全下完、校验过才备份"
+mk_root
+assert_equals "0|1.6.0|latest/download/lib_bundle.tar.gz" "$(run_up "")|$(cat "${REL_ROOT}/VERSION")|$(head -1 "${REL_LOG}")" "自更新（API 查不到版本号）：改取 latest 的 release 资产，照样校验，不退到没有校验的 master"
+mk_root
+echo tampered >>"${REL_SITE}/download/v1.6.0/lib_bundle.tar.gz"
+assert_equals "1|${REL_OLD_STATE}|0" "$(run_up v1.6.0)|$(rel_state)|$(grep -c backup "${REL_LOG}")" "自更新（模块包校验不过）：中止，本机一个文件都不动，不留备份"
+mk_rel download/v1.6.0 1.6.0 i18n utils carpool topo
+mk_root
+assert_equals "0|${REL_OLD_STATE}|menu" "$(run_up v1.5.0 n)|$(rel_state)|$(cat "${REL_LOG}")" "自更新（已是最新、答 n）：回菜单，什么都不下"
+rm -rf "${REL_SITE}" "${REL_ROOT}" "${REL_TMP}" "${REL_LOG}" "${REL_SRC}"
 
 # 回退前先备份当前版本，轮转只留 5 份：选中的那份恰好最老时不能被这次轮转删掉（原文执行；函数里有顶格的 }，按下一个函数截）
 BK_FN=$(awk '/^backupScript\(\) \{/{f=1} /^listScriptVersions\(\) \{/{f=0} f' install.sh)
@@ -5999,11 +6112,10 @@ assert_equals "rc=0 next=left|rc=1 next=left" "$(run_ra u1 "" "" y)|$(run_ra u1 
 assert_equals "2|1" "$(grep -c 'reuseInstallAccounts "${3:-}"' install.sh)|$(grep -c '是否使用上次安装的配置' install.sh)" \
     "沿用账号：Xray 与 sing-box 两个初始化函数走同一个判断，提问只有一处"
 rm -rf "${HI_DIR}"
-assert_equals "# old carpool" "$(cat "${RB_ROOT}/lib/carpool.sh")" "rollbackScript（GitHub）：carpool 换成目标版本的"
-rm -rf "${RB_ROOT}" "${RB_TAG}"
 
 # 本地备份回滚 + 配置快照：快照里 sing-box 片段是空的、Xray 有入站时跳过 sing-box 那半，不把整个回退撤销
-RB_LOCAL_FN=$(sed -n '/^rollbackScript() {/,/^}/p;/^backupConfigSnapshot() {/,/^}/p;/^restoreConfigSnapshot() {/,/^}/p' install.sh)
+RB_LOCAL_FN=$(sed -n '/^rollbackScript() {/,/^}/p;/^scriptTreeCommit() {/,/^}/p;/^backupConfigSnapshot() {/,/^}/p;/^restoreConfigSnapshot() {/,/^}/p' install.sh)
+RB_ROOT="${MOCK_ROOT}/rollback.root"
 RB_BAK="${MOCK_ROOT}/rollback.bak"
 rm -rf "${RB_ROOT}" "${RB_BAK}"
 mkdir -p "${RB_ROOT}/xray/conf" "${RB_ROOT}/sing-box/conf/config" "${RB_BAK}/config/xray/conf" "${RB_BAK}/config/sing-box/conf/config"

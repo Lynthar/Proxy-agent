@@ -59,15 +59,14 @@ jobs:
         if: ${{ steps.version.outputs.file_version != steps.latest.outputs.result }}
         run: |
           HASH=$(sha256sum install.sh | awk '{print $1}')
-          # Format matches sha256sum output so verifyInstallSHA256 in install.sh
-          # can `awk '{print $1}'` to extract the hash.
+          # sha256sum's own format: install.sh (releaseTreeStage) reads the first field as the hash.
           echo "${HASH}  install.sh" > install.sh.sha256
           echo "Computed SHA256: ${HASH}"
 
       - name: Build lib_bundle.tar.gz + SHA256
         if: ${{ steps.version.outputs.file_version != steps.latest.outputs.result }}
         run: |
-          # What install.sh's _bootstrap_libs fetches when lib/ is missing, with its SHA256 alongside.
+          # What install.sh (releaseTreeStage) unpacks for bootstrap, self-update and rollback, with its SHA256 alongside.
           # Owned by root: root's tar restores the archived owner, and the runner's uid would own scripts root sources.
           tar --owner=0 --group=0 --numeric-owner -czf lib_bundle.tar.gz lib/ shell/lang/ VERSION
           BUNDLE_HASH=$(sha256sum lib_bundle.tar.gz | awk '{print $1}')
@@ -150,17 +149,15 @@ jobs:
               }
             }
 
-            // install.sh — primary script asset. Allows pinned download via
+            // install.sh: what the README command downloads, from
             // https://github.com/Lynthar/Proxy-agent/releases/latest/download/install.sh
-            // so README install command can move off the master raw URL (which
-            // bypasses verifyInstallSHA256 because master has no release tag).
             await uploadAsset('install.sh', 'install.sh');
 
-            // install.sh.sha256 — used by verifyInstallSHA256 during self-update.
+            // install.sh.sha256: self-update and rollback check the script against it.
             await uploadAsset('install.sh.sha256', 'install.sh.sha256');
 
-            // lib_bundle.tar.gz + .sha256 — used by install.sh's _bootstrap_libs
-            // to grab lib/ + shell/lang/ when they're missing on first run.
+            // lib_bundle.tar.gz and its .sha256: lib/, shell/lang/ and VERSION,
+            // for bootstrap, self-update and rollback.
             await uploadAsset('lib_bundle.tar.gz', 'lib_bundle.tar.gz');
             await uploadAsset('lib_bundle.tar.gz.sha256', 'lib_bundle.tar.gz.sha256');
 

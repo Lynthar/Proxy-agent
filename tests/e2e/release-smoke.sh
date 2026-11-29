@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # release-smoke.sh OLD_TAG STAGE → 一次性 Debian 容器里从 Release 装机。readme / update 验已发布的 Release（run.sh release 调）：README 那一行
 # 原样装一次，再从 OLD_TAG 装起、菜单 17 自更新到最新、菜单 22 回滚。tree 从 OLD_TAG 装起后把工作树盖上去，等于自更新到这棵树（run.sh upgrade 调）
+# selfupdate 装上工作树，让它自己的更新器对着已发布的 Release 自举、更新、回滚（run.sh selfupdate 调）
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/assert.sh"
 
 OLD_TAG=$1
@@ -41,6 +42,23 @@ installOldTag() {
 localBlockHas() {
     jq --arg a "$1" '[.routing.rules[]? | select(.ruleTag == "local-block-ip") | .ip[]?] | index($a) != null' \
         "${INSTALL_ROOT}/xray/conf/09_routing.json" 2>/dev/null || echo false
+}
+
+# releaseTree TAG DIR → 把 TAG 那版 Release 的 install.sh 与解开的 lib_bundle 放到 DIR，给 sameTree 比对
+releaseTree() {
+    mkdir -p "$2" && wget -qO "$2/install.sh" "${REPO_URL}/releases/download/$1/install.sh" &&
+        wget -qO "$2/bundle.tgz" "${REPO_URL}/releases/download/$1/lib_bundle.tar.gz" && tar -xzf "$2/bundle.tgz" -C "$2" && rm -f "$2/bundle.tgz"
+}
+
+# sameTree DIR [SCRIPT] → 安装根的 lib/、shell/lang/、VERSION（给了 SCRIPT 时连 install.sh）与 DIR 里的逐个比，连同落地用的中间文件，打印不同之处（空 = 相同）
+sameTree() {
+    {
+        diff -r "$1/lib" "${INSTALL_ROOT}/lib"
+        diff -r "$1/shell/lang" "${INSTALL_ROOT}/shell/lang"
+        cmp "$1/VERSION" "${INSTALL_ROOT}/VERSION"
+        [[ -z "${2:-}" ]] || cmp "$1/install.sh" "${INSTALL_ROOT}/install.sh"
+        find "${INSTALL_ROOT}" -maxdepth 2 \( -name '*.new' -o -name '*.old' \)
+    } 2>&1
 }
 
 case "${STAGE}" in
@@ -108,8 +126,50 @@ tree)
     assert_equals "active" "$(systemctl is-active xray 2>/dev/null)" "重启后 Xray 在跑"
     assert_equals "0" "$(V2RAY_LANG=en pasly </dev/null 2>&1 | grep -c 'started by an older version')" "再打开菜单不再提示"
     ;;
+selfupdate)
+    echo -e "${YELLOW}=== 这棵树的更新器对着真的 Release：只有脚本时自举，菜单 17 更新到 ${latestTag}，菜单 22 从本地备份、再从 GitHub 回滚到 ${OLD_TAG} ===${NC}"
+    releaseTree "${latestTag}" /tmp/rel-latest && releaseTree "${OLD_TAG}" /tmp/rel-old
+    assert_equals "0" "$?" "取到 ${latestTag} 与 ${OLD_TAG} 的 Release 资产作比对"
+    mkdir -p /root/lone && cp /src/install.sh /root/lone/install.sh
+    out=$(V2RAY_LANG=en bash /root/lone/install.sh doctor 2>&1 | sed 's/\x1b\[[0-9;]*m//g')
+    assert_contains "${out}" "[bootstrap] 拉取完成" "干净机器上只有 install.sh：自举拉到最新 Release 的模块包"
+    assert_equals "" "$(sameTree /tmp/rel-latest)" "自举部署的 lib/、shell/lang/、VERSION 与 ${latestTag} 的包逐个相同"
+    assert_equals "" "$(find "${INSTALL_ROOT}" ! -uid 0 -o ! -gid 0 2>&1)" "自举部署的文件都归 root"
+
+    # 装上这棵树，版本号写成一个老的：菜单 17 才会去更新，回滚菜单也不会把 OLD_TAG 标成当前版本
+    mkdir -p /root/pa && cp -r /src/install.sh /src/lib /src/shell /root/pa/ && echo 0.0.1 >/root/pa/VERSION
+    assert_equals "0" "$(realityQuick /root/pa/install.sh)" "这棵树（版本号写成 0.0.1）装一键 Reality 退出码 0"
+    assert_equals "0.0.1|same" "$(cat "${INSTALL_ROOT}/VERSION")|$(cmp -s /src/install.sh "${INSTALL_ROOT}/install.sh" && echo same)" "安装根里是这棵树的脚本"
+    printf '17\n' | V2RAY_LANG=en pasly >>"${LOG}" 2>&1
+    assert_equals "0" "$?" "菜单 17 自更新退出码 0"
+    assert_equals "" "$(sameTree /tmp/rel-latest script)" "自更新后 install.sh、lib/、shell/lang/、VERSION 与 ${latestTag} 的 Release 资产逐个相同"
+    assert_equals "" "$(find "${INSTALL_ROOT}/install.sh" "${INSTALL_ROOT}/lib" "${INSTALL_ROOT}/shell/lang" "${INSTALL_ROOT}/VERSION" ! -uid 0 -o ! -gid 0 2>&1)" "自更新换上的文件都归 root"
+    assert_equals "700" "$(stat -c %a "${INSTALL_ROOT}/install.sh")" "自更新后 install.sh 权限 700"
+    assert_equals "active" "$(systemctl is-active xray 2>/dev/null)" "自更新后 Xray 照常在跑"
+    bak=$(ls -1d "${INSTALL_ROOT}"/backup/v0.0.1_* 2>/dev/null | head -n 1)
+    assert_equals "same" "$(cmp -s /src/install.sh "${bak}/install.sh" && echo same)" "更新前留了一份备份，里面是更新前的脚本"
+
+    # 把这棵树的代码放回去跑回滚；先在 lib 里做两处记号，回滚后都得消失
+    cp -f /src/install.sh "${INSTALL_ROOT}/install.sh" && chmod 700 "${INSTALL_ROOT}/install.sh" &&
+        cp -f /src/lib/*.sh "${INSTALL_ROOT}/lib/" && cp -f /src/shell/lang/*.sh "${INSTALL_ROOT}/shell/lang/"
+    echo '# mark' >>"${INSTALL_ROOT}/lib/utils.sh" && echo '# stray' >"${INSTALL_ROOT}/lib/stray.sh"
+    listing=$(printf '22\n2\n0\n' | V2RAY_LANG=en pasly 2>&1 | sed 's/\x1b\[[0-9;]*m//g')
+    idx=$(sed -n "s/^\([0-9][0-9]*\)\. $(basename "${bak}") .*/\1/p" <<<"${listing}")
+    assert_not_empty "${idx}" "回滚菜单列出更新前的本地备份"
+    printf '22\n2\n%s\ny\nn\n' "${idx}" | V2RAY_LANG=en pasly >>"${LOG}" 2>&1
+    assert_equals "0" "$?" "菜单 22 从本地备份回滚退出码 0（不恢复配置）"
+    assert_equals "" "$(sameTree "${bak}" script)" "本地回滚后与备份逐个相同：lib 整个换回（记号与多出来的模块都不在了），备份还在"
+    # 刚才那次回滚又留了一份备份，GitHub 版本的序号往后挪了，重新取
+    listing=$(printf '22\n2\n0\n' | V2RAY_LANG=en pasly 2>&1 | sed 's/\x1b\[[0-9;]*m//g')
+    idx=$(sed -n "s/^\([0-9][0-9]*\)\. ${OLD_TAG} (GitHub)$/\1/p" <<<"${listing}")
+    assert_not_empty "${idx}" "回滚菜单列出 ${OLD_TAG}（GitHub）"
+    printf '22\n2\n%s\ny\n' "${idx}" | V2RAY_LANG=en pasly >>"${LOG}" 2>&1
+    assert_equals "0" "$?" "菜单 22 从 GitHub 回滚退出码 0"
+    assert_equals "" "$(sameTree /tmp/rel-old script)" "GitHub 回滚后 install.sh、lib/、shell/lang/、VERSION 与 ${OLD_TAG} 的 Release 资产逐个相同"
+    assert_contains "$(V2RAY_LANG=en pasly </dev/null 2>&1 | sed 's/\x1b\[[0-9;]*m//g')" "Core: Xray-core [Running]" "回滚后 pasly 打得开，Xray 照常在跑"
+    ;;
 *)
-    echo "usage: $0 OLD_TAG readme|update|tree" >&2
+    echo "usage: $0 OLD_TAG readme|update|tree|selfupdate" >&2
     exit 2
     ;;
 esac

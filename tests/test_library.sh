@@ -97,10 +97,55 @@ if grep -qF '[bootstrap]' "$WORK/boot-own.err"; then
     cat "$WORK/boot-own.err" >&2
     exit 1
 fi
+# 拉得到时：最新 release 的 lib_bundle 校验 SHA256 后整套部署到安装根。curl 换成从本地目录取文件的桩，只认 releases/latest/download 下的地址
+mkdir -p "$WORK/site" "$WORK/served"
+(cd "$ROOT" && tar -czf "$WORK/site/lib_bundle.tar.gz" lib shell/lang VERSION)
+(cd "$WORK/site" && sha256sum lib_bundle.tar.gz > lib_bundle.tar.gz.sha256)
+cat > "$WORK/served/curl" <<'SH'
+#!/usr/bin/env bash
+while [[ $# -gt 0 ]]; do case "$1" in -o) out=$2; shift 2 ;; --connect-timeout | -m) shift 2 ;; -*) shift ;; *) url=$1; shift ;; esac; done
+[[ "$url" == https://github.com/Lynthar/Proxy-agent/releases/latest/download/* && -f "$LIBRARY_TEST_SITE/${url##*/}" ]] || exit 22
+cp "$LIBRARY_TEST_SITE/${url##*/}" "$out"
+SH
+chmod 755 "$WORK/served/curl"
+# deployed DIR → DIR 里的 lib/、shell/lang/、VERSION 与这棵树逐个相同，没有落地用的中间文件
+deployed() {
+    diff -r "$ROOT/lib" "$1/lib" >/dev/null && diff -r "$ROOT/shell/lang" "$1/shell/lang" >/dev/null && cmp -s "$ROOT/VERSION" "$1/VERSION" \
+        && [[ -z "$(find "$1" -name '*.new' -o -name '*.old')" ]]
+}
+(LIBRARY_TEST_SITE="$WORK/site" PATH="$WORK/served:$PATH" PROXY_AGENT_DIR="$WORK/fresh" \
+    bash "$WORK/nolib/install.sh" </dev/null >/dev/null 2>"$WORK/boot-fresh.err") || true
+if ! grep -qF '[bootstrap] 拉取完成' "$WORK/boot-fresh.err" || grep -qF '[FATAL]' "$WORK/boot-fresh.err" || ! deployed "$WORK/fresh"; then
+    echo 'bootstrap should deploy the verified bundle into a fresh install root' >&2
+    cat "$WORK/boot-fresh.err" >&2
+    exit 1
+fi
+# 已装机器上的那份：lib 整个换成 release 的，上个版本留下、这版没有的模块不留
+mkdir -p "$WORK/stale2" "$WORK/installed2/lib"
+cp "$ROOT/install.sh" "$WORK/stale2/"
+cp "$ROOT/lib/"*.sh "$WORK/installed2/lib/"
+echo '# gone in this version' > "$WORK/installed2/lib/retired.sh"
+echo '# an older utils' > "$WORK/installed2/lib/utils.sh"
+(LIBRARY_TEST_SITE="$WORK/site" PATH="$WORK/served:$PATH" PROXY_AGENT_DIR="$WORK/installed2" \
+    bash "$WORK/stale2/install.sh" </dev/null >/dev/null 2>"$WORK/boot-stale2.err") || true
+if ! grep -qF '来自上次安装' "$WORK/boot-stale2.err" || ! grep -qF '[bootstrap] 拉取完成' "$WORK/boot-stale2.err" || ! deployed "$WORK/installed2"; then
+    echo 'a lone install.sh next to an installed root should replace its lib/ with the release bundle' >&2
+    cat "$WORK/boot-stale2.err" >&2
+    exit 1
+fi
+# 包被改过（SHA256 对不上）：一个文件都不部署
+echo tampered >> "$WORK/site/lib_bundle.tar.gz"
+(LIBRARY_TEST_SITE="$WORK/site" PATH="$WORK/served:$PATH" PROXY_AGENT_DIR="$WORK/fresh2" \
+    bash "$WORK/nolib/install.sh" </dev/null >/dev/null 2>"$WORK/boot-bad.err") || true
+if ! grep -qF 'SHA256' "$WORK/boot-bad.err" || grep -qF '[bootstrap] 拉取完成' "$WORK/boot-bad.err" || [[ -e "$WORK/fresh2/lib" ]]; then
+    echo 'a bundle that fails its SHA256 must not be deployed' >&2
+    cat "$WORK/boot-bad.err" >&2
+    exit 1
+fi
 # 直接执行时统一成 umask 022（root 的 umask 严时 nginx 读不到新建的订阅），子进程看到的就是它
 if [[ ! -s "$WORK/calls-nolib" ]] || awk '$2 != "0022"' "$WORK/calls-nolib" | grep -q .; then
     echo 'executed install.sh should run with umask 022' >&2
     cat "$WORK/calls-nolib" >&2
     exit 1
 fi
-echo '11 library loading cases passed'
+echo '14 library loading cases passed'

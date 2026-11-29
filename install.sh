@@ -58,13 +58,105 @@ if [[ ! -d "${_LIB_DIR}" && -d "${_LIB_FALLBACK_DIR}" ]]; then
     _LIB_DIR="${_LIB_FALLBACK_DIR}"
 fi
 
-# 自举下载：lib/ 与 shell/lang/ 本机缺失、或存在但 bash -n 不通过时从 GitHub 拉。
-# 先全下到 mktemp、校验通过才原子 mv，失败时目标位置零污染。
-# 旁路：PROXY_AGENT_NO_BOOTSTRAP / PROXY_AGENT_BOOTSTRAP_REF / PROXY_AGENT_BOOTSTRAP_MODE。
+# lib/ 的模块，按加载顺序（不可换）。加模块改这里和下面的 _required_lib_fns
+_LIB_MODULES=(i18n constants utils json-utils system-detect protocol-registry carpool topo)
+
+# releaseFetch URL FILE → 把 URL 下到 FILE，有 curl 用 curl，没有用 wget
+releaseFetch() {
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL --connect-timeout 10 -m 120 -o "$2" "$1" 2>/dev/null
+    else
+        wget -q -T 15 -O "$2" "$1" 2>/dev/null
+    fi
+}
+
+# releaseTreeStage TAG [SCRIPT] → 把 TAG（空 = 最新）那版 release 的 lib_bundle（SCRIPT 非空时连 install.sh）下到临时目录并解开，打印目录。
+# 每个文件的 SHA256、每个脚本的语法都过了才返回 0；失败返回 1、不留目录，原因在 stderr。目录由调用方删
+releaseTreeStage() {
+    local tag="$1" withScript="${2:-}" base="https://github.com/Lynthar/Proxy-agent/releases" dir name f want got why=
+    if [[ -z "${tag}" ]]; then
+        base="${base}/latest/download"
+    elif [[ "${tag}" =~ ^v[0-9][0-9.]*$ ]]; then
+        base="${base}/download/${tag}"
+    else
+        printf '\033[31m[release] 版本号不对 / not a release tag: %s\033[0m\n' "${tag}" >&2
+        return 1
+    fi
+    if ! dir="$(mktemp -d -t proxy-agent-stage-XXXXXX 2>/dev/null)"; then
+        printf '\033[31m[release] 建不了临时目录 / cannot create a temp dir\033[0m\n' >&2
+        return 1
+    fi
+    for name in lib_bundle.tar.gz ${withScript:+install.sh}; do
+        for f in "${name}" "${name}.sha256"; do
+            if ! releaseFetch "${base}/${f}" "${dir}/${f}"; then
+                why="下载失败（要有 curl 或 wget）/ download failed (needs curl or wget): ${base}/${f}"
+                break 2
+            fi
+        done
+        want="$(awk '{print $1; exit}' "${dir}/${name}.sha256" 2>/dev/null)"
+        got="$(sha256sum "${dir}/${name}" 2>/dev/null | awk '{print $1}')"
+        if [[ ! "${want}" =~ ^[0-9a-fA-F]{64}$ || "${got}" != "${want,,}" ]]; then
+            why="${name} 的 SHA256 对不上，丢弃 / SHA256 mismatch, discarded: ${name}"
+            break
+        fi
+    done
+    # 不还原包里的属主：root 解包默认照搬，旧版 release 的包归 CI runner 的 uid，root 要 source 的脚本就归了它
+    if [[ -z "${why}" ]] && ! tar --no-same-owner -xzf "${dir}/lib_bundle.tar.gz" -C "${dir}" 2>/dev/null; then
+        why="lib_bundle.tar.gz 解不开 / cannot unpack lib_bundle.tar.gz"
+    fi
+    if [[ -z "${why}" ]]; then
+        rm -f "${dir}/lib_bundle.tar.gz" "${dir}"/*.sha256
+        for f in "${dir}"/lib/*.sh "${dir}"/shell/lang/*.sh ${withScript:+"${dir}/install.sh"}; do
+            if [[ ! -s "${f}" ]] || ! bash -n "${f}" 2>/dev/null; then
+                why="不是能用的脚本 / not a usable script: ${f#"${dir}/"}"
+                break
+            fi
+        done
+    fi
+    if [[ -z "${why}" && ! -s "${dir}/VERSION" ]]; then
+        why="包里没有 VERSION / no VERSION in the bundle"
+    fi
+    if [[ -n "${why}" ]]; then
+        printf '\033[31m[release] %s\033[0m\n' "${why}" >&2
+        rm -rf "${dir}"
+        return 1
+    fi
+    printf '%s\n' "${dir}"
+}
+
+# scriptTreeCommit SRC → 把 SRC 里的 lib/、shell/lang/、VERSION、install.sh（有哪样换哪样）换进安装根，SRC 不动；一样都没有返回 1。
+# 先在安装根里抄成 .new，全抄完才逐个改名换上：抄不全时原样不动，正在跑的脚本也不会被原地改写。目录整个换，SRC 没有的模块不留
+scriptTreeCommit() {
+    local src="$1" root="${PROXY_AGENT_DIR}" item staged=()
+    mkdir -p "${root}/shell" || return 1
+    for item in lib shell/lang VERSION install.sh; do
+        [[ -e "${src}/${item}" ]] || continue
+        staged+=("${item}")
+        rm -rf "${root}/${item}.new"
+        if ! cp -R "${src}/${item}" "${root}/${item}.new"; then
+            for item in "${staged[@]}"; do rm -rf "${root}/${item}.new"; done
+            return 1
+        fi
+    done
+    [[ ${#staged[@]} -gt 0 ]] || return 1
+    [[ ! -f "${root}/install.sh.new" ]] || chmod 700 "${root}/install.sh.new"
+    for item in "${staged[@]}"; do
+        # 目录不能直接改名盖上去，旧的先挪开
+        if [[ -d "${root}/${item}" ]]; then
+            rm -rf "${root}/${item}.old"
+            mv "${root}/${item}" "${root}/${item}.old" || return 1
+        fi
+        mv -f "${root}/${item}.new" "${root}/${item}" || return 1
+        rm -rf "${root}/${item}.old"
+    done
+}
+
+# 自举：lib/ 与 shell/lang/ 本机缺失、或存在但 bash -n 不通过时，从最新 release 拉 lib_bundle（上面两个函数）。
+# 旁路：PROXY_AGENT_NO_BOOTSTRAP
 _lib_health_ok=1
 _lib_missing=()
 if [[ -z "${PROXY_AGENT_NO_BOOTSTRAP:-}" || "${BASH_SOURCE[0]}" != "$0" ]]; then
-    for _f in i18n constants utils json-utils system-detect protocol-registry carpool topo; do
+    for _f in "${_LIB_MODULES[@]}"; do
         if [[ ! -f "${_LIB_DIR}/${_f}.sh" ]] || ! bash -n "${_LIB_DIR}/${_f}.sh" 2>/dev/null; then
             _lib_missing+=("${_f}.sh")
         fi
@@ -87,270 +179,43 @@ if [[ "${BASH_SOURCE[0]}" != "$0" && -z "${_lib_health_ok}" ]]; then
     return 1
 fi
 if [[ -z "${_lib_health_ok}" && -z "${PROXY_AGENT_NO_BOOTSTRAP:-}" ]]; then
-    # 删除可能残留的损坏文件，确保 bootstrap 后是干净状态（避免半新半旧混合）
+    # 坏掉的模块先删：自举没拉到时，下面的加载不能把语法不通的文件 source 进来
     if [[ -d "${_LIB_DIR}" ]]; then
-        for _f in i18n constants utils json-utils system-detect protocol-registry carpool topo; do
+        for _f in "${_LIB_MODULES[@]}"; do
             if [[ -f "${_LIB_DIR}/${_f}.sh" ]] && ! bash -n "${_LIB_DIR}/${_f}.sh" 2>/dev/null; then
                 printf '\033[33m[bootstrap] 检测到损坏的 %s/%s.sh，将重新下载\033[0m\n' "${_LIB_DIR}" "${_f}" >&2
                 rm -f "${_LIB_DIR}/${_f}.sh"
             fi
         done
     fi
-    _bootstrap_libs() {
-        local ref="${PROXY_AGENT_BOOTSTRAP_REF:-master}"
-        local mode="${PROXY_AGENT_BOOTSTRAP_MODE:-auto}"
-        local rawBase="https://raw.githubusercontent.com/Lynthar/Proxy-agent/${ref}"
-        local apiUrl="https://api.github.com/repos/Lynthar/Proxy-agent/releases/latest"
-        local libDst="${_LIB_FALLBACK_DIR}"
-        local langDst="${_LANG_FALLBACK_DIR}"
-        local libFiles=(i18n.sh constants.sh utils.sh json-utils.sh system-detect.sh protocol-registry.sh carpool.sh topo.sh)
-        local langFiles=(zh_CN.sh en_US.sh)
-        local fetcher tmpDir
-
-        if command -v curl >/dev/null 2>&1; then
-            fetcher=curl
-        elif command -v wget >/dev/null 2>&1; then
-            fetcher=wget
+    if [[ -n "${_lib_stale}" ]]; then
+        printf '\033[36m[bootstrap] %s 里的 lib/ 来自上次安装，按最新 release 重新拉取...\033[0m\n' "${PROXY_AGENT_DIR}" >&2
+    elif [[ -d "${_LIB_DIR}" ]]; then
+        printf '\033[36m[bootstrap] lib/ 缺 %s 个模块（%s），从最新 release 拉取...\033[0m\n' "${#_lib_missing[@]}" "${_lib_missing[*]}" >&2
+    else
+        printf '\033[36m[bootstrap] lib/ 不存在，从最新 release 拉取...\033[0m\n' >&2
+    fi
+    _boot_ok=
+    if _stage="$(releaseTreeStage "")"; then
+        if scriptTreeCommit "${_stage}"; then
+            _boot_ok=1
+            _LIB_DIR="${_LIB_FALLBACK_DIR}"
+            printf '\033[32m[bootstrap] 拉取完成：SHA256 校验通过，已部署到 %s\033[0m\n' "${PROXY_AGENT_DIR}" >&2
         else
-            printf '\033[31m[FATAL] lib/ 缺失，且本机既无 curl 也无 wget，无法自举下载\033[0m\n' >&2
-            printf '\033[31m[FATAL] lib/ missing; neither curl nor wget available for bootstrap\033[0m\n' >&2
-            return 1
+            printf '\033[31m[bootstrap] 写不进 %s（要 root，磁盘不能满）/ cannot write to %s (needs root and free space)\033[0m\n' \
+                "${PROXY_AGENT_DIR}" "${PROXY_AGENT_DIR}" >&2
         fi
-
-        if [[ -n "${_lib_stale}" ]]; then
-            printf '\033[36m[bootstrap] %s 里的 lib/ 来自上次安装，按这份脚本的版本重新拉取（mode=%s）...\033[0m\n' "${PROXY_AGENT_DIR}" "${mode}" >&2
-        elif [[ -d "${_LIB_DIR}" ]]; then
-            printf '\033[36m[bootstrap] lib/ 缺 %s 个模块（%s），开始拉取依赖文件（mode=%s）...\033[0m\n' \
-                "${#_lib_missing[@]}" "${_lib_missing[*]}" "${mode}" >&2
-        else
-            printf '\033[36m[bootstrap] lib/ 不存在，开始拉取依赖文件（mode=%s）...\033[0m\n' "${mode}" >&2
-        fi
-
-        if ! tmpDir="$(mktemp -d -t proxy-agent-bootstrap-XXXXXX 2>/dev/null)"; then
-            printf '\033[31m[FATAL] 无法创建临时目录用于自举下载\033[0m\n' >&2
-            return 1
-        fi
-
-        # 内层 helper：URL → 文件
-        _fetch_to_file() {
-            local _url="$1" _dst="$2"
-            if [[ "${fetcher}" == curl ]]; then
-                curl -fsSL --connect-timeout 10 -m 60 -o "${_dst}" "${_url}" 2>/dev/null
-            else
-                wget -q --timeout=15 -O "${_dst}" "${_url}" 2>/dev/null
-            fi
-        }
-
-        # 内层 helper：URL → stdout（用于抓 GitHub API 响应）
-        _fetch_to_stdout() {
-            local _url="$1"
-            if [[ "${fetcher}" == curl ]]; then
-                curl -fsSL --connect-timeout 10 -m 30 "${_url}" 2>/dev/null
-            else
-                wget -q --timeout=15 -O - "${_url}" 2>/dev/null
-            fi
-        }
-
-        # ----------------------------------------------------------------
-        # 模式 1：release tarball + SHA256（强校验），解到 tmpDir
-        # ----------------------------------------------------------------
-        _try_release_bundle() {
-            local releaseInfo bundleUrl shaUrl
-            local bundleFile="${tmpDir}/lib_bundle.tar.gz"
-            local shaFile="${tmpDir}/lib_bundle.tar.gz.sha256"
-            local expectedHash actualHash
-
-            printf '\033[36m[bootstrap] 探测最新 release 的 lib_bundle.tar.gz...\033[0m\n' >&2
-
-            releaseInfo="$(_fetch_to_stdout "${apiUrl}")" || {
-                printf '\033[33m[bootstrap] 抓不到 release 元信息（API 不可达或限流）\033[0m\n' >&2
-                return 1
-            }
-
-            # 从 GitHub API JSON 抓 browser_download_url——尾随 lib_bundle.tar.gz 的取 bundle，
-            # 尾随 .sha256 的取 sha 文件。sed 一行一行匹配，head -1 防多 release 历史资产串入。
-            bundleUrl="$(printf '%s' "${releaseInfo}" | sed -n 's/.*"browser_download_url"[[:space:]]*:[[:space:]]*"\([^"]*lib_bundle\.tar\.gz\)".*/\1/p' | head -1)"
-            shaUrl="$(printf '%s' "${releaseInfo}" | sed -n 's/.*"browser_download_url"[[:space:]]*:[[:space:]]*"\([^"]*lib_bundle\.tar\.gz\.sha256\)".*/\1/p' | head -1)"
-
-            if [[ -z "${bundleUrl}" || -z "${shaUrl}" ]]; then
-                printf '\033[33m[bootstrap] 当前 release 没有 lib_bundle 资产（旧 release / pre-release）\033[0m\n' >&2
-                return 1
-            fi
-
-            if ! _fetch_to_file "${bundleUrl}" "${bundleFile}"; then
-                printf '\033[33m[bootstrap] 下载 lib_bundle.tar.gz 失败\033[0m\n' >&2
-                return 1
-            fi
-            if ! _fetch_to_file "${shaUrl}" "${shaFile}"; then
-                printf '\033[33m[bootstrap] 下载 lib_bundle.tar.gz.sha256 失败\033[0m\n' >&2
-                return 1
-            fi
-
-            # SHA256 文件格式："<64-hex>  lib_bundle.tar.gz"，取第一列
-            expectedHash="$(awk '{print $1}' "${shaFile}" 2>/dev/null)"
-            if [[ ! "${expectedHash}" =~ ^[0-9a-fA-F]{64}$ ]]; then
-                printf '\033[31m[bootstrap] sha256 文件内容异常（不是 64 位 hex）\033[0m\n' >&2
-                return 1
-            fi
-            if ! command -v sha256sum >/dev/null 2>&1; then
-                printf '\033[33m[bootstrap] 缺少 sha256sum 命令，无法做强校验\033[0m\n' >&2
-                return 1
-            fi
-            actualHash="$(sha256sum "${bundleFile}" 2>/dev/null | awk '{print $1}')"
-            if [[ "${actualHash}" != "${expectedHash}" ]]; then
-                printf '\033[31m[FATAL] tarball SHA256 不匹配，丢弃\033[0m\n' >&2
-                printf '\033[31m  expected: %s\033[0m\n' "${expectedHash}" >&2
-                printf '\033[31m  actual:   %s\033[0m\n' "${actualHash}" >&2
-                return 1
-            fi
-
-            # 不还原包里的属主：root 解包默认照搬，旧版 Release 的包归 CI runner 的 uid，root 要 source 的脚本就归了它
-            if ! tar --no-same-owner -xzf "${bundleFile}" -C "${tmpDir}" 2>/dev/null; then
-                printf '\033[31m[bootstrap] 解压 tarball 失败\033[0m\n' >&2
-                return 1
-            fi
-
-            # 验证：解压结果包含期望的目录结构 + 关键文件能 bash -n
-            local f
-            for f in "${libFiles[@]}"; do
-                if [[ ! -f "${tmpDir}/lib/${f}" ]]; then
-                    printf '\033[31m[bootstrap] tarball 缺少 lib/%s\033[0m\n' "${f}" >&2
-                    return 1
-                fi
-                if ! bash -n "${tmpDir}/lib/${f}" 2>/dev/null; then
-                    printf '\033[31m[bootstrap] tarball 内 lib/%s 语法不合法\033[0m\n' "${f}" >&2
-                    return 1
-                fi
-            done
-            for f in "${langFiles[@]}"; do
-                if [[ ! -f "${tmpDir}/shell/lang/${f}" ]]; then
-                    printf '\033[31m[bootstrap] tarball 缺少 shell/lang/%s\033[0m\n' "${f}" >&2
-                    return 1
-                fi
-                if ! bash -n "${tmpDir}/shell/lang/${f}" 2>/dev/null; then
-                    printf '\033[31m[bootstrap] tarball 内 shell/lang/%s 语法不合法\033[0m\n' "${f}" >&2
-                    return 1
-                fi
-            done
-
-            rm -f "${bundleFile}" "${shaFile}"
-            printf '\033[32m[bootstrap] release tarball 校验通过（SHA256 匹配）\033[0m\n' >&2
-            return 0
-        }
-
-        # ----------------------------------------------------------------
-        # 模式 2：raw 单文件下载（弱校验，仅 bash -n）
-        # ----------------------------------------------------------------
-        _try_raw_files() {
-            printf '\033[36m[bootstrap] 从 GitHub raw @ %s 单文件下载...\033[0m\n' "${ref}" >&2
-            local _subdir _name _url _dst
-            _fetch_one() {
-                _subdir="$1" _name="$2"
-                _url="${rawBase}/${_subdir}/${_name}"
-                _dst="${tmpDir}/${_subdir}/${_name}"
-                mkdir -p "$(dirname "${_dst}")" || return 1
-                if ! _fetch_to_file "${_url}" "${_dst}"; then
-                    printf '\033[31m[bootstrap] 下载 %s/%s 失败 (%s)\033[0m\n' "${_subdir}" "${_name}" "${_url}" >&2
-                    return 1
-                fi
-                if ! bash -n "${_dst}" 2>/dev/null; then
-                    printf '\033[31m[bootstrap] %s/%s 内容不是合法 bash 脚本（可能是 GitHub 错误页）\033[0m\n' "${_subdir}" "${_name}" >&2
-                    return 1
-                fi
-            }
-            local f
-            for f in "${libFiles[@]}"; do
-                _fetch_one lib "${f}" || { unset -f _fetch_one; return 1; }
-            done
-            for f in "${langFiles[@]}"; do
-                _fetch_one shell/lang "${f}" || { unset -f _fetch_one; return 1; }
-            done
-            # VERSION 是 best-effort：拉到就部署，拉不到就让 _load_version 走 API 兜底，
-            # 不让它失败把整个 raw 流程拖死。release 模式自带 VERSION 在 tarball 里。
-            _fetch_to_file "${rawBase}/VERSION" "${tmpDir}/VERSION" 2>/dev/null || true
-            unset -f _fetch_one
-            return 0
-        }
-
-        # 主流程：按 mode 串起 release / raw
-        local got=
-        case "${mode}" in
-            release)
-                _try_release_bundle && got=release
-                ;;
-            raw)
-                _try_raw_files && got=raw
-                ;;
-            auto|*)
-                if _try_release_bundle; then
-                    got=release
-                else
-                    # release 失败时清掉 tmpDir 里可能残留的部分文件后再尝试 raw
-                    rm -rf "${tmpDir}"/lib "${tmpDir}"/shell 2>/dev/null
-                    if _try_raw_files; then
-                        got=raw
-                    fi
-                fi
-                ;;
-        esac
-
-        if [[ -z "${got}" ]]; then
-            rm -rf "${tmpDir}"
-            unset -f _fetch_to_file _fetch_to_stdout _try_release_bundle _try_raw_files
-            return 1
-        fi
-
-        # 部署：tmpDir/lib/* → libDst，tmpDir/shell/lang/* → langDst
-        if ! mkdir -p "${libDst}" "${langDst}"; then
-            printf '\033[31m[FATAL] 无法创建 %s 或 %s（请确认 root 权限）\033[0m\n' "${libDst}" "${langDst}" >&2
-            rm -rf "${tmpDir}"
-            unset -f _fetch_to_file _fetch_to_stdout _try_release_bundle _try_raw_files
-            return 1
-        fi
-        local f
-        for f in "${libFiles[@]}"; do
-            if ! mv -f "${tmpDir}/lib/${f}" "${libDst}/${f}"; then
-                printf '\033[31m[FATAL] 部署 lib/%s 到 %s 失败\033[0m\n' "${f}" "${libDst}" >&2
-                rm -rf "${tmpDir}"
-                unset -f _fetch_to_file _fetch_to_stdout _try_release_bundle _try_raw_files
-                return 1
-            fi
-        done
-        for f in "${langFiles[@]}"; do
-            if ! mv -f "${tmpDir}/shell/lang/${f}" "${langDst}/${f}"; then
-                printf '\033[31m[FATAL] 部署 shell/lang/%s 到 %s 失败\033[0m\n' "${f}" "${langDst}" >&2
-                rm -rf "${tmpDir}"
-                unset -f _fetch_to_file _fetch_to_stdout _try_release_bundle _try_raw_files
-                return 1
-            fi
-        done
-
-        # VERSION 部署到 ${PROXY_AGENT_DIR}/VERSION，让 _load_version 走本地文件档而非每次打 API。
-        # 失败不致命。
-        if [[ -f "${tmpDir}/VERSION" ]]; then
-            mkdir -p ${PROXY_AGENT_DIR} 2>/dev/null
-            mv -f "${tmpDir}/VERSION" ${PROXY_AGENT_DIR}/VERSION 2>/dev/null || true
-        fi
-
-        rm -rf "${tmpDir}"
-        unset -f _fetch_to_file _fetch_to_stdout _try_release_bundle _try_raw_files
-        printf '\033[32m[bootstrap] 拉取完成（%s 模式）：%d 个 lib + %d 个 lang 文件已部署\033[0m\n' \
-            "${got}" "${#libFiles[@]}" "${#langFiles[@]}" >&2
-    }
-
-    if _bootstrap_libs; then
-        _LIB_DIR="${_LIB_FALLBACK_DIR}"
-    elif [[ -n "${_lib_stale}" ]]; then
+        rm -rf "${_stage}"
+    fi
+    if [[ -z "${_boot_ok}" && -n "${_lib_stale}" ]]; then
         printf '\033[33m[bootstrap] 没拉到，沿用 %s 里原有的 lib/；它可能配不上这份脚本，联网后请重跑或用菜单 17 更新\033[0m\n' "${PROXY_AGENT_DIR}" >&2
         printf '\033[33m[bootstrap] Download failed; using the lib/ already in %s. It may not match this script: rerun when online, or update from menu 17.\033[0m\n' "${PROXY_AGENT_DIR}" >&2
     fi
-    unset -f _bootstrap_libs
 fi
 
 # 加载模块（如果存在）
 if [[ -d "${_LIB_DIR}" ]]; then
-    # 加载顺序不可换：i18n → constants → utils → json-utils → system-detect → protocol-registry → carpool → topo
-    for _module in i18n constants utils json-utils system-detect protocol-registry carpool topo; do
+    for _module in "${_LIB_MODULES[@]}"; do
         if [[ -f "${_LIB_DIR}/${_module}.sh" ]]; then
             # shellcheck source=/dev/null
             source "${_LIB_DIR}/${_module}.sh"
@@ -389,7 +254,7 @@ if [[ ${#_missing_lib_fns[@]} -gt 0 ]]; then
 fi
 
 # 清理临时变量
-unset _LIB_DIR _LIB_FALLBACK_DIR _LANG_FALLBACK_DIR _SCRIPT_PATH _module _fn _required_lib_fns _missing_lib_fns _lib_health_ok _lib_missing _lib_stale _f
+unset _LIB_DIR _LIB_FALLBACK_DIR _LANG_FALLBACK_DIR _SCRIPT_PATH _module _fn _required_lib_fns _missing_lib_fns _lib_health_ok _lib_missing _lib_stale _f _stage _boot_ok
 
 # ============================================================================
 # 版本号来源优先级：VERSION 文件 > GitHub Release > 硬编码默认值
@@ -833,46 +698,6 @@ releaseAssetSHA256() {
     jq -r --arg tag "$2" --arg name "$3" '.[] | select(.tag_name == $tag) | .assets[]?
         | select(.name == $name) | .digest // "" | select(startswith("sha256:")) | ltrimstr("sha256:")' \
         <<<"$1" 2>/dev/null | head -1
-}
-
-# verifyInstallSHA256 FILE TAG → 0=通过或软降级跳过，1=校验失败
-# sha256 来自 Release 资产 install.sh.sha256。无 tag / 无资产 / 无 sha256sum 工具时
-# 跳过并警告，不阻断旧版本升级。
-verifyInstallSHA256() {
-    local file="$1"
-    local tag="$2"
-
-    if [[ -z "${tag}" ]]; then
-        echoContent yellow "$(t UPDATE_SHA256_SKIP "$(t UPDATE_SHA256_REASON_NOTAG)")"
-        return 0
-    fi
-
-    local sha256Url="https://github.com/Lynthar/Proxy-agent/releases/download/${tag}/install.sh.sha256"
-    local sha256File
-    sha256File=$(mktemp)
-
-    if ! wget -q --timeout=10 --tries=2 -O "${sha256File}" "${sha256Url}" 2>/dev/null || [[ ! -s "${sha256File}" ]]; then
-        rm -f "${sha256File}"
-        echoContent yellow "$(t UPDATE_SHA256_SKIP "$(t UPDATE_SHA256_REASON_NOASSET)")"
-        return 0
-    fi
-
-    local expectedHash
-    expectedHash=$(awk '{print $1}' "${sha256File}" | head -1)
-    rm -f "${sha256File}"
-
-    if [[ ${#expectedHash} -ne 64 ]]; then
-        echoContent yellow "$(t UPDATE_SHA256_SKIP "$(t UPDATE_SHA256_REASON_BADFORMAT)")"
-        return 0
-    fi
-
-    echoContent yellow " ---> $(t UPDATE_SHA256_CHECKING)"
-    if verifySHA256 "${file}" "${expectedHash}"; then
-        echoContent green " ---> $(t UPDATE_SHA256_OK)"
-        return 0
-    else
-        return 1
-    fi
 }
 
 # TLS证书与私钥匹配验证函数
@@ -10475,7 +10300,6 @@ listScriptVersions() {
 rollbackScript() {
     local installDir="${PROXY_AGENT_DIR}"
     local backupDir="${installDir}/backup"
-    local rawBase="https://raw.githubusercontent.com/Lynthar/Proxy-agent"
 
     # 获取版本列表：listScriptVersions 直接把彩色菜单打印到终端，并通过全局数组
     # scriptVersionList 回传可选项（不能用命令替换，否则会把菜单文本一起吞进来）。
@@ -10513,35 +10337,32 @@ rollbackScript() {
         return 0
     fi
 
+    # GitHub 的版本先整套下到暂存目录校验，过了才备份、才动安装根；本地备份本身就是一份现成的
+    local stageDir="" srcDir="${sourcePath}"
+    if [[ "${sourceType}" == "github" ]]; then
+        echoContent yellow " ---> 从 GitHub 下载版本 ${sourcePath}..."
+        if ! stageDir=$(releaseTreeStage "${sourcePath}" script); then
+            echoContent red " ---> $(t ROLLBACK_STAGING_FAIL)"
+            return 1
+        fi
+        srcDir="${stageDir}"
+    fi
+
     # 备份当前版本
     echoContent yellow " ---> $(t SCRIPT_BACKUP_BEFORE_UPDATE)"
     local backupPath
     backupPath=$(backupScript "rollback" "${sourcePath}")
     echoContent green " ---> $(t SCRIPT_BACKUP_COMPLETE): ${backupPath}"
 
+    if ! scriptTreeCommit "${srcDir}"; then
+        [[ -z "${stageDir}" ]] || rm -rf "${stageDir}"
+        echoContent red " ---> $(t INSTALL_STAGE_FAIL "${sourcePath}")"
+        return 1
+    fi
+    [[ -z "${stageDir}" ]] || rm -rf "${stageDir}"
+    echoContent green "\n ---> $(t SCRIPT_ROLLBACK_SUCCESS)!"
+
     if [[ "${sourceType}" == "local" ]]; then
-        # 从本地备份恢复
-        echoContent yellow " ---> 从本地备份恢复..."
-
-        if [[ -f "${sourcePath}/install.sh" ]]; then
-            cp -f "${sourcePath}/install.sh" "${installDir}/"
-            chmod 700 "${installDir}/install.sh"
-        fi
-        if [[ -f "${sourcePath}/VERSION" ]]; then
-            cp -f "${sourcePath}/VERSION" "${installDir}/"
-        fi
-        if [[ -d "${sourcePath}/lib" ]]; then
-            rm -rf "${installDir}/lib"
-            cp -rf "${sourcePath}/lib" "${installDir}/"
-        fi
-        if [[ -d "${sourcePath}/shell/lang" ]]; then
-            mkdir -p "${installDir}/shell"
-            rm -rf "${installDir}/shell/lang"
-            cp -rf "${sourcePath}/shell/lang" "${installDir}/shell/"
-        fi
-
-        echoContent green "\n ---> $(t SCRIPT_ROLLBACK_SUCCESS)!"
-
         # 可选：同步恢复配置快照（仅本地备份分支；GitHub 分支无配置可恢复）
         if [[ -d "${sourcePath}/config" ]]; then
             echoContent yellow "\n$(t SCRIPT_ROLLBACK_CONFIG_PROMPT)"
@@ -10590,93 +10411,6 @@ rollbackScript() {
                 fi
             fi
         fi
-
-    elif [[ "${sourceType}" == "github" ]]; then
-        # 整包先下到 staging 校验（非空 + bash -n + SHA256），全部通过才逐文件 .new + mv 落盘。
-        # 旧实现直接覆盖活动 install.sh 再逐个下模块，中途断网会留下混版本残局
-        local version="${sourcePath}"
-        echoContent yellow " ---> 从 GitHub 下载版本 ${version}..."
-
-        local stagingDir
-        if ! stagingDir=$(mktemp -d /tmp/proxy-agent-rollback-XXXXXX); then
-            echoContent red " ---> $(t ROLLBACK_STAGING_FAIL)"
-            return 1
-        fi
-        mkdir -p "${stagingDir}/lib" "${stagingDir}/shell/lang"
-
-        local stagedOk=1
-        if [[ "${release}" == "alpine" ]]; then
-            wget -q -O "${stagingDir}/install.sh" "${rawBase}/${version}/install.sh" || stagedOk=
-        else
-            wget -q ${wgetShowProgressStatus} -O "${stagingDir}/install.sh" "${rawBase}/${version}/install.sh" || stagedOk=
-        fi
-        if [[ -n "${stagedOk}" ]] && { [[ ! -s "${stagingDir}/install.sh" ]] || ! bash -n "${stagingDir}/install.sh" 2>/dev/null; }; then
-            stagedOk=
-        fi
-        # Release 有 install.sh.sha256 资产时强校验；无 tag/资产时 verifyInstallSHA256 软放行
-        if [[ -n "${stagedOk}" ]] && ! verifyInstallSHA256 "${stagingDir}/install.sh" "${version}"; then
-            stagedOk=
-        fi
-
-        local failedModules=()
-        if [[ -n "${stagedOk}" ]]; then
-            echoContent yellow " ---> 下载模块文件..."
-            for module in i18n constants utils json-utils system-detect protocol-registry carpool topo; do
-                # 目标版本的 install.sh 没提到的模块是之后才加的（v1.4.1 及以前没有 carpool），那个 tag 下不存在，不下也不装
-                grep -qF -- "${module}.sh" "${stagingDir}/install.sh" || continue
-                if ! wget -q -O "${stagingDir}/lib/${module}.sh" "${rawBase}/${version}/lib/${module}.sh" ||
-                    [[ ! -s "${stagingDir}/lib/${module}.sh" ]] ||
-                    ! bash -n "${stagingDir}/lib/${module}.sh" 2>/dev/null; then
-                    failedModules+=("${module}")
-                fi
-            done
-            if [[ ${#failedModules[@]} -gt 0 ]]; then
-                echoContent red " ---> $(t UPDATE_MODULE_DOWNLOAD_FAIL "${failedModules[*]}")"
-                stagedOk=
-            fi
-        fi
-
-        local failedLangs=()
-        if [[ -n "${stagedOk}" ]]; then
-            echoContent yellow " ---> 下载语言文件..."
-            for langFile in zh_CN en_US; do
-                if ! wget -q -O "${stagingDir}/shell/lang/${langFile}.sh" "${rawBase}/${version}/shell/lang/${langFile}.sh" ||
-                    [[ ! -s "${stagingDir}/shell/lang/${langFile}.sh" ]] ||
-                    ! bash -n "${stagingDir}/shell/lang/${langFile}.sh" 2>/dev/null; then
-                    failedLangs+=("${langFile}")
-                fi
-            done
-            if [[ ${#failedLangs[@]} -gt 0 ]]; then
-                echoContent red " ---> $(t UPDATE_LANG_DOWNLOAD_FAIL "${failedLangs[*]}")"
-                stagedOk=
-            fi
-        fi
-
-        if [[ -z "${stagedOk}" ]]; then
-            rm -rf "${stagingDir}"
-            echoContent red " ---> $(t ROLLBACK_STAGING_FAIL)"
-            return 1
-        fi
-
-        # 提交：staging 可能在别的文件系统，逐文件 cp 成 .new 再同目录 mv 保持原子
-        cp -f "${stagingDir}/install.sh" "${installDir}/install.sh.new" && mv -f "${installDir}/install.sh.new" "${installDir}/install.sh"
-        chmod 700 "${installDir}/install.sh"
-        mkdir -p "${installDir}/lib" "${installDir}/shell/lang"
-        for module in i18n constants utils json-utils system-detect protocol-registry carpool topo; do
-            # 没下的模块删掉，与本地备份分支整目录替换的结果一致
-            if [[ ! -f "${stagingDir}/lib/${module}.sh" ]]; then
-                rm -f "${installDir}/lib/${module}.sh"
-                continue
-            fi
-            cp -f "${stagingDir}/lib/${module}.sh" "${installDir}/lib/${module}.sh.new" && mv -f "${installDir}/lib/${module}.sh.new" "${installDir}/lib/${module}.sh"
-        done
-        for langFile in zh_CN en_US; do
-            cp -f "${stagingDir}/shell/lang/${langFile}.sh" "${installDir}/shell/lang/${langFile}.sh.new" && mv -f "${installDir}/shell/lang/${langFile}.sh.new" "${installDir}/shell/lang/${langFile}.sh"
-        done
-        echo "${version#v}" > "${installDir}/VERSION"
-        rm -rf "${stagingDir}"
-
-        echoContent green "\n ---> $(t SCRIPT_ROLLBACK_SUCCESS)!"
     fi
 
     # 显示回退后版本
@@ -10745,220 +10479,54 @@ scriptVersionMenu() {
     esac
 }
 
-# 更新脚本
+# 更新脚本：install.sh、lib/、shell/lang/、VERSION 整套从 release 下到暂存目录，SHA256 与语法都过了才备份、换上
 updateV2RayAgent() {
     echoContent skyBlue "\n进度  $1/${totalProgress} : 更新 Proxy-agent 脚本"
 
     local installDir="${PROXY_AGENT_DIR}"
-    local latestVersion=""
-    local rawBase=""
+    local latestVersion stageDir backupPath
+    local manualCmd="wget -P /root -N https://github.com/Lynthar/Proxy-agent/releases/latest/download/install.sh && chmod 700 /root/install.sh && /root/install.sh"
 
-    # 检查 GitHub Release 最新版本
     echoContent yellow " ---> 检查最新版本..."
-
-    # 确保函数存在才调用
-    if type getLatestReleaseVersion &>/dev/null; then
-        latestVersion=$(getLatestReleaseVersion 2>/dev/null)
-    fi
-
-    if [[ -n "${latestVersion}" && "${latestVersion}" != "null" ]]; then
-        # 使用 Release 标签下载，确保代码与版本号一致
-        rawBase="https://raw.githubusercontent.com/Lynthar/Proxy-agent/${latestVersion}"
+    latestVersion=$(getLatestReleaseVersion 2>/dev/null)
+    if [[ "${latestVersion}" =~ ^v[0-9][0-9.]*$ ]]; then
         echoContent green " ---> 发现最新 Release: ${latestVersion}"
-        echoContent green " ---> 从 Release ${latestVersion} 下载"
-
-        # 比较版本（确保函数存在）
-        if type compareVersions &>/dev/null; then
-            if ! compareVersions "${SCRIPT_VERSION}" "${latestVersion}"; then
-                echoContent green " ---> 当前已是最新版本 (${SCRIPT_VERSION})"
-                read -r -p "是否继续更新? [y/N]: " forceUpdate
-                if ! isYesInput "${forceUpdate}"; then
-                    menu
-                    return
-                fi
+        if ! compareVersions "${SCRIPT_VERSION}" "${latestVersion}"; then
+            echoContent green " ---> 当前已是最新版本 (${SCRIPT_VERSION})"
+            read -r -p "是否继续更新? [y/N]: " forceUpdate
+            if ! isYesInput "${forceUpdate}"; then
+                menu
+                return
             fi
         fi
     else
-        # 无法获取 Release 版本时回退到 master 分支
-        rawBase="https://raw.githubusercontent.com/Lynthar/Proxy-agent/master"
-        echoContent yellow " ---> 从 master 分支下载"
-        latestVersion=""
+        # API 不通或被限流时版本号查不到，release 的下载地址照样能用
+        latestVersion=
+        echoContent yellow " ---> $(t UPDATE_VERSION_UNKNOWN)"
     fi
 
-    # 更新前自动备份当前版本，捕获路径用于 SHA256 校验失败时回滚
+    echoContent yellow " ---> $(t UPDATE_STAGING)"
+    if ! stageDir=$(releaseTreeStage "${latestVersion}" script); then
+        echoContent red " ---> $(t ROLLBACK_STAGING_FAIL)"
+        echoContent yellow "\n${manualCmd}\n"
+        exit 1
+    fi
+
     echoContent yellow " ---> 备份当前版本..."
-    local backupPath=""
-    if backupPath=$(backupScript "update"); then
-        echoContent green " ---> 备份完成: ${backupPath}"
-    else
-        backupPath=""
-        echoContent yellow " ---> 备份跳过 (首次安装或备份失败)"
-    fi
+    backupPath=$(backupScript "update")
+    echoContent green " ---> 备份完成: ${backupPath}"
 
-    # 下载新版 install.sh：先写 .new、bash -n 验语法，通过才原子 mv 到 live。
-    # bash -n 拦的是"200 OK 但内容是 HTML 错误页"。不要用 wget -c（续传会拼出损坏文件）。
-    echoContent yellow " ---> 下载脚本文件..."
-    local _scriptTmp="${installDir}/install.sh.new"
-    rm -f "${_scriptTmp}"
-
-    if [[ "${release}" == "alpine" ]]; then
-        wget -q -O "${_scriptTmp}" "${rawBase}/install.sh" 2>/dev/null
-    else
-        wget -q ${wgetShowProgressStatus} -O "${_scriptTmp}" "${rawBase}/install.sh" 2>/dev/null
-    fi
-
-    # 如果从 Release tag 下载失败或文件不合法，回退到 master 分支
-    if [[ ! -s "${_scriptTmp}" ]] || ! bash -n "${_scriptTmp}" 2>/dev/null; then
-        rm -f "${_scriptTmp}"
-        if [[ -n "${latestVersion}" ]]; then
-            echoContent yellow " ---> Release ${latestVersion} 下载失败或语法不合法，尝试从 master 分支下载..."
-            rawBase="https://raw.githubusercontent.com/Lynthar/Proxy-agent/master"
-            latestVersion=""  # 清空版本号，避免版本号与代码不一致
-
-            if [[ "${release}" == "alpine" ]]; then
-                wget -q -O "${_scriptTmp}" "${rawBase}/install.sh" 2>/dev/null
-            else
-                wget -q ${wgetShowProgressStatus} -O "${_scriptTmp}" "${rawBase}/install.sh" 2>/dev/null
-            fi
-        fi
-    fi
-
-    # 最终校验：文件非空且语法合法
-    if [[ ! -s "${_scriptTmp}" ]] || ! bash -n "${_scriptTmp}" 2>/dev/null; then
-        rm -f "${_scriptTmp}"
-        echoContent red " ---> 下载脚本失败或语法不合法!"
-        if [[ -n "${backupPath}" && -f "${backupPath}/install.sh" ]]; then
-            cp -f "${backupPath}/install.sh" "${installDir}/install.sh"
-            chmod 700 "${installDir}/install.sh"
-            echoContent green " ---> $(t UPDATE_SHA256_RESTORED "${backupPath}")"
-        else
-            echoContent yellow "请手动执行: wget -P /root -N ${rawBase}/install.sh"
-        fi
+    if ! scriptTreeCommit "${stageDir}"; then
+        rm -rf "${stageDir}"
+        echoContent red " ---> $(t INSTALL_STAGE_FAIL "install.sh, lib/, shell/lang/")"
         exit 1
     fi
-
-    # 原子 mv 替换 live install.sh。在此之前 live 文件保持旧版本不动，
-    # 即使本进程崩溃，pasly 仍可工作。
-    rm -f "${installDir}/install.sh"
-    if ! mv -f "${_scriptTmp}" "${installDir}/install.sh"; then
-        rm -f "${_scriptTmp}"
-        echoContent red " ---> 替换 install.sh 失败!"
-        if [[ -n "${backupPath}" && -f "${backupPath}/install.sh" ]]; then
-            cp -f "${backupPath}/install.sh" "${installDir}/install.sh"
-            chmod 700 "${installDir}/install.sh"
-            echoContent green " ---> $(t UPDATE_SHA256_RESTORED "${backupPath}")"
-        fi
-        exit 1
-    fi
-
-    # 校验 SHA256。失败则从备份恢复 install.sh，避免 pasly 指向损坏文件
-    if ! verifyInstallSHA256 "${installDir}/install.sh" "${latestVersion}"; then
-        echoContent red " ---> $(t UPDATE_SHA256_FAIL)"
-        rm -f "${installDir}/install.sh"
-        if [[ -n "${backupPath}" && -f "${backupPath}/install.sh" ]]; then
-            cp -f "${backupPath}/install.sh" "${installDir}/install.sh"
-            chmod 700 "${installDir}/install.sh"
-            echoContent green " ---> $(t UPDATE_SHA256_RESTORED "${backupPath}")"
-        else
-            echoContent red " ---> 无可用备份，请手动重装: wget -P /root -N ${rawBase}/install.sh"
-        fi
-        exit 1
-    fi
-
-    chmod 700 "${installDir}/install.sh"
-
-    # 更新 lib 模块 + 语言文件：全部下到 .new 校验，全部成功才统一 mv。
-    # 任一失败就删掉所有 .new 并回滚 install.sh——逐个 mv 会留下混版态。
-    echoContent yellow " ---> 下载模块与语言文件..."
-    mkdir -p "${installDir}/lib" "${installDir}/shell/lang"
-
-    local _stagedSrc=()   # 校验通过、待提交的 .new 路径
-    local _stagedDst=()   # 对应目标路径（与 _stagedSrc 同序）
-    local failedModules=()
-    local failedLangs=()
-    local _dst _tmp module langFile
-
-    for module in i18n constants utils json-utils system-detect protocol-registry carpool topo; do
-        _dst="${installDir}/lib/${module}.sh"
-        _tmp="${_dst}.new"
-        if wget -q -O "${_tmp}" "${rawBase}/lib/${module}.sh" && bash -n "${_tmp}" 2>/dev/null; then
-            _stagedSrc+=("${_tmp}")
-            _stagedDst+=("${_dst}")
-        else
-            rm -f "${_tmp}"
-            failedModules+=("${module}")
-        fi
-    done
-
-    for langFile in zh_CN en_US; do
-        _dst="${installDir}/shell/lang/${langFile}.sh"
-        _tmp="${_dst}.new"
-        if wget -q -O "${_tmp}" "${rawBase}/shell/lang/${langFile}.sh" && bash -n "${_tmp}" 2>/dev/null; then
-            _stagedSrc+=("${_tmp}")
-            _stagedDst+=("${_dst}")
-        else
-            rm -f "${_tmp}"
-            failedLangs+=("${langFile}")
-        fi
-    done
-
-    if [[ ${#failedModules[@]} -gt 0 || ${#failedLangs[@]} -gt 0 ]]; then
-        # 放弃本次更新：删掉所有暂存 .new（未提交任何文件），回滚 install.sh
-        local _staged
-        for _staged in "${_stagedSrc[@]}"; do
-            rm -f "${_staged}"
-        done
-        if [[ ${#failedModules[@]} -gt 0 ]]; then
-            echoContent red " ---> $(t UPDATE_MODULE_DOWNLOAD_FAIL "${failedModules[*]}")"
-        fi
-        if [[ ${#failedLangs[@]} -gt 0 ]]; then
-            echoContent red " ---> $(t UPDATE_LANG_DOWNLOAD_FAIL "${failedLangs[*]}")"
-        fi
-        if [[ -n "${backupPath}" && -f "${backupPath}/install.sh" ]]; then
-            cp -f "${backupPath}/install.sh" "${installDir}/install.sh"
-            chmod 700 "${installDir}/install.sh"
-            echoContent green " ---> $(t UPDATE_SHA256_RESTORED "${backupPath}")"
-        fi
-        exit 1
-    fi
-
-    # 全部校验通过，统一落地（同分区 mv 原子，几乎不会失败）
-    local _i
-    for _i in "${!_stagedSrc[@]}"; do
-        mv -f "${_stagedSrc[$_i]}" "${_stagedDst[$_i]}"
-    done
-    echoContent green " ---> 已更新 ${#_stagedDst[@]} 个模块/语言文件"
-
-    # 所有文件下载完成后，更新版本文件
-    # 确保版本号与实际下载的代码一致
-    echoContent yellow " ---> 更新版本文件..."
-    if [[ -n "${latestVersion}" ]]; then
-        # 使用 Release 版本号
-        echo "${latestVersion#v}" > "${installDir}/VERSION"
-    else
-        # 从 master 分支下载 VERSION 文件（VERSION 失败不致命，仅记日志，旧 VERSION 留底）
-        # 不用 -c：旧 VERSION 文件大小不同会导致续传拼接，得到无效内容
-        if ! wget -q -O "${installDir}/VERSION" "${rawBase}/VERSION"; then
-            echoContent yellow " ---> VERSION 文件下载失败，保留旧版本号"
-        fi
-    fi
-    # 覆盖写不改属主，旧版自举装上的 VERSION 归 CI runner 的 uid
-    chown 0:0 "${installDir}/VERSION" 2>/dev/null
-
-    # 读取新版本号
-    local version=""
-    if [[ -f "${installDir}/VERSION" && -s "${installDir}/VERSION" ]]; then
-        version="v$(cat "${installDir}/VERSION" 2>/dev/null | tr -d '[:space:]')"
-    elif [[ -n "${latestVersion}" ]]; then
-        version="${latestVersion}"
-    else
-        version="latest"
-    fi
+    rm -rf "${stageDir}"
 
     echoContent green "\n ---> 更新完毕"
-    echoContent green " ---> 当前版本: ${version}"
+    echoContent green " ---> 当前版本: v$(tr -d '[:space:]' <"${installDir}/VERSION" 2>/dev/null)"
     echoContent yellow "\n如更新不成功，请手动执行下面命令\n"
-    echoContent skyBlue "wget -P /root -N ${rawBase}/install.sh && chmod 700 /root/install.sh && /root/install.sh"
+    echoContent skyBlue "${manualCmd}"
     echo
     # 终端上直接进新版菜单，新版入口当场问要不要重启内核；本进程跑的是旧代码，重启了也只用上旧版的启动前修正
     if stdinIsTty; then
@@ -18709,7 +18277,7 @@ _doctorCheckInstall() {
 
     local libDir mod libMissing=""
     libDir="${_LIB_DIR:-${PROXY_AGENT_DIR}/lib}"
-    for mod in i18n constants utils json-utils system-detect protocol-registry carpool topo; do
+    for mod in "${_LIB_MODULES[@]}"; do
         [[ -f "${libDir}/${mod}.sh" ]] || libMissing="${libMissing}${libMissing:+, }${mod}.sh"
     done
     if [[ -z "${libMissing}" ]]; then

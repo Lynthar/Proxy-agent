@@ -124,7 +124,6 @@ Seven environment variables:
 | `DRY_RUN=1` | Plan mode, same as `--dry-run` |
 | `PROXY_AGENT_DIR` | Install root, default `/etc/Proxy-agent`; a non-default root must be set on every invocation (including the crontab renewal entries and `pasly`), the script does not remember it |
 | `PROXY_AGENT_NO_BOOTSTRAP` | Disable the `lib/` bootstrap download |
-| `PROXY_AGENT_BOOTSTRAP_REF` / `_MODE` | Which ref and mode the bootstrap pulls |
 | `PROXY_AGENT_SELINUX_NONFATAL` | Don't exit under SELinux enforcing |
 
 Tests can source the installer in a separate Bash process and call its original configuration
