@@ -2200,7 +2200,7 @@ echo ""
 
 echo -e "${YELLOW}=== 测试拼车钩子与 tick ===${NC}"
 
-CP_FN_NAMES="subscribeIsMerged subscribeLocationsFile subscribeAuthority applyAccountChangeAllProtocols carpoolUserinfoUsageDropped carpoolSyncUserinfo nginxPids xrayConfigTest readInstallType readInstallProtocolType carpoolLock carpoolUnlock carpoolEnabled xrayDaemonRunning carpoolCurrentClientsMap crontabHas crontabReplace ensureCarpoolCron ensureCarpoolXray carpoolReconcile carpoolCollect carpoolMachineStep carpoolCollectBeforeStop carpoolSubscribeMd5 carpoolMemberPageKey carpoolWritePlaceholders carpoolRefreshSubscribe carpoolJudgeAndWrite carpoolSetNotified carpoolSettle carpoolTick carpoolRefuseIfEnabled carpoolCheckPrerequisites xrayInstalledVersion carpoolPickApiPort carpoolApiReady carpoolAllAccounts carpoolFillUuids carpoolRemoveCron removeSubscriptionFiles carpoolConfirmReenable carpoolEnable carpoolDisable stdinIsTty carpoolApply carpoolResetUsage carpoolUsageHeader carpoolWritePage carpoolRemovePages carpoolReloadNginx carpoolInsertPageBlock carpoolEnsureNginxLocation carpoolPendingText carpoolRenderPages carpoolPageUrlBase carpoolShowPageLinks carpoolPageSetToken carpoolPageEnable carpoolPageDisable carpoolTelegramSend carpoolNotifyEvents carpoolTickExitTrap carpoolTelegramMask carpoolTelegramConfigure carpoolTelegramTest carpoolTelegramDisable carpoolPageMenu carpoolMembersClean carpoolMembersEditApply carpoolAsk carpoolShowProtocolChoices carpoolShowMemberLinks carpoolMemberAdd carpoolMemberEdit carpoolMenu addUser removeAccount cronFunction backupConfigSnapshot restoreConfigSnapshot installCronTLS removeOwnCronEntries chainAccountReadState chainAccountBridges writeXrayChainConfig chainAccountForget accountAllNames accountListMenu accountMenu accountShowLinks subscribeSettingsMenu shareQrCode"
+CP_FN_NAMES="subscribeIsMerged subscribeLocationsFile subscribeAuthority applyAccountChangeAllProtocols carpoolUserinfoUsageDropped carpoolSyncUserinfo nginxPids xrayConfigTest readInstallType readInstallProtocolType carpoolLock carpoolUnlock carpoolEnabled xrayDaemonRunning carpoolCurrentClientsMap crontabHas crontabReplace ensureCarpoolCron ensureCarpoolXray carpoolReconcile carpoolCollect carpoolMachineStep carpoolCollectBeforeStop carpoolSubscribeMd5 carpoolMemberPageKey carpoolWritePlaceholders carpoolRefreshSubscribe carpoolJudgeAndWrite carpoolSetNotified carpoolSubscribeSettled carpoolSettle carpoolTick carpoolRefuseIfEnabled carpoolCheckPrerequisites xrayInstalledVersion carpoolPickApiPort carpoolApiReady carpoolAllAccounts carpoolFillUuids carpoolRemoveCron removeSubscriptionFiles carpoolConfirmReenable carpoolEnable carpoolDisable stdinIsTty carpoolApply carpoolResetUsage carpoolUsageHeader carpoolWritePage carpoolRemovePages carpoolReloadNginx carpoolInsertPageBlock carpoolEnsureNginxLocation carpoolPendingText carpoolRenderPages carpoolPageUrlBase carpoolShowPageLinks carpoolPageSetToken carpoolPageEnable carpoolPageDisable carpoolTelegramSend carpoolNotifyEvents carpoolTickExitTrap carpoolTelegramMask carpoolTelegramConfigure carpoolTelegramTest carpoolTelegramDisable carpoolPageMenu carpoolMembersClean carpoolMembersEditApply carpoolAsk carpoolShowProtocolChoices carpoolShowMemberLinks carpoolMemberAdd carpoolMemberEdit carpoolMenu addUser removeAccount cronFunction backupConfigSnapshot restoreConfigSnapshot installCronTLS removeOwnCronEntries chainAccountReadState chainAccountBridges writeXrayChainConfig chainAccountForget accountAllNames accountListMenu accountMenu accountShowLinks subscribeSettingsMenu shareQrCode"
 CP_FNS=$(sed -n "$(for _f in ${CP_FN_NAMES}; do printf '/^%s() {/,/^}/p\n' "${_f}"; done)" install.sh)
 assert_not_empty "${CP_FNS}" "拼车：抽到 install.sh 原文"
 assert_equals "$(wc -w <<<"${CP_FN_NAMES}" | tr -d ' ')" "$(grep -c '^[a-zA-Z0-9]*() {$' <<<"${CP_FNS}")" "拼车：每个函数都抽到了（抽不到说明函数体里出现了顶格的 }）"
@@ -2503,6 +2503,36 @@ assert_equals "active|" "$(cp_state '.members.alice | "\(.status)|\(.reason)"')"
 assert_equals '["zed","alice","bob"]' "$(cp_emails 02_VLESS_TCP_inbounds.json '.inbounds[0].settings.clients')" "tick（恢复）：alice 按 members 顺序放回 02"
 assert_equals "${CP_U1}" "$(jq -r '.inbounds[1].settings.clients[1].id' "${CP_ROOT}/xray/conf/07_VLESS_vision_reality_inbounds.json")" "tick（恢复）：07 里放回的是 state 里的 uuid"
 assert_equals "1" "$(grep -c '^subscribe false true$' "${CP_CALLS}")" "tick（恢复）：订阅已装时以 subscribe false true 重建"
+# 恢复那次对账没过：订阅建不了，待重建的标记留在 state 里；下一个 tick 对账过了补建一次，之后不再建
+cp_restore_setup() {
+    cp_reset_tree
+    jq --argjson six $((6 * GiB)) '.members.alice.status = "disabled" | .members.alice.reason = "quota" | .members.alice.upBytes = $six' "${CP_ROOT}/carpool/state.json" >"${CP_ROOT}/carpool/s.tmp" && mv "${CP_ROOT}/carpool/s.tmp" "${CP_ROOT}/carpool/state.json"
+    jq 'del(.inbounds[0].settings.clients[1])' "${CP_ROOT}/xray/conf/02_VLESS_TCP_inbounds.json" >"${CP_ROOT}/t.json" && mv "${CP_ROOT}/t.json" "${CP_ROOT}/xray/conf/02_VLESS_TCP_inbounds.json"
+    jq 'del(.inbounds[1].settings.clients[1])' "${CP_ROOT}/xray/conf/07_VLESS_vision_reality_inbounds.json" >"${CP_ROOT}/t.json" && mv "${CP_ROOT}/t.json" "${CP_ROOT}/xray/conf/07_VLESS_vision_reality_inbounds.json"
+    printf '%s\n' '{"billing": "out", "members": {"alice": {"quotaGiB": 10}, "bob": {}}}' >"${CP_ROOT}/carpool/members.json"
+    printf '%s\n' '{}' >"${CP_STATS}"
+}
+cp_sub_calls() { grep -c '^subscribe false true$' "${CP_CALLS}"; }
+cp_restore_setup
+XRAY_TEST_RC=1 CP_SUBPORT=12345 run_cp 'carpoolTick' >/dev/null 2>&1
+assert_equals "active|0|1" "$(cp_state '.members.alice.status')|$(cp_sub_calls)|$(cp_state '.subscribeStale')" "tick（恢复那次对账失败）：订阅没重建，state 记着待重建"
+CP_SUBPORT=12345 run_cp 'carpoolTick' >/dev/null 2>&1
+assert_equals "1|null" "$(cp_sub_calls)|$(cp_state '.subscribeStale')" "tick（对账失败之后的下一次）：补建一次订阅，标记清掉；不然恢复的人订阅一直是占位"
+CP_SUBPORT=12345 run_cp 'carpoolTick' >/dev/null 2>&1
+assert_equals "1" "$(cp_sub_calls)" "tick（订阅已补建）：之后的 tick 不再重建"
+# 恢复那次内核重载把进程带走：同样留着标记，下一个 tick 补建
+cp_restore_setup
+CP_SUBPORT=12345 run_cp 'reloadCore() { echo reloadCore >>"${CP_CALLS}"; exit 1; }; carpoolTick' >/dev/null 2>&1
+assert_equals "0|1" "$(cp_sub_calls)|$(cp_state '.subscribeStale')" "tick（恢复那次重载失败退出）：订阅没重建，state 记着待重建"
+CP_SUBPORT=12345 run_cp 'carpoolTick' >/dev/null 2>&1
+assert_equals "1|null" "$(cp_sub_calls)|$(cp_state '.subscribeStale')" "tick（重载失败之后的下一次）：补建一次订阅"
+# 重建期间又被置过位（另一个入口刚让别人恢复）：这次不清，留给下次结算
+cp_restore_setup
+jq '.subscribeStale = 2' "${CP_ROOT}/carpool/state.json" >"${CP_ROOT}/carpool/s.tmp" && mv "${CP_ROOT}/carpool/s.tmp" "${CP_ROOT}/carpool/state.json"
+run_cp 'carpoolSubscribeSettled 1' >/dev/null 2>&1
+assert_equals "2" "$(cp_state '.subscribeStale')" "订阅重建收尾：标记已不是开建时看到的值就留着"
+run_cp 'carpoolSubscribeSettled 2' >/dev/null 2>&1
+assert_equals "null" "$(cp_state '.subscribeStale')" "订阅重建收尾：值没变才清掉"
 cp_reset_tree
 jq --argjson six $((6 * GiB)) '.members.alice.status = "disabled" | .members.alice.reason = "quota" | .members.alice.upBytes = $six' "${CP_ROOT}/carpool/state.json" >"${CP_ROOT}/carpool/s.tmp" && mv "${CP_ROOT}/carpool/s.tmp" "${CP_ROOT}/carpool/state.json"
 printf '%s\n' '{"billing": "out", "members": {"alice": {"quotaGiB": 10}, "bob": {}}}' >"${CP_ROOT}/carpool/members.json"

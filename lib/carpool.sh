@@ -32,6 +32,7 @@ def carpoolUsage($billing): (.upBytes + .downBytes) * (if $billing == "both" the
 def carpoolMachineUsage($billing):
   if $billing == "out" then .tx elif $billing == "max" then ([.rx, .tx] | max) else .rx + .tx end;
 def carpoolHasMachine: ((.machine.ifaces // []) | length) > 0;
+def carpoolMarkSubscribeStale: .subscribeStale = ((.subscribeStale // 0) + 1);
 '
 
 # ============================================================================
@@ -403,6 +404,12 @@ carpoolWriteState() {
     jsonWriteFile "${2:-${CARPOOL_STATE_FILE}}" "$1" false
 }
 
+# carpoolSubscribeStaleMark STATE → 输出把 .subscribeStale 加一的 state：订阅文件落后于入站成员了，下次结算要重建。
+# 记次数不记真假：重建期间又被置过位的，清的时候认得出来
+carpoolSubscribeStaleMark() {
+    jq -c "${_CARPOOL_JQ_DEFS}"'carpoolMarkSubscribeStale' <<<"$1"
+}
+
 # carpoolMergeState OLD_STATE NORMALIZED INBOUND_JSON → 成员表按文件重建：顺序随文件，计数与状态沿用，
 # uuid 采用顺序 文件 → 旧 state → inbound 同名账号 → 空（由调用方生成）；文件里没有的成员删掉并记进 .retiredNames（永不清）：
 # 订阅文件按名字第一段定位，漏记的话以后谁再用这一段，就拿到被删的人手里那条旧链接。开着和关着时删的人都从这里离开 state
@@ -507,7 +514,7 @@ carpoolDiffMembers() {
 # ============================================================================
 
 # carpoolJudge STATE NOTIFY TODAY PERIOD_START → {"state": …, "events": […]}，一次过：
-# 起点晚于 .period 才算换周期、清零成员与整机（改 resetDay 让起点前移时只改起点、不清零）→ 逐人按到期 / 配额定目标状态（到期优先于超额，manual 永不自动恢复）→ 预警与到期提醒 → 整机套餐预警
+# 起点晚于 .period 才算换周期、清零成员与整机（改 resetDay 让起点前移时只改起点、不清零）→ 逐人按到期 / 配额定目标状态（到期优先于超额，manual 永不自动恢复；有人恢复就给 .subscribeStale 加一）→ 预警与到期提醒 → 整机套餐预警
 # 用量按 state.billing 的口径算；去重键记在 state.notified，换周期只清本函数记的 warn / expire / plan（tick 级的键清了会重复提醒、漏报恢复）；events 元素形如 {type, name, …}
 carpoolJudge() {
     jq -c --argjson notify "$2" --arg today "$3" --arg period "$4" "${_CARPOOL_JQ_DEFS}"'
@@ -536,7 +543,7 @@ carpoolJudge() {
           | if $m.status == "active" and $t.status == "disabled" then
               .pendingEvents += [{type: "disabled", name: $n, reason: $t.reason}]
             elif $m.status == "disabled" and $t.status == "active" then
-              .pendingEvents += [{type: "restored", name: $n}]
+              .pendingEvents += [{type: "restored", name: $n}] | carpoolMarkSubscribeStale
             else . end
           | if $t.status == "active" and $notify.warnPercent > 0 and $m.quotaBytes > 0
                and (($m | usage) * 100 / $m.quotaBytes | floor) >= $notify.warnPercent

@@ -8999,10 +8999,24 @@ carpoolSetNotified() {
     return "${rc}"
 }
 
-# carpoolSettle EVENTS [FORCE_REFRESH] → 放锁之后：对账 clients → 占位 → 有变更就重载 → 有恢复（或 FORCE）就重建订阅。
+# carpoolSubscribeSettled SEEN → 订阅重建完之后持锁清掉 state.subscribeStale。值已经不是 SEEN（重建期间又有人恢复或应用了改动）
+# 就留着，下次结算再建
+carpoolSubscribeSettled() {
+    local state rc=1
+    carpoolLock || return 1
+    if state=$(carpoolReadState); then
+        carpoolWriteState "$(jq -c --argjson seen "$1" 'if (.subscribeStale // 0) == $seen then del(.subscribeStale) else . end' <<<"${state}")"
+        rc=$?
+    fi
+    carpoolUnlock
+    return "${rc}"
+}
+
+# carpoolSettle EVENTS → 放锁之后：对账 clients → 占位 → 有变更就重载 → state.subscribeStale 不是 0 就重建订阅、建完清掉。
+# 重建跟着 state 走、不跟着这次的事件：对账或重载没过的那次建不了，标记留着，下次结算补上。
 # state 从磁盘重读，不用调用方的副本：reload 里的 stop 钩子还会再写一笔
 carpoolSettle() {
-    local events=$1 state result now ev rc=1
+    local events=$1 state result now ev rc=1 stale
     now=$(date '+%F %H:%M')
     while read -r ev; do
         [[ -n "${ev}" ]] && echoContent yellow " ---> ${now} $(carpoolEventText "${ev}")"
@@ -9027,8 +9041,10 @@ carpoolSettle() {
     if [[ "${result}" == "changed" ]]; then
         reloadCore
     fi
-    if [[ -n "${2:-}" ]] || jq -e 'any(.type == "restored")' <<<"${events}" >/dev/null 2>&1; then
+    stale=$(jq -r '.subscribeStale // 0' <<<"${state}")
+    if [[ "${stale}" != "0" ]]; then
         carpoolRefreshSubscribe
+        carpoolSubscribeSettled "${stale}"
     fi
     carpoolRenderPages
     carpoolSyncUserinfo
@@ -9462,6 +9478,7 @@ carpoolApply() {
         carpoolUnlock
         return 1
     fi
+    [[ -n "${force}" ]] && state=$(carpoolSubscribeStaleMark "${state}")
     local summary applied
     summary=$(carpoolDiffText "$(jq -c '.unmanaged = []' <<<"${diff}")" | paste -sd ';' - | sed 's/;/ · /g')
     applied=$(jq -cn --arg s "${summary}" '[{type: "applied", summary: $s}]')
@@ -9477,7 +9494,7 @@ carpoolApply() {
             echoContent red " ---> $(t CHAIN_ACCOUNT_FORGET_FAILED "${name}")"
         fi
     done
-    carpoolSettle "${events}" "${force}" || return 1
+    carpoolSettle "${events}" || return 1
     echoContent green " ---> $(t CARPOOL_APPLIED)"
 }
 

@@ -940,6 +940,12 @@ assert_equals "disabled|[]" "$(jq -r '"\(.state.members.alice.status)|\(.events 
 _cpJ=$(cp_judge "$(cp_one alice "$(cp_member "${_cpU1}" $((20 * GiB)) "" '[0]' $((6 * GiB)) $((4 * GiB)) disabled quota)")" "" 2026-10-20 2026-10-01)
 assert_equals "active|" "$(jq -r '.state.members.alice | "\(.status)|\(.reason)"' <<<"${_cpJ}")" "判定: 配额调高到用量之上立即恢复"
 assert_equals '[{"type":"restored","name":"alice"}]' "$(jq -c '.events' <<<"${_cpJ}")" "判定: 恢复发事件"
+assert_equals "1" "$(jq -r '.state.subscribeStale' <<<"${_cpJ}")" "判定: 有人恢复就记下订阅待重建"
+_cpJ=$(cp_judge "$(jq -c '.subscribeStale = 2' <<<"$(cp_one alice "$(cp_member "${_cpU1}" $((20 * GiB)) "" '[0]' $((6 * GiB)) $((4 * GiB)) disabled quota)")")" "" 2026-10-20 2026-10-01)
+assert_equals "3" "$(jq -r '.state.subscribeStale' <<<"${_cpJ}")" "判定: 待重建记的是次数，上一次还没建完时接着加"
+_cpJ=$(cp_judge "$(cp_one alice "$(cp_member "${_cpU1}" 0 "" '[0]' 0 0 active "")")" "" 2026-10-20 2026-10-01)
+assert_equals "null|4" "$(jq -r '.state.subscribeStale' <<<"${_cpJ}")|$(carpoolSubscribeStaleMark '{"subscribeStale":3}' | jq -r '.subscribeStale')" \
+    "判定: 没人恢复时 state 里没有这一项；carpoolSubscribeStaleMark 置位是加一"
 _cpJ=$(cp_judge "$(cp_one alice "$(cp_member "${_cpU1}" 0 "" '[0]' $((6 * GiB)) $((4 * GiB)) disabled quota)")" "" 2026-10-20 2026-10-01)
 assert_equals "active" "$(jq -r '.state.members.alice.status' <<<"${_cpJ}")" "判定: 配额改成 0（不限）立即恢复"
 _cpJ=$(cp_judge "$(cp_one alice "$(cp_member "${_cpU1}" 0 2026-11-30 '[0]' 0 0 disabled expired)")" "" 2026-10-20 2026-10-01)
