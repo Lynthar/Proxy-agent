@@ -423,11 +423,11 @@ carpoolSubscribeStaleMark() {
     jq -c "${_CARPOOL_JQ_DEFS}"'carpoolMarkSubscribeStale' <<<"$1"
 }
 
-# carpoolMergeState OLD_STATE NORMALIZED INBOUND_JSON → 成员表按文件重建：顺序随文件，计数、状态与自己的周期起点 period 沿用，
-# uuid 采用顺序 文件 → 旧 state → inbound 同名账号 → 空（由调用方生成）；新加又有自己重置日的成员 period 记空串，判定时从当天的周期起算、不清零。
-# 文件里没有的成员删掉并记进 .retiredNames（永不清）：订阅文件按名字第一段定位，漏记的话以后谁再用这一段，就拿到被删的人手里那条旧链接
+# carpoolMergeState OLD_STATE NORMALIZED INBOUND_JSON TODAY → 成员表按文件重建：顺序随文件，计数、状态、period 沿用；uuid 依次取文件 → 旧 state → inbound 同名 → 空（调用方生成）。
+# 文件里没有的成员删掉并记进 .retiredNames（永不清）：订阅文件按名字第一段定位，漏记的话以后谁再用这一段，就拿到被删的人手里那条旧链接。
+# 改重置日不清零：成员的日子变了（或新加带日子）period 记空串，全局的变了顶层 period 换成 TODAY 按新日子的起点；不这样，判定见起点后移就当场清零
 carpoolMergeState() {
-    jq -c --argjson members "$2" --argjson inbound "$3" '
+    jq -c --argjson members "$2" --argjson inbound "$3" --arg today "$4" "${_CARPOOL_JQ_DEFS}"'
       . as $old
       | ($members.members | to_entries | map(.key as $n | .value as $m
           | ($old.members[$n] // null) as $was | ($was // {}) as $o
@@ -437,17 +437,20 @@ carpoolMergeState() {
               upBytes: ($o.upBytes // 0), downBytes: ($o.downBytes // 0),
               status: ($o.status // "active"), reason: ($o.reason // "")}
               + (if ($m.resetDay // null) != null then {resetDay: $m.resetDay} else {} end)
-              + (if ($o.period // null) != null then {period: $o.period}
-                 elif $was == null and ($m.resetDay // null) != null then {period: ""} else {} end))})
+              + (if $was != null and ($o.resetDay // null) == ($m.resetDay // null) then
+                   (if ($o.period // null) != null then {period: $o.period} else {} end)
+                 elif $was != null or ($m.resetDay // null) != null then {period: ""} else {} end))})
         | from_entries) as $nm
       | ((($old.members // {}) | keys) - ($nm | keys)) as $dropped
-      | $old | .members = $nm | .resetDay = $members.resetDay | .notify = $members.notify
+      | $old
+      | (if ($old.resetDay // 1) != $members.resetDay then .period = ($today | carpoolPeriodStart($members.resetDay)) else . end)
+      | .members = $nm | .resetDay = $members.resetDay | .notify = $members.notify
       | .billing = $members.billing | .plan = $members.plan
       | if ($dropped | length) > 0 then .retiredNames = ((.retiredNames // []) + $dropped | unique) else . end' <<<"$1"
 }
 
 # carpoolSyncLimits STATE NORMALIZED → 文件里的即时类字段同步进 state：notify、billing、plan、在册成员的 quotaBytes 与 expire
-# protocols、uuid 与 resetDay 是「需应用」类不动（resetDay 一改可能当场全员清零，要先在差异里看到后果）；文件里没有的成员也不动
+# protocols、uuid 与 resetDay 是「需应用」类不动（resetDay 改了下次重置跟着挪，要先在差异里看到）；文件里没有的成员也不动
 carpoolSyncLimits() {
     jq -c --argjson m "$2" '
       .notify = $m.notify | .billing = $m.billing | .plan = $m.plan

@@ -9408,7 +9408,7 @@ carpoolEnable() {
     if [[ -n "${oldState}" ]]; then
         # 关着时改过重置日的，开启就是应用它：后果与应用时一样先说出来
         carpoolDiffText "$(carpoolDiffMembers "${oldState}" "${normalized}" "${accounts}" | jq -c '{added: [], removed: [], protocols: [], uuid: [], quota: [], expire: [], resetDay, memberResetDay, unmanaged: []}')"
-        carpoolConfirmReenable "$(carpoolMergeState "${oldState}" "${normalized}" "${accounts}")" "${accounts}"
+        carpoolConfirmReenable "$(carpoolMergeState "${oldState}" "${normalized}" "${accounts}" "${today}")" "${accounts}"
         rc=$?
         if [[ ${rc} -eq 2 ]]; then
             echoContent yellow " ---> $(t CARPOOL_CANCELLED)"
@@ -9426,7 +9426,7 @@ carpoolEnable() {
         state=$(carpoolInitialState "${apiPort}" "$(carpoolPeriodStart "${today}" "$(jq -r '.resetDay' <<<"${normalized}")")")
     fi
     carpoolLock || return 1
-    state=$(carpoolMergeState "${state}" "${normalized}" "${accounts}")
+    state=$(carpoolMergeState "${state}" "${normalized}" "${accounts}" "${today}")
     if ! state=$(carpoolFillUuids "${state}"); then
         carpoolUnlock
         return 1
@@ -9518,7 +9518,7 @@ carpoolDisable() {
 
 # carpoolApply → 应用 members.json：校验 → 显示差异 → 删除 / 换 UUID 逐项确认（非 tty 拒绝）→ 持锁重建成员表并判定 → settle
 carpoolApply() {
-    local installed map fileMembers errors normalized state accounts diff answer events name protocolId force=
+    local installed map fileMembers errors normalized state accounts diff answer events name protocolId today force=
     if ! carpoolEnabled; then
         echoContent yellow " ---> $(t CARPOOL_NOT_ENABLED)"
         return 1
@@ -9567,7 +9567,8 @@ carpoolApply() {
     fi
     jq -e '(.added + .protocols | length) > 0' <<<"${diff}" >/dev/null 2>&1 && force=1
     carpoolLock || return 1
-    state=$(carpoolMergeState "$(carpoolReadState)" "${normalized}" "${accounts}")
+    today=$(date +%F)
+    state=$(carpoolMergeState "$(carpoolReadState)" "${normalized}" "${accounts}" "${today}")
     state=$(carpoolMarkRemoved "${state}" "$(jq -c '.removed' <<<"${diff}")")
     if ! state=$(carpoolFillUuids "${state}"); then
         carpoolUnlock
@@ -9577,7 +9578,7 @@ carpoolApply() {
     local summary applied
     summary=$(carpoolDiffText "$(jq -c '.unmanaged = []' <<<"${diff}")" | paste -sd ';' - | sed 's/;/ · /g')
     applied=$(jq -cn --arg s "${summary}" '[{type: "applied", summary: $s}]')
-    if ! events=$(carpoolJudgeAndWrite "${state}" "$(date +%F)" "$(date '+%F %H:%M')" "${applied}"); then
+    if ! events=$(carpoolJudgeAndWrite "${state}" "${today}" "$(date '+%F %H:%M')" "${applied}"); then
         carpoolUnlock
         echoContent red " ---> $(t CARPOOL_TICK_STATE_WRITE_FAILED)"
         return 1

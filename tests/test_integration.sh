@@ -3073,14 +3073,17 @@ assert_equals "rc=0|${_cpBefore}" "$(grep -o 'rc=[0-9]' <<<"${_out}")|$(cat "${C
 _out=$(printf '\n' | run_cp 'carpoolMemberEdit resetday bob; echo "rc=$?"' 2>&1)
 assert_equals "rc=0|${_cpBefore}" "$(grep -o 'rc=[0-9]' <<<"${_out}")|$(cat "${CP_ROOT}/carpool/members.json")" "成员管理（改重置日）：回车取消，什么都不改"
 assert_contains "$(run_cp "${cp_ask_stub}"'carpoolMemberEdit resetday bob' 2>&1 </dev/null)" "ASK[resetday] 当前重置日：跟全局（1 号）。" "成员管理（改重置日）：提示写明他现在跟全局、全局是几号"
+jq '.members.bob.upBytes = 1000' "${CP_ROOT}/carpool/state.json" >"${CP_ROOT}/carpool/s.tmp" && mv "${CP_ROOT}/carpool/s.tmp" "${CP_ROOT}/carpool/state.json"
 _out=$(printf '31\n' | run_cp 'carpoolMemberEdit resetday bob; echo "rc=$?"' 2>&1)
 assert_equals "rc=0|31|31|$(run_cp 'carpoolPeriodStart "$(date +%F)" 31')" "$(grep -o 'rc=[0-9]' <<<"${_out}")|$(cp_members '.members.bob.resetDay')|$(cp_state '"\(.members.bob.resetDay)|\(.members.bob.period)"')" \
     "成员管理（改重置日）：经应用写进文件与 state，判定记下他的周期起点"
+assert_equals "1000" "$(cp_state '.members.bob.upBytes')" "成员管理（改重置日）：已用流量不清零"
 assert_contains "${_out}" "bob 的重置日 跟全局（1 号） → 31 号" "成员管理（改重置日）：应用前的差异写出前后"
 assert_contains "$(run_cp "${cp_ask_stub}"'carpoolMemberEdit resetday bob' 2>&1 </dev/null)" "ASK[resetday] 当前重置日：31 号。" "成员管理（改重置日）：有自己日子的提示他的日子"
 _out=$(printf '0\n' | run_cp 'carpoolMemberEdit resetday bob; echo "rc=$?"' 2>&1)
 assert_equals "rc=0|null|null|null" "$(grep -o 'rc=[0-9]' <<<"${_out}")|$(cp_members '.members.bob.resetDay')|$(cp_state '"\(.members.bob.resetDay)|\(.members.bob.period)"')" \
     "成员管理（改重置日）：填 0 删掉字段、改回跟全局，state 里他的起点也去掉"
+assert_equals "1000" "$(cp_state '.members.bob.upBytes')" "成员管理（改重置日）：改回跟全局也不清零"
 
 _cpOldUuid=$(cp_state '.members.alice.uuid')
 _out=$(printf 'n\n' | run_cp 'stdinIsTty() { return 0; }; carpoolMemberEdit uuid alice; echo "rc=$?"' 2>&1)
