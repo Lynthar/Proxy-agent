@@ -48,7 +48,7 @@ Type `pasly` and press enter; this is what you get:
 ```
 ==============================================================
 Author: Lynthar
-Version: v1.5.9
+Version: v1.6.0
 Github: https://github.com/Lynthar/Proxy-agent
 Description: Multi-Protocol Proxy Script
 1.Install
