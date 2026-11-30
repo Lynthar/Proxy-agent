@@ -16151,8 +16151,8 @@ manageAccount() {
 # accountListMenu → 用户管理 → 用户列表。拼车开着时上面是拼车概况，每行带已用、额度、到期、状态（与页面同一份数据），
 # 没纳入拼车的账号也列出来；按名字排。选一个人进 accountMenu，只有一个人时直接进。0 或回车回用户管理；输入读完就退出
 accountListMenu() {
-    local state rows choice i n u q e st nr rc=0
-    local -a names
+    local state rows choice i rc=0
+    local -a names lines
     while true; do
         state=
         if carpoolEnabled; then
@@ -16176,21 +16176,20 @@ accountListMenu() {
             return
         fi
         echoContent skyBlue "\n$(t ACCOUNT_MENU_LIST)"
+        lines=("${names[@]}")
         if [[ -n "${state}" ]]; then
             carpoolUsageHeader "${state}"
-            printf '     %-24s %-12s %-12s %-12s %-12s %s\n' "$(t CARPOOL_PAGE_NAME)" "$(t CARPOOL_PAGE_USED)" "$(t CARPOOL_PAGE_QUOTA)" \
-                "$(t CARPOOL_PAGE_EXPIRE)" "$(t CARPOOL_PAGE_NEXT_RESET)" "$(t CARPOOL_PAGE_STATUS)"
+            mapfile -t lines < <({
+                printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$(t CARPOOL_PAGE_NAME)" "$(t CARPOOL_PAGE_USED)" "$(t CARPOOL_PAGE_QUOTA)" \
+                    "$(t CARPOOL_PAGE_EXPIRE)" "$(t CARPOOL_PAGE_NEXT_RESET)" "$(t CARPOOL_PAGE_STATUS)"
+                awk -F'\t' -v OFS='\t' '$1 != "" { print $1, $2, $3, $4, $6, $5 }' <<<"${rows}"
+            } | alignColumns)
+            printf '     %s\n' "${lines[0]}"
+            lines=("${lines[@]:1}")
         fi
-        i=0
-        while IFS=$'\t' read -r n u q e st nr; do
-            [[ -n "${n}" ]] || continue
-            i=$((i + 1))
-            if [[ -n "${state}" ]]; then
-                printf '%3d. %-24s %-12s %-12s %-12s %-12s %s\n' "${i}" "${n}" "${u}" "${q}" "${e}" "${nr}" "${st}"
-            else
-                printf '%3d. %s\n' "${i}" "${n}"
-            fi
-        done <<<"${rows}"
+        for i in "${!lines[@]}"; do
+            printf '%3d. %s\n' "$((i + 1))" "${lines[i]}"
+        done
         printf '%3d. %s\n' 0 "$(t BACK)"
         read -r -p "$(t ACCOUNT_LIST_PICK)" choice || [[ -n "${choice}" ]] || return "${rc}"
         if [[ -z "${choice}" || "${choice}" == "0" ]]; then

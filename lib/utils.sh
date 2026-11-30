@@ -71,6 +71,22 @@ trim() {
     echo "${str}"
 }
 
+# alignColumns < TSV → 每列补到该列最宽的显示宽度（东亚宽字符算 2 列），列间空两格，末列不补。
+# 宽度在 jq 里按码点算，与 locale 无关；别换成 printf %-Ns：bash 按字节补，中文表头会错位
+alignColumns() {
+    jq -Rrs '
+      def width: explode | map(if (. >= 4352 and . <= 4447) or (. >= 11904 and . <= 42191 and . != 12351) or (. >= 44032 and . <= 55203)
+          or (. >= 63744 and . <= 64255) or (. >= 65040 and . <= 65049) or (. >= 65072 and . <= 65135) or (. >= 65280 and . <= 65376)
+          or (. >= 65504 and . <= 65510) or (. >= 127744 and . <= 128591) or (. >= 129280 and . <= 129535) or (. >= 131072 and . <= 262141)
+          then 2 else 1 end) | add // 0;
+      [split("\n")[] | select(. != "") | split("\t")] as $rows
+      | [range(0; [$rows[] | length] | max // 0) as $i | [$rows[] | .[$i] // "" | width] | max] as $w
+      | $rows[] | . as $r
+      | [range(0; length) as $i | ($w[$i] - ($r[$i] | width)) as $pad
+          | $r[$i] + (if $i < ($r | length) - 1 and $pad > 0 then " " * $pad else "" end)]
+      | join("  ")'
+}
+
 # ============================================================================
 # 数值处理函数
 # ============================================================================

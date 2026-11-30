@@ -136,6 +136,14 @@ assert_true '! firstFreePort "443 8443" 443 8443 >/dev/null' "firstFreePort: 全
 trimmed=$(trim "  hello  ")
 assert_equals "hello" "${trimmed}" "trim() 去除空格"
 
+# 测试 alignColumns：按显示宽度对齐（中文、全角算 2 列，其他非 ASCII 算 1 列），末列不补空格
+assert_equals "$(printf '成员%9s已用%6s状态\nalice%8s0 B%7s正常\nlonger-name  12.5 GiB  未纳入拼车' '' '' '' '')" \
+    "$(printf '成员\t已用\t状态\nalice\t0 B\t正常\nlonger-name\t12.5 GiB\t未纳入拼车\n' | alignColumns)" \
+    "alignColumns: 中文表头与 ASCII 数据按显示宽度对齐，列宽取该列最宽的"
+assert_equals "$(printf '（a  x\nabc  y\n→    z\n')" "$(printf '（a\tx\nabc\ty\n→\tz\n' | alignColumns)" \
+    "alignColumns: 全角括号算 2 列，箭头这类窄字符算 1 列"
+assert_equals "" "$(alignColumns </dev/null)" "alignColumns: 空输入不输出"
+
 # 测试 versionGreaterThan
 assert_true "versionGreaterThan '1.2.3' '1.2.0'" "versionGreaterThan('1.2.3', '1.2.0')"
 assert_true "! versionGreaterThan '1.2.0' '1.2.3'" "!versionGreaterThan('1.2.0', '1.2.3')"
