@@ -1689,7 +1689,7 @@ offerUfw() {
     fi
     sshPorts=$(sshListenPorts | grep -E '^[0-9]+$' | sort -un)
     [[ -n "${sshPorts}" ]] || sshPorts=22
-    # 本脚本在用的端口：协议入站与订阅，「添加新端口」的附加端口（给 Hysteria2 的那份是 UDP），nginx 的 80 跳转。
+    # 本脚本在用的端口：协议入站与订阅，「添加新端口」的附加端口（给 Hysteria2 的那份是 UDP），nginx 的 80 跳转与 standalone 续签的 80。
     # 这次没重装的不会再走 allowPort，所以启用前一起放行；看配置不看监听，安装途中 nginx、内核可能正停着
     ours=$(proxyPortsInUse)
     for file in "${XRAY_CONF_DIR}"/02_dokodemodoor_inbounds_*.json; do
@@ -1698,7 +1698,10 @@ offerUfw() {
         [[ "${file##*/}" == 02_dokodemodoor_inbounds_hysteria_* ]] && net=udp
         port=$(jq -er '.inbounds[0].port | numbers' "${file}" 2>/dev/null) && ours+=$'\n'"${port}/${net}"
     done
-    [[ -f "${nginxConfigPath}http_redirect.conf" ]] && ours+=$'\n80/tcp'
+    # acme.sh 的域名配置记着签发方式，standalone 是 Le_Webroot='no'：续签时它自己听 80，挡住了证书到期后所有 TLS 协议一起断
+    if [[ -f "${nginxConfigPath}http_redirect.conf" ]] || grep -s "^Le_Webroot='no'" "$HOME"/.acme.sh/*/*.conf >/dev/null; then
+        ours+=$'\n80/tcp'
+    fi
     others=$(externalListeners | awk -v skip=" $(tr '\n' ' ' <<<"${sshPorts}") " -v ours=" $(tr '\n' ' ' <<<"${ours}") " '{
         split($1, p, "/"); if (index(skip, " " p[1] " ") || index(ours, " " $1 " ")) next; print
     }')
@@ -4540,15 +4543,43 @@ ensureXrayDirectFinalRules() {
     jsonModifyFile "${file}" "(.outbounds[] | select(.tag == \"z_direct_outbound\")).settings.finalRules = ${XRAY_DIRECT_FINAL_RULES}" false
 }
 
-# ensureXrayTrustedXff → 老安装的 1 / 3 / 15 入站补上 trustedXForwardedFor，已经有的不动：回落与 nginx 转进来的请求都带 XFF，
-# 没有它新内核每个请求记一条 Warning。有文件写不成返回 1
+# ensureXhttpNginxXff → 旧版给 15 的 location 发 $proxy_add_x_forwarded_for：客户端自带的 XFF 排在最前，会被 Xray 当成来源。
+# 换成 $remote_addr；nginx -t 或 reload 不过就逐字还原，文件和在跑的配置不分叉。nginx 没在跑就只改文件
+ensureXhttpNginxXff() {
+    local conf="${nginxConfigPath}alone.conf"
+    [[ -n "${nginxConfigPath}" && -f "${conf}" ]] || return 0
+    grep -F 'grpc_set_header X-Forwarded-For $proxy_add_x_forwarded_for;' "${conf}" >/dev/null || return 0
+    cp -f "${conf}" "${conf}.xff.bak" || return 0
+    if sed -i 's/grpc_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;/grpc_set_header X-Forwarded-For $remote_addr;/' "${conf}" \
+        && nginx -t >/dev/null 2>&1 && { [[ -z $(nginxPids) ]] || nginx -s reload >/dev/null 2>&1; }; then
+        rm -f "${conf}.xff.bak"
+    else
+        mv -f "${conf}.xff.bak" "${conf}"
+    fi
+}
+
+# ensureXrayTrustedXff → 只有 15 采信 XFF，且要 nginx 给它发的是 $remote_addr。1 / 3 经 VLESS 回落进来，回落不加 XFF，请求里有的
+# 只会是客户端自己写的，采信就等于让人自报来源地址。脚本写过的 ["X-Forwarded-For"] 照此补上或删掉，别的值不动；
+# 读不到 alone.conf 时 15 不动。有文件写不成返回 1
 ensureXrayTrustedXff() {
-    local id file rc=0
+    local id file want trust15= rc=0
+    ensureXhttpNginxXff
+    if [[ -n "${nginxConfigPath}" && -f "${nginxConfigPath}alone.conf" ]]; then
+        trust15=no
+        grep -F 'grpc_set_header X-Forwarded-For $remote_addr;' "${nginxConfigPath}alone.conf" >/dev/null && trust15=yes
+    fi
     for id in 1 3 15; do
         file="${XRAY_CONF_DIR}/$(getProtocolConfigFileName "${id}")"
-        [[ -f "${file}" ]] || continue
-        jq -e '.inbounds[0].streamSettings.sockopt.trustedXForwardedFor == null' "${file}" >/dev/null 2>&1 || continue
-        jsonModifyFile "${file}" '.inbounds[0].streamSettings.sockopt.trustedXForwardedFor = ["X-Forwarded-For"]' false || rc=1
+        want=no
+        [[ "${id}" == 15 ]] && want=${trust15}
+        [[ -f "${file}" && -n "${want}" ]] || continue
+        if [[ "${want}" == yes ]]; then
+            jq -e '.inbounds[0].streamSettings.sockopt.trustedXForwardedFor == null' "${file}" >/dev/null 2>&1 || continue
+            jsonModifyFile "${file}" '.inbounds[0].streamSettings.sockopt.trustedXForwardedFor = ["X-Forwarded-For"]' false || rc=1
+        else
+            jq -e '.inbounds[0].streamSettings.sockopt.trustedXForwardedFor == ["X-Forwarded-For"]' "${file}" >/dev/null 2>&1 || continue
+            jsonModifyFile "${file}" '.inbounds[0].streamSettings |= (del(.sockopt.trustedXForwardedFor) | if .sockopt == {} then del(.sockopt) else . end)' false || rc=1
+        fi
     done
     return "${rc}"
 }
@@ -6273,9 +6304,6 @@ EOF
 		"wsSettings": {
 		  "acceptProxyProtocol": true,
 		  "path": "/${customPath}ws"
-		},
-		"sockopt": {
-		  "trustedXForwardedFor": ["X-Forwarded-For"]
 		}
 	  }
 	}
@@ -6399,9 +6427,6 @@ EOF
             "wsSettings": {
               "acceptProxyProtocol": true,
               "path": "/${customPath}vws"
-            },
-            "sockopt": {
-              "trustedXForwardedFor": ["X-Forwarded-For"]
             }
           }
         }
@@ -17888,6 +17913,8 @@ xrayHysteriaInstall() {
         else
             rm -f "${hy17File}"
         fi
+        # 新端口这次已放行：退回后配置里没人用、也没人在听才收。17 回车沿用的是 6 的端口，6 还在用就留着
+        [[ -z "${hysteria17Port}" ]] || releaseDroppedPorts "${hysteria17Port}/udp"
         echoContent red " ---> $(t HY2_VALIDATE_FAILED)"
         exit 1
     fi

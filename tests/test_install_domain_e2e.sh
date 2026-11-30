@@ -285,6 +285,87 @@ assert_equals "443 ${E2E_USER}-xray_hysteria2" "$(jq -r '.inbounds[0] | "\(.port
 assert_contains "$(ss -Hulnp 2>/dev/null | awk '$4 ~ /:443$/')" '"xray"' "443/udp 由 Xray 在听，没有装 sing-box"
 
 echo ""
+echo -e "${YELLOW}=== 客户端自带的 X-Forwarded-For 当不了来源：1 / 3 经回落不采信，15 前面的 nginx 盖掉它 ===${NC}"
+XFF_FAKE=203.0.113.77
+XFF_ACCESS="${INSTALL_ROOT}/xray/access.log"
+# probeForgedXff FILE → 照 FILE（1 / 3 / 15 的入站）起 Xray 客户端，请求头带伪造的 XFF，经它访问外网，打印 HTTP 状态码
+probeForgedXff() {
+    local pid code
+    jq --arg id "${E2E_UUID}" --arg addr "${DOMAIN_A}" --arg fake "${XFF_FAKE}" '.inbounds[0] as $in | $in.streamSettings.network as $net
+        | {log: {loglevel: "warning"}, inbounds: [{listen: "127.0.0.1", port: 10811, protocol: "socks"}],
+           outbounds: [{protocol: $in.protocol,
+               settings: {vnext: [{address: $addr, port: 443,
+                   users: [{id: $id} + (if $in.protocol == "vless" then {encryption: "none"} else {security: "aes-128-gcm"} end)]}]},
+               streamSettings: {network: $net, security: "tls",
+                   tlsSettings: {serverName: $addr, alpn: (if $net == "xhttp" then ["h2"] else ["http/1.1"] end), useSystemCA: true},
+                   (if $net == "ws" then "wsSettings" else "xhttpSettings" end):
+                       {path: ($in.streamSettings.wsSettings // $in.streamSettings.xhttpSettings).path, host: $addr,
+                        headers: {"X-Forwarded-For": $fake}}}}]}' "${XRAY_CONF_DIR}/$1" >"${WORK}/xff.json"
+    "${XRAY_BIN}" run -c "${WORK}/xff.json" >"${WORK}/xff.log" 2>&1 &
+    pid=$!
+    sleep 2
+    code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 15 --proxy socks5h://127.0.0.1:10811 https://www.google.com/generate_204 2>"${WORK}/curl.err")
+    kill "${pid}" 2>/dev/null
+    wait "${pid}" 2>/dev/null
+    [[ "${code}" != "204" ]] && cat "${WORK}/curl.err" >&2 && tail -n 3 "${WORK}/xff.log" >&2
+    printf '%s\n' "${code}"
+}
+# xffSeen → access log 里这几个入站各自记下的来源地址（去掉端口），「标签 地址」一行一条、排好序去重。Xray 的日志是异步写的，先等一秒
+xffSeen() {
+    sleep 1
+    sed -nE 's/.* from ([^ ]+):[0-9]+ accepted .*\[(VLESSWS|VMessWS|VLESSXHTTPTLS) .*/\2 \1/p' "${XFF_ACCESS}" 2>/dev/null | sort -u
+}
+cp "${XRAY_CONF_DIR}/00_log.json" "${WORK}/00_log.json.bak"
+jq --arg a "${XFF_ACCESS}" '.log.access = $a' "${WORK}/00_log.json.bak" >"${XRAY_CONF_DIR}/00_log.json"
+systemctl restart xray
+for f in 03_VLESS_WS_inbounds 05_VMess_WS_inbounds 15_VLESS_XHTTP_TLS_inbounds; do
+    assert_equals "204" "$(probeForgedXff "${f}.json")" "${f}：客户端带着伪造的 XFF 照样能用"
+done
+assert_equals "VLESSWS VLESSXHTTPTLS VMessWS" "$(xffSeen | awk '{print $1}' | sort -u | paste -sd' ' -)" "三条连接都记进了 access log"
+assert_equals "" "$(xffSeen | grep -F "${XFF_FAKE}" || true)" "access log 里的来源没有一条是伪造的 ${XFF_FAKE}"
+assert_contains "$(cat "${INSTALL_ROOT}/xray/error.log" 2>/dev/null)" '"sockopt.trustedXForwardedFor" is not configured' \
+    "1 / 3 收到了 XFF、按没配信任处理（Xray 记一条告警、用真实地址）"
+# 对照：1 照 1.5.9 的写法配上信任，同一个客户端就能把伪造的地址写进日志，说明上面没见到它不是因为头没发出去
+jq '.inbounds[0].streamSettings.sockopt.trustedXForwardedFor = ["X-Forwarded-For"]' "${XRAY_CONF_DIR}/03_VLESS_WS_inbounds.json" >"${WORK}/03.json"
+cat "${WORK}/03.json" >"${XRAY_CONF_DIR}/03_VLESS_WS_inbounds.json"
+systemctl restart xray
+: >"${XFF_ACCESS}"
+assert_equals "204" "$(probeForgedXff 03_VLESS_WS_inbounds.json)" "对照：1 配上信任后照样能用"
+assert_equals "VLESSWS ${XFF_FAKE}" "$(xffSeen)" "对照：配了信任的 1 把伪造的 ${XFF_FAKE} 当成来源"
+# 对照：nginx 照 1.5.8 的写法发 $proxy_add_x_forwarded_for（客户端的 XFF 排在最前），15 又配着信任，伪造的地址就进了日志
+sed -i 's/grpc_set_header X-Forwarded-For \$remote_addr;/grpc_set_header X-Forwarded-For $proxy_add_x_forwarded_for;/' /etc/nginx/conf.d/alone.conf
+nginx -s reload
+: >"${XFF_ACCESS}"
+assert_equals "204" "$(probeForgedXff 15_VLESS_XHTTP_TLS_inbounds.json)" "对照：nginx 用旧写法时 15 照样能用"
+assert_equals "VLESSXHTTPTLS ${XFF_FAKE}" "$(xffSeen)" "对照：nginx 用旧写法、15 配着信任时，伪造的 ${XFF_FAKE} 成了来源"
+# 1.5.8 装的 15：nginx 是上面的旧写法、入站没有信任；1 留着上面 1.5.9 写的信任。脚本起 Xray 时一并改正
+jq 'del(.inbounds[0].streamSettings.sockopt)' "${XRAY_CONF_DIR}/15_VLESS_XHTTP_TLS_inbounds.json" >"${WORK}/15.json"
+cat "${WORK}/15.json" >"${XRAY_CONF_DIR}/15_VLESS_XHTTP_TLS_inbounds.json"
+xffOut=$(PROXY_AGENT_DIR="${INSTALL_ROOT}" V2RAY_LANG=en bash -c 'source "${PROXY_AGENT_DIR}/install.sh"
+    initVar; checkSystem; nginxConfigPath=/etc/nginx/conf.d/
+    readInstallType; reloadCore' 2>&1)
+xffRc=$?
+[[ ${xffRc} -ne 0 ]] && tail -n 20 <<<"${xffOut}"
+assert_equals "0" "${xffRc}" "旧版 XFF 写法：脚本重启内核退出码 0"
+noNoise "旧版 XFF 写法的修正" "${xffOut}"
+assert_equals 'grpc_set_header X-Forwarded-For $remote_addr;' "$(grep -o 'grpc_set_header X-Forwarded-For [^;]*;' /etc/nginx/conf.d/alone.conf)" \
+    "起 Xray 前把 15 的 location 改成发 \$remote_addr"
+assert_equals '["X-Forwarded-For"] null' \
+    "$(jq -c '.inbounds[0].streamSettings.sockopt.trustedXForwardedFor' "${XRAY_CONF_DIR}/15_VLESS_XHTTP_TLS_inbounds.json") $(jq -c '.inbounds[0].streamSettings.sockopt' "${XRAY_CONF_DIR}/03_VLESS_WS_inbounds.json")" \
+    "nginx 改过来之后 15 才补上信任；1 上 1.5.9 写的信任删掉"
+assert_equals "active - active" "$(activeState | sed 's/inactive/-/; s/unknown/-/')" "修正之后 Xray 与 nginx 在跑"
+: >"${XFF_ACCESS}"
+for f in 03_VLESS_WS_inbounds 15_VLESS_XHTTP_TLS_inbounds; do
+    assert_equals "204" "$(probeForgedXff "${f}.json")" "修正之后 ${f} 照样能用"
+done
+assert_equals "VLESSWS VLESSXHTTPTLS" "$(xffSeen | awk '{print $1}' | sort -u | paste -sd' ' -)" "修正之后两条连接都记进了 access log"
+assert_equals "" "$(xffSeen | grep -F "${XFF_FAKE}" || true)" "修正之后伪造的 ${XFF_FAKE} 进不了来源（在跑的 nginx 也换了写法）"
+cat "${WORK}/00_log.json.bak" >"${XRAY_CONF_DIR}/00_log.json"
+systemctl restart xray
+rm -f "${XFF_ACCESS}"
+: >"${INSTALL_ROOT}/xray/error.log"
+
+echo ""
 echo -e "${YELLOW}=== 菜单 7 → 4 → 1：开通订阅（有 0 就并在它的端口上，不问端口；salt 回车随机）===${NC}"
 s2Out=$(runMenu "7\n4\n1\n\n")
 s2Rc=$?

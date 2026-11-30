@@ -90,6 +90,8 @@
 
 Hysteria2 和 TUIC 只接受 ACME 签发的证书，脚本不生成自签证书。Reality 不能挂在 CDN 后面；要走 CDN 选 XHTTP+TLS、WS 或 HTTPUpgrade，端口也要选 CDN 会转发的（Cloudflare 的 HTTPS 代理端口是 443、2053、2083、2087、2096、8443）。
 
+Xray 上的 1 和 3 挂在 CDN 后面时，日志里的来源地址是 CDN 节点的，`error.log` 里每条连接还会有一行 `X-Forwarded-For` 的 warning，不影响使用。CDN 转来的 `X-Forwarded-For` 第一个值是客户端自己能填的，脚本不拿它当来源。15 由 nginx 转进来，nginx 只填它看到的对端地址，不会有这行。
+
 ShadowTLS 不进默认（分享链接）格式，v2rayN 这类客户端从通用订阅拿到的也是这种格式，所以里面没有它：v2rayN、mihomo 的链接解析器不认 ShadowTLS，会静默丢掉它的参数，把全加密的 Shadowsocks 流量直接发到这个端口，既连不上，又暴露了它想藏的东西。Clash、sing-box 系客户端从通用订阅拿到的是各自的格式，里面有它。用只认分享链接的客户端时，到用户列表里选这个人、看分享链接，抄打印出来的明文参数手动填。握手目标要是支持 TLS 1.3 的站点，脚本会检查；端口固定连目标的 443。
 
 内核的选择取决于要用的功能：
@@ -239,7 +241,7 @@ nginx 装自 nginx.org 源时，配置安全段最后一行比对已装版本与
 
 **云厂商的安全组要自己放行。** 脚本只管本机防火墙（ufw、firewalld、nftables、iptables）。用 nftables 的机器上，脚本加的放行写在开机加载的配置（Debian 是 `/etc/nftables.conf`）末尾 `# Proxy-agent begin` 到 `# Proxy-agent end` 那一段，其余内容不动。云厂商面板里的安全组或防火墙要自己开：80（HTTP 验证申请证书）、各协议的端口、订阅端口；Hysteria2 和 TUIC 开 UDP。
 
-**机器上还没有防火墙时，装机会问要不要启用 ufw。** 只在 Debian / Ubuntu 上、在终端里装、机器上没有 ufw、firewalld、nftables 或 iptables-persistent 在管的时候问，默认不启用：回车就跳过，和以前一样装 iptables-persistent，入站照旧放行。入站已经是默认拒绝的机器（比如自己手写了 iptables 规则、末尾一条 DROP）不问，照旧装 iptables-persistent：ufw 的规则排在已有的 DROP 后面，放行不生效。答 y 就装上 ufw，入站默认拒绝，先放行 SSH 在用的端口（认不出就放行 22）和本脚本已经在用的端口（协议、订阅、「添加新端口」加的、nginx 的 80 跳转）再启用，之后脚本装的协议端口照常一个个放行。没能启用的话脚本会把它关回去，入站照旧放行；之后想自己启用，先 `ufw allow` SSH 和要用的端口，`pasly doctor` 会列出协议端口里还没放行的。问之前会列出别的程序在听的对外端口，启用后外面连不进来，要用得自己 `ufw allow`。ufw 会把转发默认改成拒绝，本机给 WireGuard 这类做转发的先别启用。卸载脚本不会关掉 ufw。
+**机器上还没有防火墙时，装机会问要不要启用 ufw。** 只在 Debian / Ubuntu 上、在终端里装、机器上没有 ufw、firewalld、nftables 或 iptables-persistent 在管的时候问，默认不启用：回车就跳过，和以前一样装 iptables-persistent，入站照旧放行。入站已经是默认拒绝的机器（比如自己手写了 iptables 规则、末尾一条 DROP）不问，照旧装 iptables-persistent：ufw 的规则排在已有的 DROP 后面，放行不生效。答 y 就装上 ufw，入站默认拒绝，先放行 SSH 在用的端口（认不出就放行 22）和本脚本已经在用的端口（协议、订阅、「添加新端口」加的、nginx 的 80 跳转，证书走 HTTP 验证时续签要用的 80）再启用，之后脚本装的协议端口照常一个个放行。没能启用的话脚本会把它关回去，入站照旧放行；之后想自己启用，先 `ufw allow` SSH 和要用的端口，`pasly doctor` 会列出协议端口里还没放行的。问之前会列出别的程序在听的对外端口，启用后外面连不进来，要用得自己 `ufw allow`。ufw 会把转发默认改成拒绝，本机给 WireGuard 这类做转发的先别启用。卸载脚本不会关掉 ufw。
 
 **不再用的端口，放行会收回。** 删协议、重装时换了端口、订阅并到节点端口之后，旧端口要是配置里不再用、也没有程序在听，脚本就收回它的放行：带 `(Proxy-agent)` 注释的 iptables / nft 规则，以及 ufw、firewalld 上不限来源的那一条。你自己手动加过一模一样的 ufw 规则（比如也 `ufw allow 8443/tcp` 过），会被一起删掉；还有程序在听的端口不动。整机卸载照旧只收带注释的，见[卸载](#卸载)。
 

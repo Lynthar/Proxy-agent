@@ -621,37 +621,69 @@ assert_equals '[{"action":"block","port":"25"}]' \
 assert_equals "" "$(run_df none ensureXrayDirectFinalRules)" "直连出站：文件不在时不新建（WARP / IPv6 全局删掉过它）"
 assert_equals "${_dfAllow}" "$(run_df none 'addXrayOutbound z_direct_outbound')" "直连出站：新写的就带着"
 assert_contains "$(sed -n '/^handleXray() {/,/^}/p' install.sh)" "ensureXrayDirectFinalRules" "handleXray start 前挂了 finalRules 补齐（存量机器靠它补上）"
-# 1 / 3 / 15 的入站经回落或 nginx 进来、请求都带 XFF：老安装启动前补上 trustedXForwardedFor，已经写了的不动，别的字段原样（原文执行）
-XF_FN=$(sed -n '/^ensureXrayTrustedXff() {/,/^}/p' install.sh)
-# run_xf JSON1 JSON3 JSON15 → 依次写成 1 / 3 / 15 的入站文件（none 不建），跑补齐，打印 rc 与三个文件的整份内容（不在的打 none），| 分隔
+# 只有 15 采信 XFF，而且要 nginx 给它发的是 $remote_addr；1 / 3 经回落进来，XFF 只会是客户端写的，脚本写过的信任删掉（原文执行）
+XF_FN=$(sed -n '/^ensureXhttpNginxXff() {/,/^}/p;/^ensureXrayTrustedXff() {/,/^}/p' install.sh)
+assert_equals "2" "$(grep -cE '^(ensureXhttpNginxXff|ensureXrayTrustedXff)\(\) \{$' <<<"${XF_FN}")" "XFF：抽到两个函数原文"
+# run_xf NGINX JSON1 JSON3 JSON15 → NGINX 是 alone.conf 里 15 那行的写法（old 旧版、new 现在的、none 没有这个文件），三个 JSON 依次写成
+# 1 / 3 / 15 的入站（none 不建）。打印 rc、三个文件、alone.conf 里那一行、nginx 收到的命令、备份删没删，| 分隔。
+# XF_RUNNING 让 nginx 在跑，XF_T_RC / XF_RELOAD_RC 是 nginx -t 与 reload 的返回码
 run_xf() {
-    local f i=0 json=("$@")
-    rm -rf "${DS_ROOT}" && mkdir -p "${DS_ROOT}/xray/conf"
+    local f i=0 json=("${@:2}")
+    rm -rf "${DS_ROOT}" && mkdir -p "${DS_ROOT}/xray/conf" "${DS_ROOT}/nginx"
     for f in 03_VLESS_WS_inbounds.json 05_VMess_WS_inbounds.json 15_VLESS_XHTTP_TLS_inbounds.json; do
         [[ "${json[i]}" == none ]] || printf '%s\n' "${json[i]}" >"${DS_ROOT}/xray/conf/${f}"
         i=$((i + 1))
     done
-    env PROXY_AGENT_DIR="${DS_ROOT}" XF_FN="${XF_FN}" bash -c '
+    case "$1" in
+    old) printf '%s\n' 'location /abcxhttp/ {' '		grpc_set_header X-Forwarded-For $proxy_add_x_forwarded_for;' '		grpc_pass grpc://127.0.0.1:31305;' '	}' >"${DS_ROOT}/nginx/alone.conf" ;;
+    new) printf '%s\n' 'location /abcxhttp/ {' '		grpc_set_header X-Forwarded-For $remote_addr;' '		grpc_pass grpc://127.0.0.1:31305;' '	}' >"${DS_ROOT}/nginx/alone.conf" ;;
+    esac
+    env PROXY_AGENT_DIR="${DS_ROOT}" XF_FN="${XF_FN}" XF_RUNNING="${XF_RUNNING:-}" XF_T_RC="${XF_T_RC:-0}" XF_RELOAD_RC="${XF_RELOAD_RC:-0}" bash -c '
         source lib/constants.sh; source lib/utils.sh; source lib/json-utils.sh; source lib/protocol-registry.sh
         eval "${XF_FN}"
+        nginxConfigPath="${PROXY_AGENT_DIR}/nginx/"
+        nginx() {
+            echo "nginx $*" >>"${PROXY_AGENT_DIR}/nginx.log"
+            [[ "$1" != -t ]] || return "${XF_T_RC}"; [[ "$1" != -s ]] || return "${XF_RELOAD_RC}"
+        }
+        nginxPids() { [[ -z "${XF_RUNNING}" ]] || echo 42; }
         ensureXrayTrustedXff; echo "rc=$?"
-        for id in 1 3 15; do jq -c . "${XRAY_CONF_DIR}/$(getProtocolConfigFileName "${id}")" 2>/dev/null || echo none; done' | paste -sd'|' -
+        for id in 1 3 15; do jq -c . "${XRAY_CONF_DIR}/$(getProtocolConfigFileName "${id}")" 2>/dev/null || echo none; done
+        grep -o "grpc_set_header X-Forwarded-For [^;]*;" "${nginxConfigPath}alone.conf" 2>/dev/null || echo none
+        paste -sd, "${PROXY_AGENT_DIR}/nginx.log" 2>/dev/null || echo -
+        [[ -e "${nginxConfigPath}alone.conf.xff.bak" ]] && echo bak-left || echo no-bak' | paste -sd'|' -
 }
 _xfWs='{"inbounds":[{"port":31297,"protocol":"vless","settings":{"clients":[{"id":"a1","email":"alice-VLESS_WS"}],"decryption":"none"},"streamSettings":{"network":"ws","wsSettings":{"acceptProxyProtocol":true,"path":"/abcws"}}}]}'
 _xfVm='{"inbounds":[{"port":31299,"protocol":"vmess","settings":{"clients":[{"id":"a1","alterId":0}]},"streamSettings":{"network":"ws","sockopt":{"mark":7},"wsSettings":{"path":"/abcvws"}}}]}'
 _xfXt='{"inbounds":[{"settings":{"clients":[],"decryption":"mlkem768x25519plus.native.600s.k","flow":"xtls-rprx-vision"},"streamSettings":{"network":"xhttp"}}]}'
-_xfWsNew='{"inbounds":[{"port":31297,"protocol":"vless","settings":{"clients":[{"id":"a1","email":"alice-VLESS_WS"}],"decryption":"none"},"streamSettings":{"network":"ws","wsSettings":{"acceptProxyProtocol":true,"path":"/abcws"},"sockopt":{"trustedXForwardedFor":["X-Forwarded-For"]}}}]}'
-_xfVmNew='{"inbounds":[{"port":31299,"protocol":"vmess","settings":{"clients":[{"id":"a1","alterId":0}]},"streamSettings":{"network":"ws","sockopt":{"mark":7,"trustedXForwardedFor":["X-Forwarded-For"]},"wsSettings":{"path":"/abcvws"}}}]}'
-_xfXtNew='{"inbounds":[{"settings":{"clients":[],"decryption":"mlkem768x25519plus.native.600s.k","flow":"xtls-rprx-vision"},"streamSettings":{"network":"xhttp","sockopt":{"trustedXForwardedFor":["X-Forwarded-For"]}}}]}'
-assert_equals "rc=0|${_xfWsNew}|${_xfVmNew}|${_xfXtNew}" "$(run_xf "${_xfWs}" "${_xfVm}" "${_xfXt}")" \
-    "XFF 补齐：老安装的 1 / 3 / 15 都补上 trustedXForwardedFor，sockopt 里别的字段、15 的加密开关与其余内容原样"
+_xfWsTr='{"inbounds":[{"port":31297,"protocol":"vless","settings":{"clients":[{"id":"a1","email":"alice-VLESS_WS"}],"decryption":"none"},"streamSettings":{"network":"ws","wsSettings":{"acceptProxyProtocol":true,"path":"/abcws"},"sockopt":{"trustedXForwardedFor":["X-Forwarded-For"]}}}]}'
+_xfVmTr='{"inbounds":[{"port":31299,"protocol":"vmess","settings":{"clients":[{"id":"a1","alterId":0}]},"streamSettings":{"network":"ws","sockopt":{"mark":7,"trustedXForwardedFor":["X-Forwarded-For"]},"wsSettings":{"path":"/abcvws"}}}]}'
+_xfXtTr='{"inbounds":[{"settings":{"clients":[],"decryption":"mlkem768x25519plus.native.600s.k","flow":"xtls-rprx-vision"},"streamSettings":{"network":"xhttp","sockopt":{"trustedXForwardedFor":["X-Forwarded-For"]}}}]}'
+_xfOld='grpc_set_header X-Forwarded-For $proxy_add_x_forwarded_for;'
+_xfNew='grpc_set_header X-Forwarded-For $remote_addr;'
+assert_equals "rc=0|${_xfWs}|${_xfVm}|${_xfXtTr}|${_xfNew}|nginx -t,nginx -s reload|no-bak" "$(XF_RUNNING=1 run_xf old "${_xfWs}" "${_xfVm}" "${_xfXt}")" \
+    "XFF（1.5.8 装的）：nginx 改发 \$remote_addr 并 reload，之后 15 才补上信任；1 / 3 不补，15 的加密开关与其余内容原样"
+assert_equals "rc=0|${_xfWs}|${_xfVm}|${_xfXtTr}|${_xfNew}|nginx -t,nginx -s reload|no-bak" "$(XF_RUNNING=1 run_xf old "${_xfWs}" "${_xfVm}" "${_xfXtTr}")" \
+    "XFF（1.5.8 装的 15 经 1.5.9 补过信任、nginx 还是旧写法）：nginx 改过来，15 的信任留着"
+assert_equals "rc=0|${_xfWs}|${_xfVm}|${_xfXtTr}|${_xfNew}|-|no-bak" "$(run_xf new "${_xfWsTr}" "${_xfVmTr}" "${_xfXtTr}")" \
+    "XFF（1.5.9 装的）：1 / 3 上脚本写的信任删掉，sockopt 空了一起删、还有别的字段（mark）就留着；15 不动，nginx 不碰"
+assert_equals "rc=0|${_xfWs}|${_xfVm}|${_xfXt}|${_xfOld}|nginx -t|no-bak" "$(XF_RUNNING=1 XF_T_RC=1 run_xf old "${_xfWs}" "${_xfVm}" "${_xfXtTr}")" \
+    "XFF：改完 nginx -t 不过就逐字还原、不 reload；nginx 仍发客户端的 XFF，15 上脚本写的信任删掉"
+assert_equals "rc=0|${_xfWs}|${_xfVm}|${_xfXt}|${_xfOld}|nginx -t,nginx -s reload|no-bak" "$(XF_RUNNING=1 XF_RELOAD_RC=1 run_xf old "${_xfWs}" "${_xfVm}" "${_xfXt}")" \
+    "XFF：reload 不成也还原（在跑的 nginx 还是旧配置），15 不补信任"
+assert_equals "rc=0|${_xfWs}|${_xfVm}|${_xfXtTr}|${_xfNew}|nginx -t|no-bak" "$(run_xf old "${_xfWs}" "${_xfVm}" "${_xfXt}")" \
+    "XFF：nginx 没在跑就只改文件、过 nginx -t，不替机主拉起"
+assert_equals "rc=0|${_xfWs}|${_xfVm}|${_xfXtTr}|none|-|no-bak" "$(run_xf none "${_xfWsTr}" "${_xfVm}" "${_xfXtTr}")" \
+    "XFF：读不到 alone.conf 时 15 不动（分不清 nginx 发的是什么），1 / 3 照删"
+assert_equals "rc=0|${_xfWs}|${_xfVm}|${_xfXt}|none|-|no-bak" "$(run_xf none "${_xfWs}" "${_xfVm}" "${_xfXt}")" \
+    "XFF：读不到 alone.conf 时也不给 15 补信任"
 _xfWsOwn='{"inbounds":[{"streamSettings":{"network":"ws","sockopt":{"trustedXForwardedFor":["CF-Connecting-IP"]}}}]}'
 _xfVmOwn='{"inbounds":[{"streamSettings":{"network":"ws","sockopt":{"trustedXForwardedFor":[]}}}]}'
 _xfXtOwn='{"inbounds":[{"settings":{},"streamSettings":{"sockopt":{"mark":1,"trustedXForwardedFor":["X-Real-IP"]}}}]}'
-assert_equals "rc=0|${_xfWsOwn}|${_xfVmOwn}|${_xfXtOwn}" "$(run_xf "${_xfWsOwn}" "${_xfVmOwn}" "${_xfXtOwn}")" "XFF 补齐：已经写了的（包括机主自己写的别的值、空列表）不动"
-assert_equals "rc=0|none|${_xfVmNew}|none" "$(run_xf none "${_xfVm}" none)" "XFF 补齐：只装了 3 时只补 3，没装的 1 与 15 不新建文件"
-assert_equals "rc=0|none|none|none" "$(run_xf none none none)" "XFF 补齐：三个都没装时什么都不建"
-assert_contains "$(sed -n '/^handleXray() {/,/^}/p' install.sh)" "ensureXrayTrustedXff" "handleXray start 前挂了 1 / 3 / 15 的 XFF 补齐"
+assert_equals "rc=0|${_xfWsOwn}|${_xfVmOwn}|${_xfXtOwn}|${_xfOld}|nginx -t|no-bak" "$(XF_T_RC=1 run_xf old "${_xfWsOwn}" "${_xfVmOwn}" "${_xfXtOwn}")" \
+    "XFF：机主自己写的别的值、空列表都不动（nginx 没改成也一样）"
+assert_equals "rc=0|none|none|none|${_xfNew}|-|no-bak" "$(run_xf new none none none)" "XFF：三个都没装时什么都不建"
+assert_contains "$(sed -n '/^handleXray() {/,/^}/p' install.sh)" "ensureXrayTrustedXff" "handleXray start 前挂了 XFF 的修正"
 rm -rf "${DS_ROOT}"
 
 # 内核由哪一版脚本起：起成功才记版本，入口与 doctor 据此提示自更新后还没用上的启动前修正（原文执行，进程、服务与重启桩掉）
@@ -6449,15 +6481,17 @@ run_hi() {
         echoContent() { [[ "$2" != *HY2_MIGRATE* ]] || echo "said ${2#*HY2_MIGRATE_}"; }; t() { echo "$*"; }
         isYesInput() { [[ "$1" == y ]]; }
         xrayHysteriaSupported() { return 0; }
-        initXrayConfig() { echo "{\"new\":1}" >"${HI_DIR}/17_hysteria_inbounds.json"; echo init; }
+        initXrayConfig() { echo "{\"new\":1}" >"${HI_DIR}/17_hysteria_inbounds.json"; hysteria17Port=8443; echo init; }
         xrayConfigTest() { return "${HI_RC}"; }
+        releaseDroppedPorts() { echo "release $*"; }
         for f in hysteria2HoppingFollow cleanUp reloadCore refreshSubscribeAfterInstall showAccounts; do eval "$f() { echo $f; }"; done
         (xrayHysteriaInstall); echo "rc=$?"' 2>&1 | paste -sd'|' -
     echo "|$(jq -c . "${HI_DIR}/17_hysteria_inbounds.json" 2>/dev/null)"
 }
 assert_equals 'init|hysteria2HoppingFollow|cleanUp|reloadCore|refreshSubscribeAfterInstall|showAccounts|rc=0 |{"new":1}' "$(run_hi 0 | paste -sd' ' -)" "装 17：配置过了内核检查才动跳跃规则、清旁挂的 6、再重启"
-assert_equals 'init|rc=1 |' "$(run_hi 1 | paste -sd' ' -)" "装 17（内核不认）：17 撤掉，跳跃规则没动、不清 6、不重启"
-assert_equals 'init|rc=1 |{"old":1}' "$(run_hi 1 '{"old":1}' | paste -sd' ' -)" "重装 17（内核不认）：退回原来的 17"
+assert_equals 'init|release 8443/udp|rc=1 |' "$(run_hi 1 | paste -sd' ' -)" \
+    "装 17（内核不认）：17 撤掉，这次放行的端口交给 releaseDroppedPorts 判（没人用才收），跳跃规则没动、不清 6、不重启"
+assert_equals 'init|release 8443/udp|rc=1 |{"old":1}' "$(run_hi 1 '{"old":1}' | paste -sd' ' -)" "重装 17（内核不认）：退回原来的 17"
 # 旁挂的 6 当初另建过账号：换成 17 之前列出谁会连不上、谁多出 Hysteria2、谁的密码会变，确认了才换；一致就不问
 _hiOld6='{"inbounds":[{"users":[{"name":"legacy-singbox_hysteria2","password":"p1"},{"name":"bob-singbox_hysteria2","password":"old"},{"name":"same-singbox_hysteria2","password":"s"}]}]}'
 _hiClients='[{"id":"new","email":"bob-VLESS_TCP/TLS_Vision"},{"id":"s","email":"same-VLESS_TCP/TLS_Vision"},{"id":"e","email":"e2e-VLESS_TCP/TLS_Vision"}]'
@@ -7326,10 +7360,11 @@ fi
 OU_FN=$(sed -n '/^offerUfw() {/,/^}/p;/^externalListeners() {/,/^}/p;/^debPackageInstalled() {/,/^}/p' install.sh)
 assert_equals "3" "$(grep -cE '^(offerUfw|externalListeners|debPackageInstalled)\(\) \{$' <<<"${OU_FN}")" "offerUfw：抽到三个函数原文"
 # run_ou ANSWER [TTY] [SSH_PORTS] [ACTIVE_UNIT] → ANSWER 从 stdin 喂给提问；打印提示、ufw 收到的命令，最后一行是返回码。
-# OU_ALLOW_RC / OU_ENABLE_RC 是 ufw allow / enable 的返回码，OU_DENY 让入站已是默认拒绝，OU_EXTRA 造出附加端口与 nginx 的 80 跳转
+# OU_ALLOW_RC / OU_ENABLE_RC 是 ufw allow / enable 的返回码，OU_DENY 让入站已是默认拒绝，OU_EXTRA 造出附加端口与 nginx 的 80 跳转，
+# OU_ACME 是 acme.sh 域名配置里 Le_Webroot 的值（空就没有证书）
 run_ou() {
     env OU_FN="${OU_FN}" OU_TTY="${2-1}" OU_SSH="${3:-}" OU_ACTIVE="${4:-}" OU_ALLOW_RC="${OU_ALLOW_RC:-0}" OU_CHAIN="${OU_CHAIN:-}" \
-        OU_ENABLE_RC="${OU_ENABLE_RC:-0}" OU_DENY="${OU_DENY:-}" OU_EXTRA="${OU_EXTRA:-}" V2RAY_LANG=en bash -c '
+        OU_ENABLE_RC="${OU_ENABLE_RC:-0}" OU_DENY="${OU_DENY:-}" OU_EXTRA="${OU_EXTRA:-}" OU_ACME="${OU_ACME:-}" V2RAY_LANG=en bash -c '
         source lib/i18n.sh; source lib/utils.sh
         eval "${OU_FN}"
         echoContent() { printf "%s\n" "$2"; }
@@ -7339,7 +7374,11 @@ run_ou() {
         sshListenPorts() { [[ -z "${OU_SSH}" ]] || printf "%s\n" ${OU_SSH}; }
         proxyPortsInUse() { printf "%s\n" 443/tcp 443/udp; }
         SINGBOX_FRAGMENT_DIR=$(mktemp -d); trap "rm -rf ${SINGBOX_FRAGMENT_DIR}" EXIT
-        XRAY_CONF_DIR=${SINGBOX_FRAGMENT_DIR} nginxConfigPath=${SINGBOX_FRAGMENT_DIR}/
+        XRAY_CONF_DIR=${SINGBOX_FRAGMENT_DIR} nginxConfigPath=${SINGBOX_FRAGMENT_DIR}/ HOME=${SINGBOX_FRAGMENT_DIR}
+        if [[ -n "${OU_ACME}" ]]; then
+            mkdir -p "${HOME}/.acme.sh/a.example_ecc"
+            printf "Le_Domain=\047a.example\047\nLe_Webroot=\047%s\047\n" "${OU_ACME}" >"${HOME}/.acme.sh/a.example_ecc/a.example.conf"
+        fi
         [[ -z "${OU_CHAIN}" ]] || echo "{\"inbounds\":[{\"listen_port\":24680}]}" >"${SINGBOX_FRAGMENT_DIR}/chain_inbound.json"
         if [[ -n "${OU_EXTRA}" ]]; then
             echo "{\"inbounds\":[{\"port\":2053}]}" >"${XRAY_CONF_DIR}/02_dokodemodoor_inbounds_2053.json"
@@ -7406,6 +7445,10 @@ assert_equals "ufw allow 2053/tcp|ufw allow 2053/udp|ufw allow 2083/tcp|ufw allo
     "$(sed '/^ufw --force enable/q' <<<"${_out}" | grep -E '^ufw allow (2053|2083|80)/' | LC_ALL=C sort | paste -sd'|' -)" \
     "ufw：「添加新端口」的附加端口（给 Hysteria2 的那份是 UDP）与 nginx 的 80 跳转也在启用前放行"
 assert_equals "" "$(grep -E '^ +(80|2053)/tcp ' <<<"${_out}")" "ufw：启用前要放行的附加端口与 80 不列进「别的程序在听」"
+assert_contains "$(OU_ACME=no run_ou y | sed '/^ufw --force enable/q')" "ufw allow 80/tcp" \
+    "ufw：证书是 standalone 签的（续签时 acme.sh 自己听 80），没有 80 跳转也在启用前放行 80，不然续签被挡、到期后 TLS 协议全断"
+assert_equals "" "$(OU_ACME=dns_cf run_ou y | grep 'ufw allow 80/tcp')" "ufw：DNS 签的证书续签不用 80，不多放"
+assert_equals "1" "$(OU_EXTRA=1 OU_ACME=no run_ou y | grep -c 'ufw allow 80/tcp')" "ufw：80 跳转与 standalone 续签都要 80 时只放行一次"
 
 # --- 端口跳跃菜单认 iptables：find | grep -q 在 pipefail 下会因 SIGPIPE 误判没有 ---
 PH_FN=$(sed -n '/^portHoppingMenu() {/,/^}/p' install.sh)
@@ -8616,6 +8659,8 @@ assert_equals "own 443/udp|revoke 443 udp| ---> PORT_RULE_RELEASED 443/udp" "$(R
     "releaseDroppedPorts：同端口按协议分开算（卸了 Hysteria2 的 443/udp，Xray 的 443/tcp 留着）"
 assert_equals "own 50930/tcp|revoke 50930 tcp| ---> PORT_RULE_RELEASED 50930/tcp" "$(RP_X_TCP='443\n' RP_LISTEN_TCP='443\n' RP_REVOKE_HIT=50930/tcp run_rp 'releaseDroppedPorts "$(printf "443/tcp\n50930/tcp\n")"')" \
     "releaseDroppedPorts：订阅并到节点端口后，原来的独立订阅端口收回"
+assert_equals "" "$(RP_S_UDP='443\n' RP_OWN_HIT=443/udp RP_REVOKE_HIT=443/udp run_rp 'releaseDroppedPorts 443/udp')" \
+    "releaseDroppedPorts：17 没装成退回时，沿用的端口旁挂的 6 还在用，不收"
 assert_equals "" "$(RP_REVOKE_HIT=2053/tcp run_rp 'releaseDroppedPorts ""; unset portsAtStart; settlePortRules')" "settlePortRules：没记过起点（定时任务、测试）就什么都不收"
 assert_equals "own 2053/tcp|revoke 2053 tcp| ---> PORT_RULE_RELEASED 2053/tcp|after 443/tcp" \
     "$(RP_X_TCP='443\n' RP_LISTEN_TCP='443\n' RP_REVOKE_HIT=2053/tcp run_rp 'portsAtStart=$(printf "443/tcp\n2053/tcp\n"); settlePortRules; echo "after ${portsAtStart}"; settlePortRules')" \
