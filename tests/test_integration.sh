@@ -2697,6 +2697,19 @@ _out=$(run_cp 'carpoolTick' 2>&1)
 assert_contains "${_out}" "  整机: 500 MB" "换周期：周期事件附上期整机用量（both：收发合计）"
 assert_equals "0|0|300001000|{}" "$(cp_state '"\(.machine.rx)|\(.machine.tx)|\(.machine.last.eth0.rx)|\(.notified | tojson)"')" "换周期：整机累计清零、读数基线保留、预警键清空"
 
+# 成员各自的重置日：tick 越过他的日子只清他，跟全局的与全局起点不动
+cp_reset_tree
+_cpDay=$((10#$(date +%d)))
+printf '%s\n' "{\"notify\": {\"label\": \"车\", \"digestHour\": null}, \"members\": {\"alice\": {\"quotaGiB\": 5, \"resetDay\": ${_cpDay}}, \"bob\": {}}}" >"${CP_ROOT}/carpool/members.json"
+jq --argjson d "${_cpDay}" '.members.alice += {resetDay: $d, period: "2000-01-01", upBytes: 100, downBytes: 200} | .members.bob += {upBytes: 300, downBytes: 400}' \
+    "${CP_ROOT}/carpool/state.json" >"${CP_ROOT}/carpool/s.tmp" && mv "${CP_ROOT}/carpool/s.tmp" "${CP_ROOT}/carpool/state.json"
+printf '%s\n' '{}' >"${CP_STATS}"
+_out=$(run_cp 'carpoolTick' 2>&1)
+assert_contains "${_out}" "  alice: 600 B" "成员重置日（tick）：他的周期事件带他上期的用量（both 口径）"
+assert_equals "0|$(date +%F)|700|${CP_PERIOD}" "$(cp_state '"\(.members.alice.upBytes + .members.alice.downBytes)|\(.members.alice.period)|\(.members.bob.upBytes + .members.bob.downBytes)|\(.period)"')" \
+    "成员重置日（tick）：只清他、起点记成今天，跟全局的 bob 与全局起点不动"
+assert_equals "0" "$(grep -c '  bob:' <<<"${_out}")" "成员重置日（tick）：不发全局周期事件"
+
 # cron 分支与快照
 assert_equals "3" "$(run_cp 'carpoolTick() { return 3; }; cronName=CarpoolTick; cronFunction' >/dev/null 2>&1; echo $?)" "cronFunction CarpoolTick：退出码原样带出"
 cp_reset_tree
@@ -3007,15 +3020,18 @@ assert_equals "1|rc=1" "$(grep -c 'READ-CALLED' <<<"${_out}")|$(grep -o 'rc=[0-9
 cp_members() { jq -c "$1" "${CP_ROOT}/carpool/members.json"; }
 cp_days_later() { jq -rn --arg d "$(date +%F)" --argjson n "$1" '($d + "T00:00:00Z" | fromdateiso8601) + $n * 86400 | strftime("%Y-%m-%d")'; }
 cp_reset_tree
-_out=$(printf 'carol\n10\n+30\n\n' | CP_SUBPORT=12345 run_cp 'carpoolMemberAdd; echo "rc=$?"' 2>&1)
+_out=$(printf 'carol\n10\n\n+30\n\n' | CP_SUBPORT=12345 run_cp 'carpoolMemberAdd; echo "rc=$?"' 2>&1)
 assert_contains "${_out}" "rc=0" "成员管理（加成员）：返回 0"
-assert_equals "{\"quotaGiB\":10,\"expire\":\"$(cp_days_later 30)\",\"protocols\":\"all\"}" "$(cp_members '.members.carol')" \
-    "成员管理（加成员）：写进 members.json，+30 从今天算，回车是全部协议"
-assert_equals "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa|active|$((10 * GiB))" "$(cp_state '"\(.members.carol.uuid)|\(.members.carol.status)|\(.members.carol.quotaBytes)"')" \
-    "成员管理（加成员）：应用后 state 里有他，UUID 当场生成"
+assert_equals "{\"quotaGiB\":10,\"expire\":\"$(cp_days_later 30)\",\"protocols\":\"all\",\"resetDay\":$((10#$(date +%d)))}" "$(cp_members '.members.carol')" \
+    "成员管理（加成员）：写进 members.json，重置日回车取今天，+30 从今天算，回车是全部协议"
+assert_equals "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa|active|$((10 * GiB))|$(date +%F)" "$(cp_state '"\(.members.carol.uuid)|\(.members.carol.status)|\(.members.carol.quotaBytes)|\(.members.carol.period)"')" \
+    "成员管理（加成员）：应用后 state 里有他，UUID 当场生成，他的周期从今天起"
 assert_equals '["zed","alice","bob","carol"]' "$(cp_emails 02_VLESS_TCP_inbounds.json '.inbounds[0].settings.clients')" "成员管理（加成员）：进了协议文件"
 assert_equals "1" "$(grep -cE 'carol 的订阅地址：https://example\.com:12345/s/[0-9a-f]{32}' <<<"${_out}")" "成员管理（加成员）：打印他的通用订阅地址"
 assert_equals "null" "$(cp_members '.members.carol.uuid')" "成员管理（加成员）：文件里不留 UUID"
+cp_ask_stub='carpoolAsk() { echo "ASK[$1] $2"; return 2; }; '
+assert_contains "$(printf 'dora\n' | run_cp "${cp_ask_stub}"'carpoolMemberAdd' 2>&1)" "ASK[resetday] 每月几号重置流量，1–31，没有那一天的月份在月末（0 = 跟全局的 1 号，回车 = 今天 $((10#$(date +%d))) 号）" \
+    "成员管理（加成员）：重置日的提示写明全局是几号、回车取今天（read -p 不在终端上不打提示，桩掉 carpoolAsk 看它）"
 
 cp_reset_tree
 _cpBefore=$(cat "${CP_ROOT}/carpool/members.json")
@@ -3024,8 +3040,14 @@ assert_equals "1|1|1" "$(grep -c '名字要以字母或数字开头' <<<"${_out}
     "成员管理（加成员）：名字不合法、已存在都重问，回车取消"
 assert_equals "${_cpBefore}" "$(cat "${CP_ROOT}/carpool/members.json")" "成员管理（加成员，取消）：文件不动"
 
+_out=$(printf 'erin\n\n32\n0\n\n\n' | run_cp 'carpoolMemberAdd; echo "rc=$?"' 2>&1)
+assert_equals "rc=0|1|{\"quotaGiB\":0,\"expire\":\"\",\"protocols\":\"all\"}|null|null" \
+    "$(grep -o 'rc=[0-9]' <<<"${_out}")|$(grep -c '重置日要填 0–31 的整数' <<<"${_out}")|$(cp_members '.members.erin')|$(cp_state '"\(.members.erin.resetDay)"')|$(cp_state '"\(.members.erin.period)"')" \
+    "成员管理（加成员）：重置日 32 重问，0 跟全局，文件与 state 都不写 resetDay"
+cp_reset_tree
+_cpBefore=$(cat "${CP_ROOT}/carpool/members.json")
 jq '.retiredNames = ["dave"]' "${CP_ROOT}/carpool/state.json" >"${CP_ROOT}/carpool/s.tmp" && mv "${CP_ROOT}/carpool/s.tmp" "${CP_ROOT}/carpool/state.json"
-_out=$(printf 'dave-x\n\n\n\n' | run_cp 'carpoolMemberAdd; echo "rc=$?"' 2>&1)
+_out=$(printf 'dave-x\n\n\n\n\n' | run_cp 'carpoolMemberAdd; echo "rc=$?"' 2>&1)
 assert_contains "${_out}" "rc=1" "成员管理（加成员，撞上已删成员的订阅键）：返回 1"
 assert_contains "${_out}" "已改回原样" "成员管理（加成员，校验不过）：说明文件已改回"
 assert_equals "${_cpBefore}" "$(cat "${CP_ROOT}/carpool/members.json")" "成员管理（加成员，校验不过）：members.json 逐字改回"
@@ -3048,6 +3070,17 @@ _out=$(printf '7\n' | run_cp 'carpoolMemberEdit protocols alice; echo "rc=$?"' 2
 assert_equals "rc=1|${_cpBefore}" "$(grep -o 'rc=[0-9]' <<<"${_out}")|$(cat "${CP_ROOT}/carpool/members.json")" "成员管理（改协议）：漏了必选的 0 时应用被拒，文件改回"
 _out=$(printf '\n' | run_cp 'carpoolMemberEdit quota alice; echo "rc=$?"' 2>&1)
 assert_equals "rc=0|${_cpBefore}" "$(grep -o 'rc=[0-9]' <<<"${_out}")|$(cat "${CP_ROOT}/carpool/members.json")" "成员管理（改额度）：回车取消，什么都不改"
+_out=$(printf '\n' | run_cp 'carpoolMemberEdit resetday bob; echo "rc=$?"' 2>&1)
+assert_equals "rc=0|${_cpBefore}" "$(grep -o 'rc=[0-9]' <<<"${_out}")|$(cat "${CP_ROOT}/carpool/members.json")" "成员管理（改重置日）：回车取消，什么都不改"
+assert_contains "$(run_cp "${cp_ask_stub}"'carpoolMemberEdit resetday bob' 2>&1 </dev/null)" "ASK[resetday] 当前重置日：跟全局（1 号）。" "成员管理（改重置日）：提示写明他现在跟全局、全局是几号"
+_out=$(printf '31\n' | run_cp 'carpoolMemberEdit resetday bob; echo "rc=$?"' 2>&1)
+assert_equals "rc=0|31|31|$(run_cp 'carpoolPeriodStart "$(date +%F)" 31')" "$(grep -o 'rc=[0-9]' <<<"${_out}")|$(cp_members '.members.bob.resetDay')|$(cp_state '"\(.members.bob.resetDay)|\(.members.bob.period)"')" \
+    "成员管理（改重置日）：经应用写进文件与 state，判定记下他的周期起点"
+assert_contains "${_out}" "bob 的重置日 跟全局（1 号） → 31 号" "成员管理（改重置日）：应用前的差异写出前后"
+assert_contains "$(run_cp "${cp_ask_stub}"'carpoolMemberEdit resetday bob' 2>&1 </dev/null)" "ASK[resetday] 当前重置日：31 号。" "成员管理（改重置日）：有自己日子的提示他的日子"
+_out=$(printf '0\n' | run_cp 'carpoolMemberEdit resetday bob; echo "rc=$?"' 2>&1)
+assert_equals "rc=0|null|null|null" "$(grep -o 'rc=[0-9]' <<<"${_out}")|$(cp_members '.members.bob.resetDay')|$(cp_state '"\(.members.bob.resetDay)|\(.members.bob.period)"')" \
+    "成员管理（改重置日）：填 0 删掉字段、改回跟全局，state 里他的起点也去掉"
 
 _cpOldUuid=$(cp_state '.members.alice.uuid')
 _out=$(printf 'n\n' | run_cp 'stdinIsTty() { return 0; }; carpoolMemberEdit uuid alice; echo "rc=$?"' 2>&1)
@@ -3340,16 +3373,19 @@ _out=$(cp_menu '0\n' 'accountListMenu')
 assert_equals "1. alice|2. bob|3. zed" "$(cp_menu_rows "${_out}" | grep -oE '^[0-9]+\. [^ ]+' | paste -sd'|' -)" "用户列表：拼车开着时成员与没纳入的账号按名字排"
 assert_contains "$(cp_menu_rows "${_out}" | grep '^3\.')" "未纳入拼车" "用户列表：没纳入拼车的账号标出来"
 assert_contains "${_out}" "整机本周期" "用户列表：上方是拼车概况"
+_cpNext=$(run_cp 'carpoolNextPeriodStart "$(date +%F)" 1')
+assert_equals "1. alice 0 B 5 GiB - ${_cpNext} 正常" "$(cp_menu_rows "${_out}" | grep '^1\.')" "用户列表：成员一行带下次重置（跟全局的是全局下一个重置日）"
 _out=$(cp_menu '2\n0\n0\n' 'accountListMenu')
-assert_equals "2|1|1.分享链接与二维码|2.订阅地址|3.续期|4.改额度|5.改协议|6.换 UUID|7.清零已用流量|8.删除|0.返回|rc=0" \
+assert_equals "2|1|1.分享链接与二维码|2.订阅地址|3.续期|4.改额度|5.改协议|6.换 UUID|7.清零已用流量|8.删除|9.改重置日|0.返回|rc=0" \
     "$(grep -c '^用户列表$' <<<"${_out}")|$(grep -c '^bob · ' <<<"${_out}")|$(grep -oE '^[0-9]\.[^0-9]+$' <<<"${_out}" | grep -v '^[0-9]\. ' | paste -sd'|' -)|$(grep -o 'rc=[0-9]*' <<<"${_out}")" \
-    "用户列表：选 bob 进他的菜单，成员有全部九项，0 回列表、再 0 回用户管理"
-_out=$(cp_menu '3\n3\n8\n0\n0\n' 'accountListMenu')
-assert_equals "zed · 未纳入拼车|1.分享链接与二维码|2.订阅地址|0.返回|2|rc=0" \
+    "用户列表：选 bob 进他的菜单，成员有全部十项，0 回列表、再 0 回用户管理"
+assert_equals "1" "$(grep -c "^bob · .* · 下次重置 ${_cpNext} · 正常$" <<<"${_out}")" "用户菜单：成员的抬头带下次重置"
+_out=$(cp_menu '3\n3\n8\n9\n0\n0\n' 'accountListMenu')
+assert_equals "zed · 未纳入拼车|1.分享链接与二维码|2.订阅地址|0.返回|3|rc=0" \
     "$(grep -m1 '^zed · ' <<<"${_out}")|$(sed -n '/^zed · /,/^0\./p' <<<"${_out}" | grep -oE '^[0-9]\..+' | head -3 | paste -sd'|' -)|$(grep -c '选择无效' <<<"${_out}")|$(grep -o 'rc=[0-9]*' <<<"${_out}")" \
-    "用户列表：没纳入拼车的只有链接与订阅，续期、删除都不认"
-_out=$(cp_menu '1\n2\n3\n4\n5\n6\n7\n8\n0\n' 'accountShowLinks() { echo "LINKS $*"; }; carpoolShowMemberLinks() { echo "SUB $*"; }; carpoolMemberEdit() { echo "EDIT $*"; }; carpoolResetUsage() { echo "RESET $*"; }; accountMenu alice')
-assert_equals "LINKS alice|SUB alice full|EDIT renew alice|EDIT quota alice|EDIT protocols alice|EDIT uuid alice|RESET alice|EDIT remove alice|rc=0" \
+    "用户列表：没纳入拼车的只有链接与订阅，续期、删除、改重置日都不认"
+_out=$(cp_menu '1\n2\n3\n4\n5\n6\n7\n8\n9\n0\n' 'accountShowLinks() { echo "LINKS $*"; }; carpoolShowMemberLinks() { echo "SUB $*"; }; carpoolMemberEdit() { echo "EDIT $*"; }; carpoolResetUsage() { echo "RESET $*"; }; accountMenu alice')
+assert_equals "LINKS alice|SUB alice full|EDIT renew alice|EDIT quota alice|EDIT protocols alice|EDIT uuid alice|RESET alice|EDIT remove alice|EDIT resetday alice|rc=0" \
     "$(grep -E '^(LINKS|SUB|EDIT|RESET) ' <<<"${_out}" | paste -sd'|' -)|$(grep -o 'rc=[0-9]*' <<<"${_out}")" "用户菜单：每项都带着这个人的名字转过去，做完回到他的菜单"
 assert_equals "0|rc=0" "$(cp_menu '1\n' 'accountMenu nobody' | grep -c '分享链接')|$(cp_menu '1\n' 'accountMenu nobody' | grep -o 'rc=[0-9]*')" "用户菜单：人已经不在了（刚删掉）就直接回列表"
 jq '.members.alice.status = "disabled" | .members.alice.reason = "quota"' "${CP_ROOT}/carpool/state.json" >"${CP_ROOT}/carpool/s.tmp" && mv "${CP_ROOT}/carpool/s.tmp" "${CP_ROOT}/carpool/state.json"

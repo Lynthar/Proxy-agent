@@ -7,8 +7,8 @@
 [[ -n "${_CARPOOL_LOADED:-}" ]] && return 0
 readonly _CARPOOL_LOADED=1
 
-# jq 侧共享定义。日期算术只有这一份实现（Hinnant days_from_civil，输入 "YYYY-MM-DD"），判定算到期天数用它；
-# 用量也只在这里算：成员 = 上下行合计 × 口径系数（both 为 2），整机按网卡收发（out 只计发、max 取大）
+# jq 侧共享定义。日期算术只有这一份实现（Hinnant days_from_civil，输入 "YYYY-MM-DD"）：到期天数、月份天数、周期起点都由它算，
+# 重置日 R 落在没有那一天的月份时取月末（29–31 号）；用量也只在这里算：成员 = 上下行合计 × 口径系数（both 为 2），整机按网卡收发
 readonly _CARPOOL_JQ_DEFS='
 def carpoolDays:
   (split("-") | map(tonumber)) as [$y0, $m, $d]
@@ -18,6 +18,21 @@ def carpoolDays:
   | ((((153 * (if $m > 2 then $m - 3 else $m + 9 end) + 2) / 5) | floor) + $d - 1) as $doy
   | ($yoe * 365 + ($yoe / 4 | floor) - ($yoe / 100 | floor) + $doy) as $doe
   | $era * 146097 + $doe - 719468;
+def carpoolPad2: tostring | if length < 2 then "0" + . else . end;
+def carpoolYmd($y; $mo; $d): "\($y)-\($mo | carpoolPad2)-\($d | carpoolPad2)";
+def carpoolMonthDays($y; $mo):
+  (if $mo == 12 then carpoolYmd($y + 1; 1; 1) else carpoolYmd($y; $mo + 1; 1) end | carpoolDays) - (carpoolYmd($y; $mo; 1) | carpoolDays);
+def carpoolAnchor($y; $mo; $r): carpoolYmd($y; $mo; ([$r, carpoolMonthDays($y; $mo)] | min));
+def carpoolPeriodStart($r):
+  (split("-") | map(tonumber)) as [$y, $mo, $d]
+  | if $d >= ([$r, carpoolMonthDays($y; $mo)] | min) then carpoolAnchor($y; $mo; $r)
+    elif $mo == 1 then carpoolAnchor($y - 1; 12; $r)
+    else carpoolAnchor($y; $mo - 1; $r) end;
+def carpoolNextPeriodStart($r):
+  (split("-") | map(tonumber)) as [$y, $mo, $d]
+  | if $d < ([$r, carpoolMonthDays($y; $mo)] | min) then carpoolAnchor($y; $mo; $r)
+    elif $mo == 12 then carpoolAnchor($y + 1; 1; $r)
+    else carpoolAnchor($y; $mo + 1; $r) end;
 def carpoolFmtBytes:
   if . >= 1073741824 then "\(. / 1073741824 * 100 | floor / 100) GiB"
   elif . >= 1048576 then "\(. / 1048576 * 10 | floor / 10) MiB"
@@ -130,26 +145,14 @@ carpoolExpireFromInput() {
     printf '%s\n' "$1"
 }
 
-# carpoolPeriodStart TODAY RESETDAY → 当前周期起始日：本月的 RESETDAY，今天的日小于它则取上月的
+# carpoolPeriodStart TODAY RESETDAY → 当前周期起始日：本月的重置日（这个月没有那一天就取月末），今天还没到就取上月的
 carpoolPeriodStart() {
-    local y m d r=$2
-    IFS=- read -r y m d <<<"$1"
-    y=$((10#${y})) m=$((10#${m})) d=$((10#${d}))
-    if ((d < r)); then
-        if ((m == 1)); then m=12 y=$((y - 1)); else m=$((m - 1)); fi
-    fi
-    printf '%04d-%02d-%02d\n' "${y}" "${m}" "${r}"
+    jq -rn --arg d "$1" --argjson r "$2" "${_CARPOOL_JQ_DEFS}"'$d | carpoolPeriodStart($r)'
 }
 
-# carpoolNextPeriodStart TODAY RESETDAY → 下一次清零日
+# carpoolNextPeriodStart TODAY RESETDAY → 下一个重置日
 carpoolNextPeriodStart() {
-    local y m d r=$2
-    IFS=- read -r y m d <<<"$1"
-    y=$((10#${y})) m=$((10#${m})) d=$((10#${d}))
-    if ((d >= r)); then
-        if ((m == 12)); then m=1 y=$((y + 1)); else m=$((m + 1)); fi
-    fi
-    printf '%04d-%02d-%02d\n' "${y}" "${m}" "${r}"
+    jq -rn --arg d "$1" --argjson r "$2" "${_CARPOOL_JQ_DEFS}"'$d | carpoolNextPeriodStart($r)'
 }
 
 # ============================================================================
@@ -213,7 +216,9 @@ carpoolValidateMembers() {
               ( [$m | to_entries[] | select((.value | type) == "object" and (.value.uuid | type) == "string")] | group_by(.value.uuid) | .[] | select(length > 1) | "DUP_UUID\t\(map(.key) | join(","))" ),
               ( $m | to_entries[] | .key as $name | .value as $v
                 | if ($v | type) != "object" then "BAD_MEMBER\t\($name)" else
-                    ( $v | keys[] | select(. != "quotaGiB" and . != "expire" and . != "protocols" and . != "uuid") | "UNKNOWN_FIELD\t\($name).\(.)" ),
+                    ( $v | keys[] | select(. != "quotaGiB" and . != "expire" and . != "protocols" and . != "uuid" and . != "resetDay") | "UNKNOWN_FIELD\t\($name).\(.)" ),
+                    ( if $v.resetDay != null and (($v.resetDay | type) != "number" or $v.resetDay != ($v.resetDay | floor) or $v.resetDay < 1 or $v.resetDay > 31)
+                      then "BAD_MEMBER_RESET_DAY\t\($name)\t\($v.resetDay | tojson)" else empty end ),
                     ( if $v.quotaGiB != null and (($v.quotaGiB | type) != "number" or $v.quotaGiB != ($v.quotaGiB | floor) or $v.quotaGiB < 0) then "BAD_QUOTA\t\($name)" else empty end ),
                     ( if $v.expire != null and (($v.expire | type) != "string" or ($v.expire != "" and ($v.expire | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}$") | not))) then "BAD_EXPIRE\t\($name)" else empty end ),
                     ( if $v.protocols != null and $v.protocols != "all" then
@@ -261,6 +266,7 @@ carpoolValidateMembers() {
             BAD_MEMBER) t CARPOOL_ERR_BAD_MEMBER "${a}" ;;
             BAD_QUOTA) t CARPOOL_ERR_BAD_QUOTA "${a}" ;;
             BAD_EXPIRE) t CARPOOL_ERR_BAD_EXPIRE "${a}" ;;
+            BAD_MEMBER_RESET_DAY) t CARPOOL_ERR_BAD_MEMBER_RESET_DAY "${a}" "${b}" ;;
             BAD_PROTOCOLS) t CARPOOL_ERR_BAD_PROTOCOLS "${a}" ;;
             PROTOCOL_UNSUPPORTED) t CARPOOL_ERR_PROTOCOL_UNSUPPORTED "${a}" "${b}" ;;
             PROTOCOL_REQUIRED) t CARPOOL_ERR_PROTOCOL_REQUIRED "${a}" "${b}" ;;
@@ -282,7 +288,7 @@ carpoolPendingProtocols() {
       | select(type == "array") | .[] | select(. as $p | $installed | index($p) | not) | "\($name)\t\(.)"' "$1" 2>/dev/null
 }
 
-# carpoolNormalizeMembers FILE → 默认值填好、配额换成字节的 JSON；先过校验再调。protocols 省略即 "all"，原样保留到对账时再按已装解析：
+# carpoolNormalizeMembers FILE → 默认值填好、配额换成字节的 JSON；先过校验再调。成员没写 resetDay 记 null，跟全局的走。protocols 省略即 "all"，原样保留到对账时再按已装解析：
 # 在这里展开就冻结成当时的已装集合，之后再装的协议会把成员全剔出去。digestHour 为 null 表示关闭，保留 null；
 # 口径不写按 both：多算只是成员提前停，少算是整机被服务商限速
 carpoolNormalizeMembers() {
@@ -302,7 +308,8 @@ carpoolNormalizeMembers() {
             quotaBytes: ((.quotaGiB // 0) * 1073741824),
             expire: (.expire // ""),
             protocols: (if (.protocols // "all") == "all" then "all" else (.protocols | unique) end),
-            uuid: (.uuid // "")
+            uuid: (.uuid // ""),
+            resetDay: (.resetDay // null)
           }))
         }' "$1"
 }
@@ -416,19 +423,22 @@ carpoolSubscribeStaleMark() {
     jq -c "${_CARPOOL_JQ_DEFS}"'carpoolMarkSubscribeStale' <<<"$1"
 }
 
-# carpoolMergeState OLD_STATE NORMALIZED INBOUND_JSON → 成员表按文件重建：顺序随文件，计数与状态沿用，
-# uuid 采用顺序 文件 → 旧 state → inbound 同名账号 → 空（由调用方生成）；文件里没有的成员删掉并记进 .retiredNames（永不清）：
-# 订阅文件按名字第一段定位，漏记的话以后谁再用这一段，就拿到被删的人手里那条旧链接。开着和关着时删的人都从这里离开 state
+# carpoolMergeState OLD_STATE NORMALIZED INBOUND_JSON → 成员表按文件重建：顺序随文件，计数、状态与自己的周期起点 period 沿用，
+# uuid 采用顺序 文件 → 旧 state → inbound 同名账号 → 空（由调用方生成）；新加又有自己重置日的成员 period 记空串，判定时从当天的周期起算、不清零。
+# 文件里没有的成员删掉并记进 .retiredNames（永不清）：订阅文件按名字第一段定位，漏记的话以后谁再用这一段，就拿到被删的人手里那条旧链接
 carpoolMergeState() {
     jq -c --argjson members "$2" --argjson inbound "$3" '
       . as $old
       | ($members.members | to_entries | map(.key as $n | .value as $m
-          | ($old.members[$n] // {}) as $o
-          | {key: $n, value: {
+          | ($old.members[$n] // null) as $was | ($was // {}) as $o
+          | {key: $n, value: ({
               uuid: (if $m.uuid != "" then $m.uuid elif ($o.uuid // "") != "" then $o.uuid else ($inbound[$n] // "") end),
               quotaBytes: $m.quotaBytes, expire: $m.expire, protocols: $m.protocols,
               upBytes: ($o.upBytes // 0), downBytes: ($o.downBytes // 0),
-              status: ($o.status // "active"), reason: ($o.reason // "")}})
+              status: ($o.status // "active"), reason: ($o.reason // "")}
+              + (if ($m.resetDay // null) != null then {resetDay: $m.resetDay} else {} end)
+              + (if ($o.period // null) != null then {period: $o.period}
+                 elif $was == null and ($m.resetDay // null) != null then {period: ""} else {} end))})
         | from_entries) as $nm
       | ((($old.members // {}) | keys) - ($nm | keys)) as $dropped
       | $old | .members = $nm | .resetDay = $members.resetDay | .notify = $members.notify
@@ -490,8 +500,8 @@ carpoolForeignAccounts() {
       | from_entries' <<<"$2"
 }
 
-# carpoolDiffMembers OLD_STATE NORMALIZED INBOUND_JSON → 应用前给车主看的差异：
-# {added, removed, protocols:[{name,from,to}], uuid:[name], quota:[{name,from,to}], expire:[{name,from,to}], resetDay:[{from,to}],
+# carpoolDiffMembers OLD_STATE NORMALIZED INBOUND_JSON → 应用前给车主看的差异：{added, removed, protocols:[{name,from,to}], uuid:[name],
+# quota / expire:[{name,from,to}], resetDay:[{from,to}], memberResetDay:[{name,from,to,sharedFrom,sharedTo}]（null 是跟全局，shared* 是前后的全局重置日）,
 #  settings:[{key,from,to}]（billing 与 notify / plan 的子字段，key 形如 notify.warnPercent）, unmanaged:[name]}
 carpoolDiffMembers() {
     jq -c --argjson members "$2" --argjson inbound "$3" '
@@ -508,6 +518,8 @@ carpoolDiffMembers() {
           expire: [$new | to_entries[] | select($old[.key] != null and $old[.key].expire != .value.expire)
                    | {name: .key, from: $old[.key].expire, to: .value.expire}],
           resetDay: [select($oldDay != $members.resetDay) | {from: $oldDay, to: $members.resetDay}],
+          memberResetDay: [$new | to_entries[] | select($old[.key] != null and ($old[.key].resetDay // null) != (.value.resetDay // null))
+                           | {name: .key, from: ($old[.key].resetDay // null), to: (.value.resetDay // null), sharedFrom: $oldDay, sharedTo: $members.resetDay}],
           settings: ([select($st.billing != $members.billing) | {key: "billing", from: $st.billing, to: $members.billing}]
             + [("notify", "plan") as $sec | ($st[$sec] // {}) as $a | ($members[$sec] // {}) as $b
                | ($a + $b | keys_unsorted[]) as $k | select($a[$k] != $b[$k]) | {key: "\($sec).\($k)", from: $a[$k], to: $b[$k]}]),
@@ -519,8 +531,8 @@ carpoolDiffMembers() {
 # 判定
 # ============================================================================
 
-# carpoolJudge STATE NOTIFY TODAY PERIOD_START → {"state": …, "events": […]}，一次过：
-# 起点晚于 .period 才算换周期、清零成员与整机（改 resetDay 让起点前移时只改起点、不清零）→ 逐人按到期 / 配额定目标状态（到期优先于超额，manual 永不自动恢复；有人恢复就给 .subscribeStale 加一）→ 预警与到期提醒 → 整机套餐预警
+# carpoolJudge STATE NOTIFY TODAY PERIOD_START → {"state": …, "events": […]}，一次过：PERIOD_START 是全局周期起点（整机与没有自己重置日的成员），有自己重置日的成员按他的算、起点记在他的 .period；
+# 谁的新起点晚于旧起点谁换周期、清零（起点前移只改起点、不清零）→ 逐人按到期 / 配额定目标状态（到期优先于超额，manual 永不自动恢复；有人恢复就给 .subscribeStale 加一）→ 预警与到期提醒 → 整机套餐预警
 # 用量按 state.billing 的口径算；去重键记在 state.notified，换周期只清本函数记的 warn / expire / plan（tick 级的键清了会重复提醒、漏报恢复）；events 元素形如 {type, name, …}
 carpoolJudge() {
     jq -c --argjson notify "$2" --arg today "$3" --arg period "$4" "${_CARPOOL_JQ_DEFS}"'
@@ -535,14 +547,31 @@ carpoolJudge() {
         else {status: "active", reason: ""} end;
       def daysLeft: (.expire | carpoolDays) - ($today | carpoolDays);
 
-      (if $period > .period then
-         {type: "period", previous: .period, usage: (.members | map_values(usage)),
-          machine: (if carpoolHasMachine then (.machine | carpoolMachineUsage($billing)) else null end)} as $ev
-         | .members |= map_values(.upBytes = 0 | .downBytes = 0)
-         | .machine = ((.machine // {}) | .rx = 0 | .tx = 0)
-         | .notified = ((.notified // {}) | with_entries(select(.key | test("^(warn|expire|plan):") | not)))
-         | .period = $period | .pendingEvents = [$ev]
-       else .period = $period | .pendingEvents = [] end)
+      .period as $prevTop | ($period > $prevTop) as $topNew
+      | (if $topNew and carpoolHasMachine then (.machine | carpoolMachineUsage($billing)) else null end) as $machineUsed
+      | reduce (.members | keys_unsorted[]) as $n ({s: ., shared: {}, own: []};
+          .s.members[$n] as $m | ($m.resetDay // null) as $day
+          | (if $day != null then ($today | carpoolPeriodStart($day)) else $period end) as $to
+          | (($m.period // null) as $p | if $p == "" then $to elif $p != null then $p else $prevTop end) as $from
+          | (if $to > $from then
+               ($m | usage) as $u
+               | .s.members[$n].upBytes = 0 | .s.members[$n].downBytes = 0
+               | .s.notified = ((.s.notified // {}) | with_entries(select(.key != ("warn:" + $n) and (.key | startswith("expire:" + $n + ":") | not))))
+               | if $day == null and $topNew then .shared[$n] = $u else .own += [{type: "period", name: $n, usage: {($n): $u}, machine: null}] end
+             else . end)
+          | if $day != null then .s.members[$n].period = $to else .s.members[$n] |= del(.period) end)
+      | .shared as $shared | .own as $own
+      | .s
+      | (if $topNew then
+           .machine = ((.machine // {}) | .rx = 0 | .tx = 0)
+           | .members as $mem
+           | .notified = ((.notified // {}) | with_entries(select(.key as $key
+               | if ($key | startswith("plan:")) then false
+                 elif ($key | test("^(warn|expire):")) then ($mem | has($key | ltrimstr("warn:") | ltrimstr("expire:") | split(":")[0]))
+                 else true end)))
+         else . end)
+      | .period = $period
+      | .pendingEvents = ((if $topNew and (($shared | length) > 0 or $machineUsed != null) then [{type: "period", usage: $shared, machine: $machineUsed}] else [] end) + $own)
       | reduce (.members | to_entries[]) as $e (.;
           $e.key as $n | $e.value as $m | ($m | target) as $t
           | .members[$n].status = $t.status | .members[$n].reason = $t.reason
@@ -611,12 +640,17 @@ carpoolResetUsageState() {
 
 # carpoolDiffIsEmpty DIFF → 0=除「未纳入」以外没有任何差异
 carpoolDiffIsEmpty() {
-    jq -e '(.added + .removed + .protocols + .uuid + .quota + .expire + .resetDay + (.settings // [])) | length == 0' <<<"$1" >/dev/null 2>&1
+    jq -e '(.added + .removed + .protocols + .uuid + .quota + .expire + .resetDay + (.memberResetDay // []) + (.settings // [])) | length == 0' <<<"$1" >/dev/null 2>&1
 }
 
 # carpoolDiffNeedsConfirm DIFF → 0=含删除成员或换 UUID，应用前要逐项确认
 carpoolDiffNeedsConfirm() {
     jq -e '(.removed + .uuid) | length > 0' <<<"$1" >/dev/null 2>&1
+}
+
+# carpoolResetDayText DAY SHARED → 成员重置日的本地化写法：DAY 为 0 是跟全局（SHARED 号）
+carpoolResetDayText() {
+    if [[ "$1" == "0" ]]; then t CARPOOL_RESET_DAY_SHARED "$2"; else t CARPOOL_RESET_DAY_OWN "$1"; fi
 }
 
 # carpoolDiffText DIFF → 应用前给车主看的差异，一行一条（已本地化）
@@ -638,6 +672,10 @@ carpoolDiffText() {
     while IFS=$'\t' read -r from to; do
         [[ -n "${from}" ]] && t CARPOOL_DIFF_RESET_DAY "${from}" "${to}" && echo
     done < <(jq -r '.resetDay[] | "\(.from)\t\(.to)"' <<<"${d}")
+    while IFS=$'\t' read -r name from to sharedFrom sharedTo; do
+        [[ -n "${name}" ]] && t CARPOOL_DIFF_MEMBER_RESET_DAY "${name}" "$(carpoolResetDayText "${from}" "${sharedFrom}")" \
+            "$(carpoolResetDayText "${to}" "${sharedTo}")" && echo
+    done < <(jq -r '(.memberResetDay // [])[] | "\(.name)\t\(.from // 0)\t\(.to // 0)\t\(.sharedFrom)\t\(.sharedTo)"' <<<"${d}")
     while IFS=$'\t' read -r name from to; do
         [[ -n "${name}" ]] && t CARPOOL_DIFF_SETTING "${name}" "${from}" "${to}" && echo
     done < <(jq -r 'def v: if . == null then "-" elif type == "string" then . else tojson end; (.settings // [])[] | "\(.key)\t\(.from | v)\t\(.to | v)"' <<<"${d}")
@@ -789,7 +827,7 @@ carpoolEventText() {
 carpoolDigestText() {
     t CARPOOL_DIGEST_TITLE "$2"
     echo
-    carpoolUsageTable "$1" | awk -F'\t' '{ printf "%s: %s / %s · %s\n", $1, $2, $3, $5 }'
+    carpoolUsageTable "$1" "$2" | awk -F'\t' '{ printf "%s: %s / %s · %s\n", $1, $2, $3, $5 }'
     carpoolMachineSummary "$1"
 }
 
@@ -868,14 +906,15 @@ carpoolTickNotices() {
       | {state: del(.pendingEvents), events: .pendingEvents}' <<<"$1"
 }
 
-# carpoolUsageTable STATE → 文本表（菜单「查看用量」与每日摘要共用）：名字 已用（按口径）配额 到期 状态。列数不能动，摘要按 $1..$5 取
+# carpoolUsageTable STATE TODAY → 文本表（菜单「查看用量」与每日摘要共用）：名字 已用（按口径）配额 到期 状态 下次重置。
+# 前五列的位置不能动，摘要按 $1..$5 取
 carpoolUsageTable() {
     jq -r --arg unlimited "$(t CARPOOL_UNLIMITED)" --arg active "$(t CARPOOL_STATUS_ACTIVE)" \
         --arg quota "$(t CARPOOL_REASON_QUOTA)" --arg expired "$(t CARPOOL_REASON_EXPIRED)" --arg manual "$(t CARPOOL_REASON_MANUAL)" \
-        "${_CARPOOL_JQ_DEFS}"'
-      (.billing // "both") as $billing
+        --arg today "$2" "${_CARPOOL_JQ_DEFS}"'
+      (.billing // "both") as $billing | (.resetDay // 1) as $shared
       | .members | to_entries[] | .value as $m
-      | "\(.key)\t\($m | carpoolUsage($billing) | carpoolFmtBytes)\t\(if $m.quotaBytes > 0 then ($m.quotaBytes | carpoolFmtBytes) else $unlimited end)\t\(if $m.expire == "" then "-" else $m.expire end)\t\(if $m.status == "active" then $active elif $m.reason == "quota" then $quota elif $m.reason == "expired" then $expired else $manual end)"' <<<"$1"
+      | "\(.key)\t\($m | carpoolUsage($billing) | carpoolFmtBytes)\t\(if $m.quotaBytes > 0 then ($m.quotaBytes | carpoolFmtBytes) else $unlimited end)\t\(if $m.expire == "" then "-" else $m.expire end)\t\(if $m.status == "active" then $active elif $m.reason == "quota" then $quota elif $m.reason == "expired" then $expired else $manual end)\t\($today | carpoolNextPeriodStart($m.resetDay // $shared))"' <<<"$1"
 }
 
 # carpoolUserinfoTable STATE → 每行「成员名<TAB>subscription-userinfo 的值」；没开拼车输出空。用量全记在 download：只有 carpoolUsage 算得对计费口径，
@@ -915,7 +954,8 @@ _carpoolPageStrings() {
         --arg rQuota "$(t CARPOOL_REASON_QUOTA)" --arg rExpired "$(t CARPOOL_REASON_EXPIRED)" --arg rManual "$(t CARPOOL_REASON_MANUAL)" \
         --arg evDisabled "$(t CARPOOL_EVENT_DISABLED '%s' '%s')" --arg evRestored "$(t CARPOOL_EVENT_RESTORED '%s')" \
         --arg evWarn "$(t CARPOOL_PAGE_EV_WARN '%s')" --arg evExpiring "$(t CARPOOL_PAGE_EV_EXPIRING '%s')" \
-        --arg evPeriod "$(t CARPOOL_PAGE_EV_PERIOD)" --arg evApplied "$(t CARPOOL_PAGE_EV_APPLIED)" \
+        --arg evPeriod "$(t CARPOOL_PAGE_EV_PERIOD)" --arg evPeriodMember "$(t CARPOOL_PAGE_EV_PERIOD_MEMBER '%s')" \
+        --arg sharedPeriod "$(t CARPOOL_PAGE_SHARED_PERIOD)" --arg evApplied "$(t CARPOOL_PAGE_EV_APPLIED)" \
         --arg evInvalid "$(t CARPOOL_PAGE_FILE_INVALID)" --arg evCollectFailed "$(t CARPOOL_EVENT_COLLECT_FAILED '%s')" \
         --arg evCollectRecovered "$(t CARPOOL_EVENT_COLLECT_RECOVERED)" --arg evTxFailed "$(t CARPOOL_EVENT_TX_FAILED)" \
         --arg evPlanWarn "$(t CARPOOL_PAGE_EV_PLAN_WARN)" --arg billing "$(t CARPOOL_PAGE_BILLING)" --arg unitNote "$(t CARPOOL_UNIT_NOTE)" \
@@ -934,7 +974,7 @@ carpoolRenderOwnerPage() {
     resetDay=$(jq -r '.resetDay' <<<"${members}")
     nextReset=$(carpoolNextPeriodStart "${today}" "${resetDay}")
     jq -rn --argjson s "${state}" --argjson m "${members}" --argjson L "$(_carpoolPageStrings)" --argjson others "${others}" \
-        --arg now "${now}" --arg nextReset "${nextReset}" --arg pending "${pending}" --arg css "${_CARPOOL_PAGE_CSS}" \
+        --arg now "${now}" --arg today "${today}" --arg nextReset "${nextReset}" --arg pending "${pending}" --arg css "${_CARPOOL_PAGE_CSS}" \
         --arg machine "$(carpoolMachineSummary "${state}")" "${_CARPOOL_JQ_DEFS}"'
       ($s.billing // "both") as $billing
       | def esc: tostring | @html;
@@ -944,12 +984,14 @@ carpoolRenderOwnerPage() {
         | "<tr class=\"\($m.status)\"><td>\($n | esc)</td><td>\($m | carpoolUsage($billing) | carpoolFmtBytes)"
           + (if $p != null then "<div class=\"bar\"><i class=\"\(if $p >= 80 then "hot" else "" end)\" style=\"width:\([$p, 100] | min)%\"></i></div>" else "" end)
           + "</td><td>\(if $m.quotaBytes > 0 then ($m.quotaBytes | carpoolFmtBytes) else $L.unlimited end)</td>"
-          + "<td>\(if $p != null then "\($p)%" else "-" end)</td><td>\(if $m.expire == "" then "-" else $m.expire end)</td><td>\(statusText($m) | esc)</td></tr>";
+          + "<td>\(if $p != null then "\($p)%" else "-" end)</td><td>\(if $m.expire == "" then "-" else $m.expire end)</td>"
+          + "<td>\(if ($m.resetDay // null) != null then ($today | carpoolNextPeriodStart($m.resetDay)) else $nextReset end)</td><td>\(statusText($m) | esc)</td></tr>";
       def eventLine: . as $e | "\($e.time | esc) · "
         + (if $e.type == "disabled" then ($L.evDisabled | sub("%s"; ($e.name | esc)) | sub("%s"; (if $e.reason == "quota" then $L.rQuota elif $e.reason == "expired" then $L.rExpired else $L.rManual end)))
            elif $e.type == "restored" then ($L.evRestored | sub("%s"; ($e.name | esc)))
            elif $e.type == "warn" then ($L.evWarn | sub("%s"; ($e.name | esc)))
            elif $e.type == "expiring" then ($L.evExpiring | sub("%s"; ($e.name | esc)))
+           elif $e.type == "period" and $e.name != null then ($L.evPeriodMember | sub("%s"; ($e.name | esc)))
            elif $e.type == "period" then $L.evPeriod
            elif $e.type == "applied" then $L.evApplied
            elif $e.type == "invalid" then $L.evInvalid
@@ -960,11 +1002,11 @@ carpoolRenderOwnerPage() {
            else "\($e.type | esc) \($e.name // "" | esc)" end);
       "<!DOCTYPE html><html lang=\"\($L.lang | sub("_"; "-"))\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"robots\" content=\"noindex\"><title>\($m.notify.label | esc)</title><style>\($css)</style></head><body>"
       + "<h1>\($m.notify.label | esc)</h1>"
-      + "<p class=\"muted\">\($L.generated | esc) \($now | esc) · \($L.period | esc) \($s.period | esc) · \($L.nextReset | esc) \($nextReset | esc)</p>"
+      + "<p class=\"muted\">\($L.generated | esc) \($now | esc) · \($L.sharedPeriod | esc) \($s.period | esc) · \($L.nextReset | esc) \($nextReset | esc)</p>"
       + "<p>\($machine | esc)</p><p class=\"muted\">\($L.unitNote | esc)</p>"
       + (if $pending != "" then "<p class=\"warn\">\($pending | esc)</p>" else "" end)
       + (if ($s.members | length) == 0 then "<p>\($L.noMembers | esc)</p>" else
-          "<table><thead><tr><th>\($L.name | esc)</th><th>\($L.used | esc)</th><th>\($L.quota | esc)</th><th>%</th><th>\($L.expire | esc)</th><th>\($L.status | esc)</th></tr></thead><tbody>"
+          "<table><thead><tr><th>\($L.name | esc)</th><th>\($L.used | esc)</th><th>\($L.quota | esc)</th><th>%</th><th>\($L.expire | esc)</th><th>\($L.nextReset | esc)</th><th>\($L.status | esc)</th></tr></thead><tbody>"
           + ([$s.members | to_entries[] | row] | join("")) + "</tbody></table>" end)
       + (if ($others | length) > 0 then "<p class=\"muted\">\($L.others | esc): \($others | map(esc) | join(", "))</p>" else "" end)
       + (if ($s.events | length) > 0 then "<h2>\($L.events | esc)</h2><ul>" + ([$s.events | reverse | .[0:20][] | "<li>\(eventLine)</li>"] | join("")) + "</ul>" else "" end)
@@ -979,14 +1021,16 @@ carpoolRenderMemberPage() {
     resetDay=$(jq -r '.resetDay' <<<"${members}")
     nextReset=$(carpoolNextPeriodStart "${today}" "${resetDay}")
     jq -rn --argjson s "${state}" --argjson m "${members}" --argjson L "$(_carpoolPageStrings)" --arg n "${name}" \
-        --arg now "${now}" --arg nextReset "${nextReset}" --arg css "${_CARPOOL_PAGE_CSS}" \
+        --arg now "${now}" --arg today "${today}" --arg nextReset "${nextReset}" --arg css "${_CARPOOL_PAGE_CSS}" \
         --arg billingText "$(carpoolBillingText "$(jq -r '.billing // "both"' <<<"${state}")")" "${_CARPOOL_JQ_DEFS}"'
       def esc: tostring | @html;
       $s.members[$n] as $u | ($u | carpoolUsage($s.billing // "both")) as $used
       | (if $u.quotaBytes > 0 then ($used * 100 / $u.quotaBytes | floor) else null end) as $p
+      | (if ($u.resetDay // null) != null then [(($u.period // "") | if . == "" then ($today | carpoolPeriodStart($u.resetDay)) else . end), ($today | carpoolNextPeriodStart($u.resetDay))]
+         else [$s.period, $nextReset] end) as [$since, $next]
       | "<!DOCTYPE html><html lang=\"\($L.lang | sub("_"; "-"))\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"robots\" content=\"noindex\"><title>\($m.notify.label | esc)</title><style>\($css)</style></head><body>"
       + "<h1>\($m.notify.label | esc) · \($n | esc)</h1>"
-      + "<p class=\"muted\">\($L.generated | esc) \($now | esc) · \($L.period | esc) \($s.period | esc) · \($L.nextReset | esc) \($nextReset | esc)</p>"
+      + "<p class=\"muted\">\($L.generated | esc) \($now | esc) · \($L.period | esc) \($since | esc) · \($L.nextReset | esc) \($next | esc)</p>"
       + "<table><tbody>"
       + "<tr><th>\($L.used | esc)</th><td>\($used | carpoolFmtBytes)"
       + (if $p != null then " (\($p)%)<div class=\"bar\"><i class=\"\(if $p >= 80 then "hot" else "" end)\" style=\"width:\([$p, 100] | min)%\"></i></div>" else "" end) + "</td></tr>"

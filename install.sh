@@ -9406,8 +9406,8 @@ carpoolEnable() {
     normalized=$(carpoolNormalizeMembers "${CARPOOL_MEMBERS_FILE}")
     today=$(date +%F)
     if [[ -n "${oldState}" ]]; then
-        # 关着时改过清零日的，开启就是应用它：后果与应用时一样先说出来
-        carpoolDiffText "$(carpoolDiffMembers "${oldState}" "${normalized}" "${accounts}" | jq -c '{added: [], removed: [], protocols: [], uuid: [], quota: [], expire: [], resetDay, unmanaged: []}')"
+        # 关着时改过重置日的，开启就是应用它：后果与应用时一样先说出来
+        carpoolDiffText "$(carpoolDiffMembers "${oldState}" "${normalized}" "${accounts}" | jq -c '{added: [], removed: [], protocols: [], uuid: [], quota: [], expire: [], resetDay, memberResetDay, unmanaged: []}')"
         carpoolConfirmReenable "$(carpoolMergeState "${oldState}" "${normalized}" "${accounts}")" "${accounts}"
         rc=$?
         if [[ ${rc} -eq 2 ]]; then
@@ -9625,10 +9625,10 @@ carpoolResetUsage() {
     echoContent green " ---> $(t CARPOOL_RESET_DONE)"
 }
 
-# carpoolUsageHeader STATE → 用户列表上方的拼车概况：周期、下次清零、上次统计、整机用量与网卡、单位说明
+# carpoolUsageHeader STATE → 用户列表上方的拼车概况：全局周期、下次重置、上次统计、整机用量与网卡、单位说明
 carpoolUsageHeader() {
     echoContent skyBlue "\n$(jq -r '.notify.label' <<<"$1") · $(if [[ "$(jq -r '.enabled' <<<"$1")" == "true" ]]; then t CARPOOL_USAGE_STATE_ON; else t CARPOOL_USAGE_STATE_OFF; fi)"
-    echoContent yellow " ---> $(t CARPOOL_PAGE_PERIOD) $(jq -r '.period' <<<"$1") · $(t CARPOOL_PAGE_NEXT_RESET) $(carpoolNextPeriodStart "$(date +%F)" "$(jq -r '.resetDay' <<<"$1")") · $(t CARPOOL_USAGE_LAST_TICK) $(jq -r '.lastTick | if . == "" then "-" else . end' <<<"$1")"
+    echoContent yellow " ---> $(t CARPOOL_PAGE_SHARED_PERIOD) $(jq -r '.period' <<<"$1") · $(t CARPOOL_PAGE_NEXT_RESET) $(carpoolNextPeriodStart "$(date +%F)" "$(jq -r '.resetDay' <<<"$1")") · $(t CARPOOL_USAGE_LAST_TICK) $(jq -r '.lastTick | if . == "" then "-" else . end' <<<"$1")"
     echoContent yellow " ---> $(carpoolMachineSummary "$1") · $(t CARPOOL_USAGE_IFACES "$(jq -r '(.machine.ifaces // []) | if length == 0 then "-" else join(", ") end' <<<"$1")")"
     echoContent yellow " ---> $(t CARPOOL_UNIT_NOTE)\n"
 }
@@ -9986,8 +9986,8 @@ carpoolMembersEditApply() {
     rm -f "${backup}"
 }
 
-# carpoolAsk quota|expire|protocols PROMPT [CURRENT_EXPIRE] → 读一项成员设置，输错就重问，结果放在 carpoolAnswer：
-# quota 是整数 GiB，expire 是日期，protocols 是 JSON（"all" 或编号数组）。直接回车返回 2（取消还是取默认由调用方定），读不到输入返回 1
+# carpoolAsk quota|expire|protocols|resetday PROMPT [CURRENT_EXPIRE] → 读一项成员设置，输错就重问，结果放在 carpoolAnswer：
+# quota 是整数 GiB，expire 是日期，protocols 是 JSON（"all" 或编号数组），resetday 是 0–31（0 跟全局）。直接回车返回 2（取消还是取默认由调用方定），读不到输入返回 1
 carpoolAsk() {
     local input
     while true; do
@@ -10017,6 +10017,13 @@ carpoolAsk() {
                     return 0
                 fi
                 echoContent red " ---> $(t CARPOOL_MEMBER_PROTOCOLS_BAD)"
+                ;;
+            resetday)
+                if [[ "${input}" =~ ^[0-9]{1,2}$ ]] && ((10#${input} <= 31)); then
+                    carpoolAnswer=$((10#${input}))
+                    return 0
+                fi
+                echoContent red " ---> $(t CARPOOL_MEMBER_RESET_DAY_BAD)"
                 ;;
         esac
     done
@@ -10053,9 +10060,9 @@ carpoolShowMemberLinks() {
     fi
 }
 
-# carpoolMemberAdd → 加成员：名字、每周期额度、到期、协议；UUID 留给应用时生成，应用成功后打印他的订阅与成员页地址
+# carpoolMemberAdd → 加成员：名字、每周期额度、重置日（回车取今天的日子，0 跟全局）、到期、协议；UUID 留给应用时生成，应用成功后打印他的订阅与成员页地址
 carpoolMemberAdd() {
-    local name quota expire protocols rc
+    local name quota resetDay expire protocols rc today shared
     carpoolMembersClean || return 1
     while true; do
         read -r -p "$(t CARPOOL_MEMBER_NAME_PROMPT)" name || return 1
@@ -10074,6 +10081,11 @@ carpoolMemberAdd() {
     carpoolAsk quota "$(t CARPOOL_MEMBER_QUOTA_PROMPT)"
     rc=$?
     case ${rc} in 0) quota=${carpoolAnswer} ;; 2) quota=0 ;; *) return 1 ;; esac
+    today=$((10#$(date +%d)))
+    shared=$(jq -r '.resetDay // 1' "${CARPOOL_MEMBERS_FILE}")
+    carpoolAsk resetday "$(t CARPOOL_MEMBER_RESET_DAY_ADD_PROMPT "${shared}" "${today}")"
+    rc=$?
+    case ${rc} in 0) resetDay=${carpoolAnswer} ;; 2) resetDay=${today} ;; *) return 1 ;; esac
     carpoolAsk expire "$(t CARPOOL_MEMBER_EXPIRE_PROMPT)"
     rc=$?
     case ${rc} in 0) expire=${carpoolAnswer} ;; 2) expire= ;; *) return 1 ;; esac
@@ -10081,12 +10093,12 @@ carpoolMemberAdd() {
     carpoolAsk protocols "$(t CARPOOL_MEMBER_PROTOCOLS_ADD_PROMPT)"
     rc=$?
     case ${rc} in 0) protocols=${carpoolAnswer} ;; 2) protocols='"all"' ;; *) return 1 ;; esac
-    carpoolMembersEditApply '.members[$n] = {quotaGiB: $q, expire: $e, protocols: $p}' \
-        --arg n "${name}" --argjson q "${quota}" --arg e "${expire}" --argjson p "${protocols}" || return 1
+    carpoolMembersEditApply '.members[$n] = ({quotaGiB: $q, expire: $e, protocols: $p} + (if $r > 0 then {resetDay: $r} else {} end))' \
+        --arg n "${name}" --argjson q "${quota}" --arg e "${expire}" --argjson p "${protocols}" --argjson r "${resetDay}" || return 1
     carpoolShowMemberLinks "${name}"
 }
 
-# carpoolMemberEdit renew|quota|protocols|uuid|remove NAME → 给这个成员改一项，删人与换 UUID 的逐项确认在 carpoolApply 里
+# carpoolMemberEdit renew|quota|resetday|protocols|uuid|remove NAME → 给这个成员改一项，删人与换 UUID 的逐项确认在 carpoolApply 里
 carpoolMemberEdit() {
     local name=$2 current rc u
     carpoolMembersClean || return 1
@@ -10105,6 +10117,12 @@ carpoolMemberEdit() {
             carpoolAsk quota "$(t CARPOOL_MEMBER_QUOTA_EDIT_PROMPT "${current}")"
             rc=$?
             ;;
+        resetday)
+            current=$(jq -r --arg n "${name}" '.members[$n].resetDay // 0' "${CARPOOL_MEMBERS_FILE}")
+            carpoolAsk resetday "$(t CARPOOL_MEMBER_RESET_DAY_EDIT_PROMPT \
+                "$(carpoolResetDayText "${current}" "$(jq -r '.resetDay // 1' "${CARPOOL_MEMBERS_FILE}")")")"
+            rc=$?
+            ;;
         protocols)
             carpoolShowProtocolChoices
             carpoolAsk protocols "$(t CARPOOL_MEMBER_PROTOCOLS_EDIT_PROMPT)"
@@ -10120,6 +10138,8 @@ carpoolMemberEdit() {
     case "$1" in
         renew) carpoolMembersEditApply '.members[$n].expire = $e' --arg n "${name}" --arg e "${carpoolAnswer}" ;;
         quota) carpoolMembersEditApply '.members[$n].quotaGiB = $q' --arg n "${name}" --argjson q "${carpoolAnswer}" ;;
+        resetday) carpoolMembersEditApply 'if $r > 0 then .members[$n].resetDay = $r else .members[$n] |= del(.resetDay) end' \
+            --arg n "${name}" --argjson r "${carpoolAnswer}" ;;
         protocols) carpoolMembersEditApply '.members[$n].protocols = $p' --arg n "${name}" --argjson p "${carpoolAnswer}" ;;
         remove) carpoolMembersEditApply 'del(.members[$n])' --arg n "${name}" ;;
         uuid)
@@ -16131,7 +16151,7 @@ manageAccount() {
 # accountListMenu → 用户管理 → 用户列表。拼车开着时上面是拼车概况，每行带已用、额度、到期、状态（与页面同一份数据），
 # 没纳入拼车的账号也列出来；按名字排。选一个人进 accountMenu，只有一个人时直接进。0 或回车回用户管理；输入读完就退出
 accountListMenu() {
-    local state rows choice i n u q e st rc=0
+    local state rows choice i n u q e st nr rc=0
     local -a names
     while true; do
         state=
@@ -16140,8 +16160,8 @@ accountListMenu() {
         fi
         if [[ -n "${state}" ]]; then
             rows=$({
-                carpoolUsageTable "${state}"
-                carpoolForeignAccounts "${state}" "$(carpoolCurrentClientsMap)" | jq -r --arg s "$(t ACCOUNT_FOREIGN)" 'keys[] | "\(.)\t-\t-\t-\t\($s)"'
+                carpoolUsageTable "${state}" "$(date +%F)"
+                carpoolForeignAccounts "${state}" "$(carpoolCurrentClientsMap)" | jq -r --arg s "$(t ACCOUNT_FOREIGN)" 'keys[] | "\(.)\t-\t-\t-\t\($s)\t-"'
             } | sort -f -t $'\t' -k1,1)
         else
             rows=$(accountAllNames | sort -f)
@@ -16158,14 +16178,15 @@ accountListMenu() {
         echoContent skyBlue "\n$(t ACCOUNT_MENU_LIST)"
         if [[ -n "${state}" ]]; then
             carpoolUsageHeader "${state}"
-            printf '     %-24s %-12s %-12s %-12s %s\n' "$(t CARPOOL_PAGE_NAME)" "$(t CARPOOL_PAGE_USED)" "$(t CARPOOL_PAGE_QUOTA)" "$(t CARPOOL_PAGE_EXPIRE)" "$(t CARPOOL_PAGE_STATUS)"
+            printf '     %-24s %-12s %-12s %-12s %-12s %s\n' "$(t CARPOOL_PAGE_NAME)" "$(t CARPOOL_PAGE_USED)" "$(t CARPOOL_PAGE_QUOTA)" \
+                "$(t CARPOOL_PAGE_EXPIRE)" "$(t CARPOOL_PAGE_NEXT_RESET)" "$(t CARPOOL_PAGE_STATUS)"
         fi
         i=0
-        while IFS=$'\t' read -r n u q e st; do
+        while IFS=$'\t' read -r n u q e st nr; do
             [[ -n "${n}" ]] || continue
             i=$((i + 1))
             if [[ -n "${state}" ]]; then
-                printf '%3d. %-24s %-12s %-12s %-12s %s\n' "${i}" "${n}" "${u}" "${q}" "${e}" "${st}"
+                printf '%3d. %-24s %-12s %-12s %-12s %-12s %s\n' "${i}" "${n}" "${u}" "${q}" "${e}" "${nr}" "${st}"
             else
                 printf '%3d. %s\n' "${i}" "${n}"
             fi
@@ -16185,10 +16206,10 @@ accountListMenu() {
     done
 }
 
-# accountMenu NAME → 用户列表里选中的一个人：分享链接、订阅地址、删除；拼车开着且他是成员时还有续期、改额度、改协议、换 UUID、清零，
+# accountMenu NAME → 用户列表里选中的一个人：分享链接、订阅地址、删除；拼车开着且他是成员时还有续期、改额度、改协议、换 UUID、清零、改重置日，
 # 删除走成员移除（没纳入拼车的不在这里删）。编号不随这些变。做完一项回到这里，人删掉了或 0、回车回列表；输入读完就退出
 accountMenu() {
-    local name=$1 choice state member row u q e st header rc=0
+    local name=$1 choice state member row u q e st nr header rc=0
     while true; do
         state=
         member=
@@ -16202,9 +16223,9 @@ accountMenu() {
         fi
         header=${name}
         if [[ -n "${member}" ]]; then
-            row=$(carpoolUsageTable "${state}" | awk -F'\t' -v n="${name}" '$1 == n')
-            IFS=$'\t' read -r _ u q e st <<<"${row}"
-            header="${name} · ${u} / ${q} · $(t CARPOOL_PAGE_EXPIRE) ${e} · ${st}"
+            row=$(carpoolUsageTable "${state}" "$(date +%F)" | awk -F'\t' -v n="${name}" '$1 == n')
+            IFS=$'\t' read -r _ u q e st nr <<<"${row}"
+            header="${name} · ${u} / ${q} · $(t CARPOOL_PAGE_EXPIRE) ${e} · $(t CARPOOL_PAGE_NEXT_RESET) ${nr} · ${st}"
         elif [[ -n "${state}" ]]; then
             header="${name} · $(t ACCOUNT_FOREIGN)"
         fi
@@ -16222,10 +16243,13 @@ accountMenu() {
         if [[ -n "${member}" || -z "${state}" ]]; then
             echoContent yellow "8.$(t ACCOUNT_DELETE)"
         fi
+        if [[ -n "${member}" ]]; then
+            echoContent yellow "9.$(t CARPOOL_MEMBER_RESET_DAY)"
+        fi
         echoContent yellow "0.$(t BACK)"
         echoContent skyBlue "=============================================================="
         read -r -p "$(t PROMPT_SELECT):" choice || [[ -n "${choice}" ]] || return "${rc}"
-        if [[ -z "${member}" && "${choice}" =~ ^[34567]$ ]] || [[ "${choice}" == "8" && -z "${member}" && -n "${state}" ]]; then
+        if [[ -z "${member}" && "${choice}" =~ ^[345679]$ ]] || [[ "${choice}" == "8" && -z "${member}" && -n "${state}" ]]; then
             echoContent red " ---> $(t INVALID_SELECTION)"
             rc=1
             continue
@@ -16240,6 +16264,7 @@ accountMenu() {
             6) carpoolMemberEdit uuid "${name}" ;;
             7) carpoolResetUsage "${name}" ;;
             8) if [[ -n "${member}" ]]; then carpoolMemberEdit remove "${name}"; else removeAccount "${name}"; fi ;;
+            9) carpoolMemberEdit resetday "${name}" ;;
             *) echoContent red " ---> $(t INVALID_SELECTION)" ;;
         esac
         rc=$?

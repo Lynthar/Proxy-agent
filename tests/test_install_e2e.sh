@@ -943,37 +943,83 @@ if [[ "${E2E_CORE}" == "xray" ]]; then
         # 摘 cron 行没用（重载时 ensureCarpoolCron 会补回来），只能停服务、等在跑的那次结束，段尾再起
         systemctl stop cron
         for _ in $(seq 1 60); do pgrep -f 'install.sh CarpoolTick' >/dev/null || break; sleep 1; done
+        # carpoolLib FN ARGS… → 装好的 lib 里的拼车函数；addUsage NAME BYTES → 拿 state 的同一把锁给成员记下行量（cron 里的 tick 不会写到一半）
+        carpoolLib() { (source "${INSTALL_ROOT}/lib/carpool.sh" >/dev/null 2>&1 && "$@"); }
+        addUsage() {
+            flock "${carpoolDir}/.lock" bash -c 'jq --arg u "$1" --argjson b "$3" ".members[\$u].downBytes += \$b" "$2" >"$2.e2e" && cat "$2.e2e" >"$2" && rm -f "$2.e2e"' \
+                _ "$1" "${carpoolDir}/state.json" "$2"
+        }
+        # 再加一个有自己重置日的成员，和全局错开约两周：两个日子按先后各拨一次，谁到了日子只清谁
+        E2E_OWN="e2eown"
+        globalDay=$(jq -r '.resetDay' "${carpoolDir}/state.json")
+        ownDay=$((globalDay + 14 > 28 ? globalDay - 14 : globalDay + 14))
+        printf '%s\n' "$(jq --arg o "${E2E_OWN}" --argjson d "${ownDay}" '.members[$o] = {quotaGiB: 0, expire: "", protocols: "all", resetDay: $d}' "${carpoolDir}/members.json")" \
+            >"${carpoolDir}/members.json"
+        ownOut=$(applyMembers)
+        ownRc=$?
+        ownStart=$(carpoolLib carpoolPeriodStart "$(date +%F)" "${ownDay}")
+        assert_equals "0|${ownDay}|${ownStart}" "${ownRc}|$(jq -r --arg o "${E2E_OWN}" '.members[$o] | "\(.resetDay)|\(.period)"' "${carpoolDir}/state.json" 2>/dev/null)" \
+            "加一个重置日 ${ownDay} 号的成员：应用退出码 0，state 记下他的周期起点 ${ownStart}"
         printf '%s\n' "$(jq --arg u "${E2E_USER}" '.members[$u].quotaGiB = 1' "${carpoolDir}/members.json")" >"${carpoolDir}/members.json"
-        # 一个周期的用量测试里跑不出来：拿 state 的同一把锁，把已用量记成 1.5 GiB（cron 里的 tick 不会写到一半）
-        flock "${carpoolDir}/.lock" bash -c 'jq --arg u "$1" ".members[\$u].downBytes += 1610612736" "$2" >"$2.e2e" && cat "$2.e2e" >"$2" && rm -f "$2.e2e"' \
-            _ "${E2E_USER}" "${carpoolDir}/state.json"
+        # 一个周期的用量测试里跑不出来，直接记成 1.5 GiB
+        addUsage "${E2E_USER}" 1610612736
         quotaOut=$(runCarpoolTick "${carpoolCron}")
         assert_equals "0|disabled quota" "$?|$(jq -r --arg u "${E2E_USER}" '.members[$u] | "\(.status) \(.reason)"' "${carpoolDir}/state.json" 2>/dev/null)" \
             "超过 1 GiB 配额：tick 退出码 0，${E2E_USER} 判为超额停用"
         assert_equals "no" "$([[ "$(realityProbe 2>/dev/null)" == "204" ]] && echo yes || echo no)" "超额停用后原链接连不上"
-        nextReset=$(source "${INSTALL_ROOT}/lib/carpool.sh" >/dev/null 2>&1
-            carpoolNextPeriodStart "$(date +%F)" "$(jq -r '.resetDay' "${carpoolDir}/state.json")")
-        rolloverOut=$(runCarpoolTick "${carpoolCron}" "${nextReset} 00:10:00")
-        rolloverRc=$?
-        [[ ${rolloverRc} -ne 0 ]] && echo "${rolloverOut}"
-        carpoolState=$(cat "${carpoolDir}/state.json" 2>/dev/null)
-        assert_equals "0|${nextReset}" "${rolloverRc}|$(jq -r '.period' <<<"${carpoolState}" 2>/dev/null)" \
-            "到了下一个重置日 ${nextReset}：tick 退出码 0，周期起点换到这一天"
-        assert_equals "active|0" "$(jq -r --arg u "${E2E_USER}" '.members[$u] | "\(.status)|\(.upBytes + .downBytes)"' <<<"${carpoolState}" 2>/dev/null)" \
-            "新周期里 ${E2E_USER} 用量清零、超额停用自动恢复"
-        assert_equals "1" "$(jq --arg id "${E2E_UUID}" '[.inbounds[1].settings.clients[]? | select(.id == $id)] | length' "${realityConf}" 2>/dev/null)" \
-            "${E2E_USER} 放回了 Reality 入站"
-        assert_equals "204" "$(realityProbe)" "恢复后原链接重新连得上"
+        nextReset=$(carpoolLib carpoolNextPeriodStart "$(date +%F)" "${globalDay}")
+        ownNext=$(carpoolLib carpoolNextPeriodStart "$(date +%F)" "${ownDay}")
+        rolloverOut=
+        for at in $(printf '%s\n' "${nextReset}" "${ownNext}" | sort); do
+            if [[ "${at}" == "${ownNext}" ]]; then
+                addUsage "${E2E_OWN}" 1048576
+                addUsage "${E2E_USER}" 1048576
+                usedUser=$(memberUsed "${E2E_USER}")
+                periodBefore=$(jq -r '.period' "${carpoolDir}/state.json")
+                ownBilled=$(jq -r --arg o "${E2E_OWN}" '(if (.billing // "both") == "both" then 2 else 1 end) * (.members[$o] | .upBytes + .downBytes)' "${carpoolDir}/state.json")
+                stepOut=$(runCarpoolTick "${carpoolCron}" "${ownNext} 00:10:00")
+                stepRc=$?
+                [[ ${stepRc} -ne 0 ]] && echo "${stepOut}"
+                assert_equals "0|0|${ownNext}|${periodBefore}|yes" "${stepRc}|$(memberUsed "${E2E_OWN}")|$(jq -r --arg o "${E2E_OWN}" '"\(.members[$o].period)|\(.period)"' "${carpoolDir}/state.json")|$(
+                    [[ "$(memberUsed "${E2E_USER}")" -ge "${usedUser}" ]] && echo yes || echo no)" \
+                    "到了 ${E2E_OWN} 的重置日 ${ownNext}：只清他、他的起点换到这一天，全局起点与跟全局的 ${E2E_USER} 不动"
+                assert_contains "${stepOut}" "  ${E2E_OWN}: $(carpoolLib carpoolFormatBytes "${ownBilled}")" "${E2E_OWN} 的周期事件带他上期的用量（按计费口径）"
+            else
+                addUsage "${E2E_OWN}" 1048576
+                usedOwn=$(memberUsed "${E2E_OWN}")
+                ownPeriod=$(jq -r --arg o "${E2E_OWN}" '.members[$o].period' "${carpoolDir}/state.json")
+                machineBefore=$(jq -r '.machine | .rx + .tx' "${carpoolDir}/state.json")
+                stepOut=$(runCarpoolTick "${carpoolCron}" "${nextReset} 00:10:00")
+                stepRc=$?
+                [[ ${stepRc} -ne 0 ]] && echo "${stepOut}"
+                carpoolState=$(cat "${carpoolDir}/state.json" 2>/dev/null)
+                assert_equals "0|${nextReset}" "${stepRc}|$(jq -r '.period' <<<"${carpoolState}" 2>/dev/null)" \
+                    "到了全局的下一个重置日 ${nextReset}：tick 退出码 0，周期起点换到这一天"
+                # 判定把整机归零后，恢复他要重载 Xray，停止钩子又记进这几秒的网卡增量，所以只比 tick 前后
+                assert_equals "active|0|yes" "$(jq -r --arg u "${E2E_USER}" '.members[$u] | "\(.status)|\(.upBytes + .downBytes)"' <<<"${carpoolState}" 2>/dev/null)|$(
+                    [[ "$(jq -r '.machine | .rx + .tx' <<<"${carpoolState}")" -lt "${machineBefore}" ]] && echo yes || echo no)" \
+                    "新周期里 ${E2E_USER} 与整机用量清零（整机 tick 前 ${machineBefore} 字节）、超额停用自动恢复"
+                assert_equals "${usedOwn}|${ownPeriod}" "$(memberUsed "${E2E_OWN}")|$(jq -r --arg o "${E2E_OWN}" '.members[$o].period' <<<"${carpoolState}")" \
+                    "全局换周期不碰有自己重置日的 ${E2E_OWN}"
+                assert_equals "1" "$(jq --arg id "${E2E_UUID}" '[.inbounds[1].settings.clients[]? | select(.id == $id)] | length' "${realityConf}" 2>/dev/null)" \
+                    "${E2E_USER} 放回了 Reality 入站"
+                assert_equals "204" "$(realityProbe)" "恢复后原链接重新连得上"
+            fi
+            rolloverOut+=$'\n'"${stepOut}"
+        done
         # 回到真实日期：起点按真实日期算回来（起点前移只改起点、不清零），刚才那段流量照记，成员不受影响
         usedBeforeReal=$(memberUsed "${E2E_USER}")
-        realStart=$(source "${INSTALL_ROOT}/lib/carpool.sh" >/dev/null 2>&1
-            carpoolPeriodStart "$(date +%F)" "$(jq -r '.resetDay' "${carpoolDir}/state.json")")
+        usedOwn=$(memberUsed "${E2E_OWN}")
+        realStart=$(carpoolLib carpoolPeriodStart "$(date +%F)" "${globalDay}")
         afterOut=$(runCarpoolTick "${carpoolCron}")
-        assert_equals "0|${realStart}|active|yes" "$?|$(jq -r --arg u "${E2E_USER}" '"\(.period)|\(.members[$u].status)"' "${carpoolDir}/state.json" 2>/dev/null)|$(
-            [[ "$(memberUsed "${E2E_USER}")" -ge "${usedBeforeReal:-0}" ]] && echo yes || echo no)" \
-            "回到真实日期的 tick：周期起点算回 ${realStart}，不再清零，${E2E_USER} 仍可用"
-        printf '%s\n' "$(jq --arg u "${E2E_USER}" '.members[$u].quotaGiB = 0' "${carpoolDir}/members.json")" >"${carpoolDir}/members.json"
-        rolloverOut+=$'\n'"${quotaOut}"$'\n'"${afterOut}"
+        assert_equals "0|${realStart}|active|yes|${ownStart}|${usedOwn}" "$?|$(jq -r --arg u "${E2E_USER}" --arg o "${E2E_OWN}" '"\(.period)|\(.members[$u].status)"' "${carpoolDir}/state.json" 2>/dev/null)|$(
+            [[ "$(memberUsed "${E2E_USER}")" -ge "${usedBeforeReal:-0}" ]] && echo yes || echo no)|$(
+            jq -r --arg o "${E2E_OWN}" '.members[$o].period' "${carpoolDir}/state.json")|$(memberUsed "${E2E_OWN}")" \
+            "回到真实日期的 tick：两个起点都算回来（${realStart}、${ownStart}），不再清零，${E2E_USER} 仍可用"
+        printf '%s\n' "$(jq --arg u "${E2E_USER}" --arg o "${E2E_OWN}" '.members[$u].quotaGiB = 0 | del(.members[$o])' "${carpoolDir}/members.json")" >"${carpoolDir}/members.json"
+        ownRemoveOut=$(applyMembers tty)
+        assert_equals "0|false" "$?|$(jq --arg o "${E2E_OWN}" '.members | has($o)' "${carpoolDir}/state.json" 2>/dev/null)" "在 tty 上删掉 ${E2E_OWN}，后面几段只剩 ${E2E_USER}"
+        rolloverOut+=$'\n'"${ownOut}"$'\n'"${quotaOut}"$'\n'"${afterOut}"$'\n'"${ownRemoveOut}"
         systemctl start cron
     fi
 

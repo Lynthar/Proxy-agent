@@ -616,6 +616,13 @@ assert_equals "2026-11-01" "$(carpoolNextPeriodStart 2026-10-31 1)" "carpoolNext
 assert_equals "2027-01-01" "$(carpoolNextPeriodStart 2026-12-31 1)" "carpoolNextPeriodStart: 跨年"
 assert_equals "2026-10-15" "$(carpoolNextPeriodStart 2026-10-10 15)" "carpoolNextPeriodStart: 本月还没到 resetDay"
 assert_equals "2026-11-15" "$(carpoolNextPeriodStart 2026-10-15 15)" "carpoolNextPeriodStart: 当天是 resetDay 则下月"
+assert_equals "2026-01-31|2026-02-28" "$(carpoolPeriodStart 2026-02-27 31)|$(carpoolPeriodStart 2026-02-28 31)" "carpoolPeriodStart: 31 号在平年 2 月取 28 日，月末前还算上月 31 日起"
+assert_equals "2028-01-31|2028-02-29" "$(carpoolPeriodStart 2028-02-28 31)|$(carpoolPeriodStart 2028-02-29 31)" "carpoolPeriodStart: 31 号在闰年 2 月取 29 日"
+assert_equals "2026-02-28|2026-04-30|2025-12-31" "$(carpoolPeriodStart 2026-03-30 31)|$(carpoolPeriodStart 2026-04-30 31)|$(carpoolPeriodStart 2026-01-15 31)" \
+    "carpoolPeriodStart: 上月是 2 月取月末，小月取 30 日，跨年取上一年 12 月 31 日"
+assert_equals "2026-02-28|2026-03-31|2027-01-31" "$(carpoolNextPeriodStart 2026-01-31 31)|$(carpoolNextPeriodStart 2026-02-28 31)|$(carpoolNextPeriodStart 2026-12-31 31)" \
+    "carpoolNextPeriodStart: 31 号依次落在 2 月 28 日、3 月 31 日，跨年到 1 月 31 日"
+assert_equals "2026-04-30|2028-02-29" "$(carpoolNextPeriodStart 2026-04-29 30)|$(carpoolNextPeriodStart 2028-01-30 30)" "carpoolNextPeriodStart: 30 号在小月当月、在闰年 2 月取 29 日"
 
 # --- members.json 校验 ---
 _cpMembers="${_cpDir}/members.json"
@@ -669,6 +676,12 @@ cp_expect_error '{"members": {"alice": {"quotaGiB": -1}}}' "成员 alice 的 quo
 cp_expect_error '{"members": {"alice": {"quotaGiB": 1.5}}}' "quotaGiB 必须是非负整数" "校验: 配额小数"
 cp_expect_error '{"members": {"alice": {"quotaGiB": "100"}}}' "quotaGiB 必须是非负整数" "校验: 配额字符串"
 cp_expect_error '{"members": {"alice": {"expire": "2026-02-30"}}}' "成员 alice 的 expire 必须为空或真实存在的" "校验: 2 月 30 日"
+cp_expect_error '{"members": {"alice": {"resetDay": 0}}}' "成员 alice 的 resetDay 必须是 1–31 的整数，现在是 0" "校验: 成员 resetDay 0"
+cp_expect_error '{"members": {"alice": {"resetDay": 32}}}' "现在是 32" "校验: 成员 resetDay 32"
+cp_expect_error '{"members": {"alice": {"resetDay": 3.5}}}' "现在是 3.5" "校验: 成员 resetDay 小数"
+cp_expect_error '{"members": {"alice": {"resetDay": "3"}}}' '现在是 "3"' "校验: 成员 resetDay 字符串"
+assert_equals "0" "$(printf '%s\n' '{"resetDay": 28, "members": {"alice": {"resetDay": 31}, "bob": {"resetDay": 1}, "carol": {}}}' > "${_cpMembers}"; carpoolValidateMembers "${_cpMembers}" ",0,7,"; echo $?)" \
+    "校验: 成员 resetDay 1–31 合法（全局仍限 1–28），不写就跟全局"
 cp_expect_error '{"members": {"alice": {"expire": "2026/12/31"}}}' "expire 必须为空或真实存在的" "校验: 日期分隔符错"
 cp_expect_error '{"members": {"alice": {"expire": 20261231}}}' "expire 必须为空或真实存在的" "校验: 日期是数字"
 cp_expect_error '{"members": {"alice": {"protocols": "x"}}}' 'protocols 必须是 "all" 或非空的协议 ID 数组' "校验: protocols 乱填"
@@ -737,6 +750,8 @@ assert_equals '"all"' "$(jq -c '.members.alice.protocols' <<<"${_cpNorm}")" "car
 assert_equals '0||' "$(jq -r '.members.alice | "\(.quotaBytes)|\(.expire)|\(.uuid)"' <<<"${_cpNorm}")" "carpoolNormalizeMembers: 省略字段的默认值"
 assert_equals "2147483648" "$(jq -r '.members.bob.quotaBytes' <<<"${_cpNorm}")" "carpoolNormalizeMembers: quotaGiB 2 = 2×2^30 字节"
 assert_equals "[0,7]" "$(jq -c '.members.bob.protocols' <<<"${_cpNorm}")" "carpoolNormalizeMembers: 显式 protocols 去重排序"
+assert_equals "null|31" "$(printf '%s\n' '{"members": {"alice": {}, "bob": {"resetDay": 31}}}' > "${_cpMembers}"; carpoolNormalizeMembers "${_cpMembers}" | jq -r '"\(.members.alice.resetDay)|\(.members.bob.resetDay)"')" \
+    "carpoolNormalizeMembers: 成员没写 resetDay 记 null（跟全局），写了原样"
 printf '%s\n' '{"notify": {"digestHour": null, "label": "L"}, "members": {}}' > "${_cpMembers}"
 assert_equals "null|L" "$(carpoolNormalizeMembers "${_cpMembers}" | jq -r '.notify | "\(.digestHour)|\(.label)"')" "carpoolNormalizeMembers: digestHour null（关闭）保留为 null"
 assert_equals 'both|{"sizeGB":0,"warnPercent":85,"interface":""}' "$(carpoolNormalizeMembers "${_cpMembers}" | jq -r '"\(.billing)|\(.plan | tojson)"')" "carpoolNormalizeMembers: 口径默认 both，套餐默认 0（不提醒）/ 85% / 自动找网卡"
@@ -816,6 +831,17 @@ assert_equals "20|L|50|8" "$(carpoolMergeState "${_cpInit}" "$(carpoolNormalizeM
 printf '%s\n' '{"billing": "out", "plan": {"sizeGB": 1000, "interface": "eth1"}, "members": {"alice": {}}}' > "${_cpMembers}"
 _cpMerged2=$(carpoolMergeState "$(jq -c '.machine = {rx: 5, tx: 6}' <<<"${_cpInit}")" "$(carpoolNormalizeMembers "${_cpMembers}")" '{}')
 assert_equals 'out|{"sizeGB":1000,"warnPercent":85,"interface":"eth1"}|{"rx":5,"tx":6}' "$(jq -r '"\(.billing)|\(.plan | tojson)|\(.machine | tojson)"' <<<"${_cpMerged2}")" "carpoolMergeState: 口径与套餐跟文件走，整机读数不动"
+_cpOldR=$(cp_state 2026-10-01 "{\"alice\": $(cp_member "${_cpU1}" 0 "" '[0]' 5 6 active '' | jq -c '.resetDay = 3 | .period = "2026-10-03"'),
+  \"bob\": $(cp_member "${_cpU2}" 0 "" '[0]' 1 1 active ''), \"erin\": $(cp_member "${_cpU3}" 0 "" '[0]' 1 1 active '' | jq -c '.resetDay = 9 | .period = "2026-10-09"')}")
+printf '%s\n' '{"members": {"alice": {"resetDay": 3}, "bob": {"resetDay": 15}, "erin": {}, "carol": {"resetDay": 20}, "dave": {}}}' > "${_cpMembers}"
+_cpNormR=$(carpoolNormalizeMembers "${_cpMembers}")
+_cpMergedR=$(carpoolMergeState "${_cpOldR}" "${_cpNormR}" '{}')
+assert_equals "3|2026-10-03|5" "$(jq -r '.members.alice | "\(.resetDay)|\(.period)|\(.upBytes)"' <<<"${_cpMergedR}")" "carpoolMergeState: 成员的重置日与他自己的周期起点沿用"
+assert_equals "15|null" "$(jq -r '.members.bob | "\(.resetDay)|\(.period)"' <<<"${_cpMergedR}")" "carpoolMergeState: 老成员改成自己的重置日不记起点，判定时拿全局起点比"
+assert_equals "null|2026-10-09" "$(jq -r '.members.erin | "\(.resetDay)|\(.period)"' <<<"${_cpMergedR}")" "carpoolMergeState: 改回跟全局的去掉 resetDay，旧起点留给判定比"
+assert_equals '20|""' "$(jq -r '.members.carol | "\(.resetDay)|\(.period | tojson)"' <<<"${_cpMergedR}")" "carpoolMergeState: 新成员有自己的重置日，起点记空串（判定时不清零）"
+assert_equals '["uuid","quotaBytes","expire","protocols","upBytes","downBytes","status","reason"]' "$(jq -c '.members.dave | keys_unsorted' <<<"${_cpMergedR}")" \
+    "carpoolMergeState: 跟全局的新成员不写 resetDay 与 period"
 
 # 即时类同步：notify / 在册成员的 quotaBytes 与 expire；resetDay、protocols、uuid、文件里没有的成员不动
 printf '%s\n' '{"resetDay": 10, "notify": {"warnPercent": 70}, "members": {"alice": {"quotaGiB": 3, "expire": "2027-01-31", "protocols": [0], "uuid": "22222222-2222-2222-2222-222222222222"}, "newbie": {}}}' > "${_cpMembers}"
@@ -866,6 +892,10 @@ assert_equals '["zed"]' "$(carpoolDiffMembers "${_cpOld}" "${_cpNorm}" '{"gone":
     "carpoolDiffMembers: 这次要删的成员还在 inbound 里，不再同时列成「未纳入」"
 assert_equals '[]' "$(carpoolDiffMembers "$(jq -c '.resetDay = 1' <<<"${_cpOld}")" "${_cpNorm}" '{}' | jq -c '.resetDay')" "carpoolDiffMembers: resetDay 没变不列"
 assert_equals '[{"from":20,"to":1}]' "$(carpoolDiffMembers "$(jq -c '.resetDay = 20' <<<"${_cpOld}")" "${_cpNorm}" '{}' | jq -c '.resetDay')" "carpoolDiffMembers: resetDay 变了列出前后"
+assert_equals '[{"name":"bob","from":null,"to":15,"sharedFrom":20,"sharedTo":1},{"name":"erin","from":9,"to":null,"sharedFrom":20,"sharedTo":1}]' \
+    "$(carpoolDiffMembers "$(jq -c '.resetDay = 20' <<<"${_cpOldR}")" "${_cpNormR}" '{}' | jq -c '.memberResetDay')" \
+    "carpoolDiffMembers: 成员重置日变了列出前后与前后的全局日子；没变的 alice、新加的 carol 不列"
+assert_equals '[]' "$(carpoolDiffMembers "$(jq -c '.resetDay = 1' <<<"${_cpOld}")" "${_cpNorm}" '{}' | jq -c '.memberResetDay')" "carpoolDiffMembers: 都跟全局时成员重置日不列"
 _cpSame=$(jq -c --argjson n "${_cpNorm}" '.billing = $n.billing | .notify = $n.notify | .plan = $n.plan' <<<"${_cpOld}")
 assert_equals '[]' "$(carpoolDiffMembers "${_cpSame}" "${_cpNorm}" '{}' | jq -c '.settings')" "carpoolDiffMembers: billing / notify / plan 没变不列"
 _cpDiff=$(carpoolDiffMembers "$(jq -c '.billing = "out" | .notify.warnPercent = 50 | .plan.interface = "eth1"' <<<"${_cpSame}")" "${_cpNorm}" '{}')
@@ -987,7 +1017,7 @@ assert_equals "active|" "$(jq -r '.state.members.alice | "\(.status)|\(.reason)"
 assert_equals "disabled|expired" "$(jq -r '.state.members.bob | "\(.status)|\(.reason)"' <<<"${_cpJ}")" "新周期: 超额且已到期的翻成 expired、不恢复"
 assert_equals "disabled|expired" "$(jq -r '.state.members.carol | "\(.status)|\(.reason)"' <<<"${_cpJ}")" "新周期: 到期停用者保持"
 assert_equals "active" "$(jq -r '.state.members.dave.status' <<<"${_cpJ}")" "新周期: 正常成员不动"
-assert_equals "period|2026-09-01|$((GiB + 5))|18|null" "$(jq -r '.events[0] | "\(.type)|\(.previous)|\(.usage.alice)|\(.usage.dave)|\(.machine)"' <<<"${_cpJ}")" "新周期: 周期事件带上期各人用量（按口径），没有整机读数时 machine 为 null"
+assert_equals "period|null|$((GiB + 5))|18|null" "$(jq -r '.events[0] | "\(.type)|\(.name)|\(.usage.alice)|\(.usage.dave)|\(.machine)"' <<<"${_cpJ}")" "新周期: 全局周期事件不带名字、带上期各人用量（按口径），没有整机读数时 machine 为 null"
 assert_equals '["period","restored"]' "$(jq -c '[.events[].type]' <<<"${_cpJ}")" "新周期: 只有 alice 的恢复事件，bob 不发恢复"
 _cpMach='{"bootId":"b1","ifaces":["eth0"],"last":{"eth0":{"rx":9000,"tx":8000}},"rx":300,"tx":200}'
 _cpJ=$(cp_judge "$(jq -c --argjson m "${_cpMach}" '.machine = $m | .billing = "both" | .notified["plan:warn"] = true' <<<"${_cpS}")" "" 2026-10-02 2026-10-01)
@@ -995,6 +1025,44 @@ assert_equals '0|0|b1|{"eth0":{"rx":9000,"tx":8000}}|["eth0"]' "$(jq -r '.state.
 assert_equals "{}" "$(jq -c '.state.notified' <<<"${_cpJ}")" "新周期: 整机预警的去重键一起清掉"
 assert_equals "500|$(((GiB + 5) * 2))" "$(jq -r '.events[0] | "\(.machine)|\(.usage.alice)"' <<<"${_cpJ}")" "新周期: 周期事件带上期整机用量（both = 收 + 发）与按口径乘过的成员用量"
 assert_equals "300|200" "$(cp_judge "$(jq -c --argjson m "${_cpMach}" '.machine = $m' <<<"${_cpS}")" "" 2026-09-20 2026-09-01 | jq -r '.state.machine | "\(.rx)|\(.tx)"')" "同一周期内判定不动整机累计"
+
+# 成员各自的重置日：有自己日子的按他的周期清零、起点记在他的 .period；跟全局的随全局周期
+cp_used() { jq -r --arg n "$1" '.state.members[$n] | "\(.upBytes + .downBytes)|\(.period)"'; } # NAME → 已用|起点
+_cpS=$(cp_state 2026-10-01 "{\"alice\": $(cp_member "${_cpU1}" $((10 * GiB)) "" '[0]' $((6 * GiB)) $((4 * GiB)) disabled quota | jq -c '.resetDay = 15 | .period = "2026-09-15"'),
+  \"bob\": $(cp_member "${_cpU2}" 0 "" '[0]' 3 4 active '')}" '{"warn:alice":true,"expire:alice:2026-10-20":true,"warn:bob":true,"expire:bob:2026-10-20":true}')
+_cpJ=$(cp_judge "${_cpS}" "" 2026-10-15 2026-10-01)
+assert_equals "0|2026-10-15|active|7|null" "$(cp_used alice <<<"${_cpJ}")|$(jq -r '.state.members.alice.status' <<<"${_cpJ}")|$(cp_used bob <<<"${_cpJ}")" \
+    "成员重置日: 到了他的日子只清他、超额停用的恢复，跟全局的不动"
+assert_equals '{"warn:bob":true,"expire:bob:2026-10-20":true}' "$(jq -c '.state.notified' <<<"${_cpJ}")" "成员重置日: 只清他的预警与到期提醒键"
+assert_equals "[{\"type\":\"period\",\"name\":\"alice\",\"usage\":{\"alice\":$((10 * GiB))},\"machine\":null},{\"type\":\"restored\",\"name\":\"alice\"}]" "$(jq -c '.events' <<<"${_cpJ}")" \
+    "成员重置日: 他的周期事件带名字和他一人的用量，不发全局事件"
+assert_equals "2026-10-01" "$(jq -r '.state.period' <<<"${_cpJ}")" "成员重置日: 全局周期起点不动"
+_cpJ=$(cp_judge "$(jq -c '.period = "2026-09-01"' <<<"${_cpS}")" "" 2026-10-02 2026-10-01)
+assert_equals "$((10 * GiB))|2026-09-15|0|null" "$(cp_used alice <<<"${_cpJ}")|$(cp_used bob <<<"${_cpJ}")" "成员重置日: 全局换周期清跟全局的，不碰有自己日子的"
+assert_equals '{"warn:alice":true,"expire:alice:2026-10-20":true}' "$(jq -c '.state.notified' <<<"${_cpJ}")" "成员重置日: 全局换周期只清跟全局的人的键"
+assert_equals '[{"type":"period","usage":{"bob":7},"machine":null}]' "$(jq -c '.events' <<<"${_cpJ}")" "成员重置日: 全局事件只列跟全局的成员"
+_cpJ=$(cp_judge "$(cp_state 2026-10-01 "{\"carol\": $(cp_member "${_cpU3}" 0 "" '[0]' 5 0 active '' | jq -c '.resetDay = 25 | .period = ""')}")" "" 2026-10-20 2026-10-01)
+assert_equals "5|2026-09-25|[]" "$(cp_used carol <<<"${_cpJ}")|$(jq -c '.events' <<<"${_cpJ}")" "成员重置日: 刚加的成员（起点空串）从他当前的周期起算，不清零、不发事件"
+_cpS=$(cp_state 2026-10-01 "{\"bob\": $(cp_member "${_cpU2}" 0 "" '[0]' 3 4 active '' | jq -c '.resetDay = 15')}")
+assert_equals "0|2026-10-15|bob" "$(cp_judge "${_cpS}" "" 2026-10-20 2026-10-01 | { read -r j; echo "$(cp_used bob <<<"${j}")|$(jq -r '.events[0].name' <<<"${j}")"; })" \
+    "成员重置日: 跟全局改成自己的日子，起点后移（10-01 → 10-15）当即清零"
+assert_equals "7|2026-09-25|[]" "$(cp_judge "$(jq -c '.members.bob.resetDay = 25' <<<"${_cpS}")" "" 2026-10-20 2026-10-01 | { read -r j; echo "$(cp_used bob <<<"${j}")|$(jq -c '.events' <<<"${j}")"; })" \
+    "成员重置日: 跟全局改成自己的日子，起点前移（10-01 → 09-25）只改起点、不清零"
+_cpS=$(cp_state 2026-10-01 "{\"erin\": $(cp_member "${_cpU3}" 0 "" '[0]' 3 4 active '' | jq -c '.period = "2026-09-15"')}")
+assert_equals "0|null|erin" "$(cp_judge "${_cpS}" "" 2026-10-05 2026-10-01 | { read -r j; echo "$(cp_used erin <<<"${j}")|$(jq -r '.events[0].name' <<<"${j}")"; })" \
+    "成员重置日: 改回跟全局，全局起点晚于他的旧起点（09-15 → 10-01）当即清零、去掉他的起点"
+assert_equals "7|null|[]" "$(cp_judge "$(jq -c '.members.erin.period = "2026-10-03"' <<<"${_cpS}")" "" 2026-10-05 2026-10-01 | { read -r j; echo "$(cp_used erin <<<"${j}")|$(jq -c '.events' <<<"${j}")"; })" \
+    "成员重置日: 改回跟全局，全局起点更早（10-03 → 10-01）不清零"
+_cpS=$(cp_state 2026-09-01 "{\"alice\": $(cp_member "${_cpU1}" 0 "" '[0]' 1 2 active '' | jq -c '.resetDay = 2 | .period = "2026-09-02"'),
+  \"bob\": $(cp_member "${_cpU2}" 0 "" '[0]' 3 4 active '')}" '{"warn:gone":true,"expire:gone:2026-10-09":true,"plan:warn":true,"warn:alice":true,"digest:2026-10-01":true}')
+_cpJ=$(cp_judge "${_cpS}" "" 2026-10-02 2026-10-01)
+assert_equals '[{"type":"period","usage":{"bob":7},"machine":null},{"type":"period","name":"alice","usage":{"alice":3},"machine":null}]' "$(jq -c '.events' <<<"${_cpJ}")" \
+    "成员重置日: 同一天全局与成员都换周期，全局事件在前"
+assert_equals '{"digest:2026-10-01":true}' "$(jq -c '.state.notified' <<<"${_cpJ}")" "成员重置日: 全局换周期清掉已删成员的键与整机预警键，tick 级的键留着"
+_cpS=$(cp_state 2026-09-01 "{\"alice\": $(cp_member "${_cpU1}" 0 "" '[0]' 1 2 active '' | jq -c '.resetDay = 20 | .period = "2026-09-20"')}")
+assert_equals "[]" "$(cp_judge "${_cpS}" "" 2026-10-02 2026-10-01 | jq -c '.events')" "成员重置日: 全是有自己日子的成员又没有整机读数时，全局换周期不发空事件"
+assert_equals '[{"type":"period","usage":{},"machine":200}]' "$(cp_judge "$(jq -c --argjson m "${_cpMach}" '.machine = $m' <<<"${_cpS}")" "" 2026-10-02 2026-10-01 | jq -c '.events')" \
+    "成员重置日: 有整机读数时全局事件照发，只带整机（out 计发）"
 
 # 整机套餐预警：sizeGB 按十进制 GB（1 = 10^9 字节），整机用量按口径（out = 发、both = 收 + 发、max = 取大）
 _cpS=$(cp_state 2026-10-01 "{\"alice\": $(cp_member "${_cpU1}" 0 "" '[0]' 1 1 active '')}" | jq -c '
@@ -1033,6 +1101,8 @@ _cpJ=$(cp_judge "${_cpS}" "" 2026-10-19 2026-10-01)
 assert_equals "3" "$(jq -r '.events[] | select(.type == "expiring") | .days' <<<"${_cpJ}")" "提醒: 正好 3 天提醒"
 _cpS=$(cp_state 2026-10-01 "{\"alice\": $(cp_member "${_cpU1}" 0 "" '[0]' 1 1 active '')}")
 assert_equals "$(jq -Sc . <<<"${_cpS}")" "$(cp_judge "${_cpS}" "" 2026-10-20 2026-10-01 | jq -Sc '.state')" "判定: 没有变化时 state 原样"
+_cpS=$(cp_state 2026-10-01 "{\"alice\": $(cp_member "${_cpU1}" 0 "" '[0]' 1 1 active '' | jq -c '.resetDay = 15 | .period = "2026-10-15"'), \"bob\": $(cp_member "${_cpU2}" 0 "" '[0]' 1 1 active '')}")
+assert_equals "$(jq -Sc . <<<"${_cpS}")" "$(cp_judge "${_cpS}" "" 2026-10-20 2026-10-01 | jq -Sc '.state')" "判定: 有自己重置日的成员没换周期时 state 也原样"
 
 _cpEv=$(carpoolAppendEvents "${_cpS}" '[{"type":"period","previous":"x","usage":{"a":{"up":1,"down":2}}},{"type":"disabled","name":"alice","reason":"quota"}]' "2026-10-20 12:00")
 assert_equals '[{"time":"2026-10-20 12:00","type":"period"},{"time":"2026-10-20 12:00","type":"disabled","name":"alice","reason":"quota"}]' "$(jq -c '.events' <<<"${_cpEv}")" "carpoolAppendEvents: 只留 type/name/reason 加时间"
@@ -1105,15 +1175,16 @@ _cpS=$(cp_state 2026-10-15 "{
   \"alice\": $(cp_member "${_cpU1}" $((100 * GiB)) 2026-12-31 '[0,7]' $((100 * GiB)) 1 disabled quota),
   \"bob-x\": $(cp_member "${_cpU2}" 0 "" '[0,7]' 5 6 active '')}")
 _cpS=$(carpoolAppendEvents "${_cpS}" '[{"type":"disabled","name":"alice","reason":"quota"}]' "2026-10-31 11:55")
-assert_equals $'alice\t100 GiB\t100 GiB\t2026-12-31\t流量已用尽\nbob-x\t11 B\t不限\t-\t正常' "$(carpoolUsageTable "${_cpS}")" "carpoolUsageTable: 名字 已用 配额 到期 状态"
+assert_equals $'alice\t100 GiB\t100 GiB\t2026-12-31\t流量已用尽\t2026-11-01\nbob-x\t11 B\t不限\t-\t正常\t2026-11-01' "$(carpoolUsageTable "${_cpS}" 2026-10-31)" "carpoolUsageTable: 名字 已用 配额 到期 状态 下次重置（state 没有 resetDay 按 1 号）"
+assert_equals $'2026-11-30\n2026-11-15' "$(carpoolUsageTable "$(jq -c '.resetDay = 15 | .members.alice.resetDay = 31' <<<"${_cpS}")" 2026-10-31 | cut -f6)" "carpoolUsageTable: 有自己重置日的按他的（31 号在 11 月取 30 日），其余按全局"
 assert_equals $'alice\tupload=0; download=107374182401; total=107374182400; expire=1798761599\nbob-x\tupload=0; download=11; total=0; expire=0' "$(carpoolUserinfoTable "${_cpS}")" \
     "carpoolUserinfoTable: 用量全记在 download，无配额、无到期发 0，到期算到当天结束（UTC）"
 assert_equals "alice	upload=0; download=214748364802; total=107374182400; expire=1798761599" "$(carpoolUserinfoTable "$(jq -c '.billing = "both"' <<<"${_cpS}")" | head -n 1)" \
     "carpoolUserinfoTable: 用量与 carpoolUsage 同一口径，both 算 2 倍，才和配额判定对得上"
 assert_equals "" "$(carpoolUserinfoTable "$(jq -c '.enabled = false' <<<"${_cpS}")")" "carpoolUserinfoTable: 没开拼车输出空，订阅响应就不带这个头"
-_cpTable=$(carpoolUsageTable "$(jq -c '.billing = "both"' <<<"${_cpS}")")
-assert_equals $'alice\t200 GiB\t100 GiB\t2026-12-31\t流量已用尽\nbob-x\t22 B\t不限\t-\t正常' "${_cpTable}" "carpoolUsageTable: both 下已用列翻倍，配额列不变"
-assert_equals "5" "$(head -1 <<<"${_cpTable}" | awk -F'\t' '{print NF}')" "carpoolUsageTable: 仍是 5 列（每日摘要按 \$1..\$5 取）"
+_cpTable=$(carpoolUsageTable "$(jq -c '.billing = "both"' <<<"${_cpS}")" 2026-10-31)
+assert_equals $'alice\t200 GiB\t100 GiB\t2026-12-31\t流量已用尽\nbob-x\t22 B\t不限\t-\t正常' "$(cut -f1-5 <<<"${_cpTable}")" "carpoolUsageTable: both 下已用列翻倍，配额列不变"
+assert_equals "6" "$(head -1 <<<"${_cpTable}" | awk -F'\t' '{print NF}')" "carpoolUsageTable: 下次重置加在第 6 列，前五列不动（每日摘要按 \$1..\$5 取）"
 
 assert_equals "只计出站|双向（进 + 出）|进出取大|双向（进 + 出）" "$(carpoolBillingText out)|$(carpoolBillingText both)|$(carpoolBillingText max)|$(carpoolBillingText "")" "carpoolBillingText: 三种口径，空按 both"
 _cpSum=$(jq -c '.billing = "both" | .plan = {sizeGB: 1000, warnPercent: 85, interface: ""}
@@ -1130,11 +1201,16 @@ _cpPage=$(carpoolRenderOwnerPage "${_cpS}" "${_cpNorm}" 2026-10-31 "2026-10-31 1
 cp_assert_contains "${_cpPage}" '<title>&lt;b&gt;小车&lt;/b&gt;&amp;&quot;x&quot;</title>' "车主页: 标题 HTML 转义"
 cp_assert_contains "${_cpPage}" 'zed&lt;x&gt;' "车主页: 未纳入拼车的账号名也转义"
 cp_assert_contains "${_cpPage}" '<html lang="zh-CN">' "车主页: 语言跟随服务端"
-cp_assert_contains "${_cpPage}" '本周期自 2026-10-15 · 下次清零 2026-11-15' "车主页: 周期与下次清零日"
-cp_assert_contains "${_cpPage}" '<tr class="disabled"><td>alice</td><td>100 GiB<div class="bar"><i class="hot" style="width:100%"></i></div></td><td>100 GiB</td><td>100%</td><td>2026-12-31</td><td>已停用 · 流量已用尽</td></tr>' "车主页: 停用成员一行"
-cp_assert_contains "${_cpPage}" '<tr class="active"><td>bob-x</td><td>11 B</td><td>不限</td><td>-</td><td>-</td><td>正常</td></tr>' "车主页: 不限额成员一行"
+cp_assert_contains "${_cpPage}" '全局周期自 2026-10-15 · 下次重置 2026-11-15' "车主页: 全局周期与下次重置日"
+cp_assert_contains "${_cpPage}" '<tr class="disabled"><td>alice</td><td>100 GiB<div class="bar"><i class="hot" style="width:100%"></i></div></td><td>100 GiB</td><td>100%</td><td>2026-12-31</td><td>2026-11-15</td><td>已停用 · 流量已用尽</td></tr>' "车主页: 停用成员一行"
+cp_assert_contains "${_cpPage}" '<tr class="active"><td>bob-x</td><td>11 B</td><td>不限</td><td>-</td><td>-</td><td>2026-11-15</td><td>正常</td></tr>' "车主页: 不限额成员一行"
+cp_assert_contains "${_cpPage}" '<th>到期</th><th>下次重置</th><th>状态</th>' "车主页: 表头有下次重置"
+cp_assert_contains "$(carpoolRenderOwnerPage "$(jq -c '.members["bob-x"].resetDay = 3' <<<"${_cpS}")" "${_cpNorm}" 2026-10-31 now '[]' '')" '<td>bob-x</td><td>11 B</td><td>不限</td><td>-</td><td>-</td><td>2026-11-03</td>' \
+    "车主页: 有自己重置日的成员按他的日子"
+cp_assert_contains "$(carpoolRenderOwnerPage "$(carpoolAppendEvents "${_cpS}" '[{"type":"period","name":"bob-x","usage":{"bob-x":1},"machine":null},{"type":"period","usage":{},"machine":1}]' "2026-10-31 12:06")" "${_cpNorm}" 2026-10-31 now '[]' '')" \
+    '<li>2026-10-31 12:06 · 新周期开始，流量已清零</li><li>2026-10-31 12:06 · bob-x 的新周期开始，流量已清零</li>' "车主页: 成员自己的周期事件写出名字，全局的照旧"
 cp_assert_contains "${_cpPage}" '<li>2026-10-31 11:55 · alice 已停用（流量已用尽）</li>' "车主页: 最近事件"
-cp_assert_contains "${_cpPage}" '下次清零 2026-11-15</p><p>整机本周期 - · 成员合计 107.37 GB · 计费口径：只计出站</p><p class="muted">整机、套餐' "车主页: 周期行下面一行整机与成员合计"
+cp_assert_contains "${_cpPage}" '下次重置 2026-11-15</p><p>整机本周期 - · 成员合计 107.37 GB · 计费口径：只计出站</p><p class="muted">整机、套餐' "车主页: 周期行下面一行整机与成员合计"
 cp_assert_contains "${_cpPage}" "1 GiB ≈ 1.074 GB" "车主页: 写明整机按十进制 GB、成员按 GiB"
 _cpPage2=$(carpoolRenderOwnerPage "$(jq -c '.billing = "both" | .plan = {sizeGB: 1000, warnPercent: 85, interface: ""} | .machine = {bootId: "b", ifaces: ["eth0"], last: {}, rx: 100000000000, tx: 150000000000}' <<<"${_cpS}")" "${_cpNorm}" 2026-10-31 now '[]' '')
 cp_assert_contains "${_cpPage2}" '<p>整机本周期 250 GB / 套餐 1000 GB（25%）· 成员合计 214.74 GB · 计费口径：双向（进 + 出）</p>' "车主页: 有套餐与读数时整机一行带百分比"
@@ -1152,6 +1228,11 @@ cp_assert_not_contains "${_cpPage}" '未纳入拼车的账号' "车主页: 没�
 assert_equals "1" "$(grep -c '<p>还没有成员</p>' <<<"$(carpoolRenderOwnerPage "$(cp_state 2026-10-01 '{}')" "${_cpNorm}" 2026-10-31 now)")" "车主页: 没有成员时的提示"
 _cpPage=$(carpoolRenderMemberPage "${_cpS}" "${_cpNorm}" bob-x 2026-10-31 "2026-10-31 12:00")
 cp_assert_contains "${_cpPage}" '<h1>&lt;b&gt;小车&lt;/b&gt;&amp;&quot;x&quot; · bob-x</h1>' "成员页: 标题是标签加本人名"
+cp_assert_contains "${_cpPage}" '本周期自 2026-10-15 · 下次重置 2026-11-15' "成员页: 跟全局的显示全局周期"
+cp_assert_contains "$(carpoolRenderMemberPage "$(jq -c '.members["bob-x"] += {resetDay: 3, period: "2026-10-03"}' <<<"${_cpS}")" "${_cpNorm}" bob-x 2026-10-31 now)" '本周期自 2026-10-03 · 下次重置 2026-11-03' \
+    "成员页: 有自己重置日的显示他自己的周期"
+cp_assert_contains "$(carpoolRenderMemberPage "$(jq -c '.members["bob-x"] += {resetDay: 3, period: ""}' <<<"${_cpS}")" "${_cpNorm}" bob-x 2026-10-31 now)" '本周期自 2026-10-03 · 下次重置 2026-11-03' \
+    "成员页: 刚加、还没判定过（起点是空串）的按今天算"
 cp_assert_contains "${_cpPage}" '<tr><th>已用</th><td>11 B</td></tr><tr><th>配额</th><td>不限</td></tr><tr><th>计费口径</th><td>只计出站</td></tr><tr><th>到期</th><td>-</td></tr><tr><th>状态</th><td>正常</td></tr>' "成员页: 五行，含计费口径"
 cp_assert_not_contains "${_cpPage}" 'alice' "成员页: 看不到别人"
 cp_assert_not_contains "${_cpPage}" "${_cpU2}" "成员页: 不含本人 UUID"
@@ -1199,7 +1280,11 @@ assert_true 'carpoolDiffIsEmpty "{\"added\":[],\"removed\":[],\"protocols\":[],\
 assert_true '! carpoolDiffIsEmpty "{\"added\":[],\"removed\":[],\"protocols\":[],\"uuid\":[],\"quota\":[],\"expire\":[],\"resetDay\":[{\"from\":1,\"to\":20}],\"unmanaged\":[]}"' "carpoolDiffIsEmpty: 只改了 resetDay 也算差异"
 assert_true 'carpoolDiffNeedsConfirm "${_cpD}"' "carpoolDiffNeedsConfirm: 含删除要确认"
 assert_true '! carpoolDiffNeedsConfirm "{\"added\":[\"x\"],\"removed\":[],\"protocols\":[],\"uuid\":[],\"quota\":[],\"expire\":[],\"resetDay\":[],\"unmanaged\":[]}"' "carpoolDiffNeedsConfirm: 只新增不用确认"
-assert_equals $'新增成员 new1\n删除成员 gone\nalice 的协议 [0,7] → [0]\nbob 换 UUID\nalice 的配额 不限 → 1 GiB\nalice 的到期 - → 2026-12-31\n清零日 1 号 → 20 号（立即生效：本周期起始日到今天之间已过新清零日的，用量当即清零；否则不清零，到下一个新清零日再清）\n未纳入拼车的账号（不动）: zed' "$(carpoolDiffText "${_cpD}")" "carpoolDiffText: 八类差异各一行"
+assert_equals $'新增成员 new1\n删除成员 gone\nalice 的协议 [0,7] → [0]\nbob 换 UUID\nalice 的配额 不限 → 1 GiB\nalice 的到期 - → 2026-12-31\n全局重置日 1 号 → 20 号，管整机和没设自己重置日的成员（立即生效：本周期起始日到今天之间已过新重置日的，用量当即清零；否则不清零，到下一个新重置日再清）\n未纳入拼车的账号（不动）: zed' "$(carpoolDiffText "${_cpD}")" "carpoolDiffText: 八类差异各一行"
+_cpDm='{"added":[],"removed":[],"protocols":[],"uuid":[],"quota":[],"expire":[],"resetDay":[],"memberResetDay":[{"name":"bob","from":null,"to":15,"sharedFrom":1,"sharedTo":1},{"name":"alice","from":31,"to":null,"sharedFrom":1,"sharedTo":1}],"unmanaged":[]}'
+assert_true '! carpoolDiffIsEmpty "${_cpDm}"' "carpoolDiffIsEmpty: 只改了成员的重置日也算差异"
+assert_equals $'bob 的重置日 跟全局（1 号） → 15 号（立即生效：他本周期起始日到今天之间已过新重置日的，用量当即清零；否则不清零，到下一个新重置日再清）\nalice 的重置日 31 号 → 跟全局（1 号）（立即生效：他本周期起始日到今天之间已过新重置日的，用量当即清零；否则不清零，到下一个新重置日再清）' \
+    "$(carpoolDiffText "${_cpDm}")" "carpoolDiffText: 成员重置日写出前后，跟全局的写明全局是几号"
 
 # --- Telegram：配置解析、tick 级通知去重、文案 ---
 _cpTg="${_cpDir}/telegram.conf"
