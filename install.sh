@@ -4230,12 +4230,6 @@ updateXray() {
             [[ -f "${xrayBakBin}" ]] || exit 1
             mv -f "${xrayBakBin}" "${XRAY_BIN}"
             echoContent red " ---> $(t UPDATE_CORE_FAIL_RESTORED)"
-            # 刚崩过的服务先清状态：systemd 连崩几次就拒绝再起，OpenRC 停在 crashed、start 只说已经起了
-            if [[ -f /etc/systemd/system/xray.service ]]; then
-                systemctl reset-failed xray.service >/dev/null 2>&1
-            elif [[ -f /etc/init.d/xray ]]; then
-                rc-service xray zap >/dev/null 2>&1
-            fi
             handleXray start
             return 1
         fi
@@ -4447,6 +4441,9 @@ handleSingBox() {
                     sleep 0.5
                     ((waitCount++))
                 done
+            else
+                # 进程退出过的服务停在 crashed，不先清掉 start 只说已经起了
+                rc-service sing-box zap >/dev/null 2>&1
             fi
             rc-service sing-box start || startResult=$?
         elif [[ "$1" == "stop" ]] && singBoxDaemonRunning; then
@@ -4867,9 +4864,11 @@ handleXray() {
         carpoolCollectBeforeStop
     fi
 
+    # 进程不在时先清服务状态再起：systemd 连崩几次就拒绝再起，OpenRC 停在 crashed、start 只说已经起了
     if [[ -n $(find /bin /usr/bin -name "systemctl") ]] && [[ -n $(find /etc/systemd/system/ -name "xray.service") ]]; then
         if ! xrayDaemonRunning && [[ "$1" == "start" ]]; then
             started=1
+            systemctl reset-failed xray.service >/dev/null 2>&1
             systemctl start xray.service || startResult=$?
         elif xrayDaemonRunning && [[ "$1" == "stop" ]]; then
             systemctl stop xray.service
@@ -4877,6 +4876,7 @@ handleXray() {
     elif [[ -f "/etc/init.d/xray" ]]; then
         if ! xrayDaemonRunning && [[ "$1" == "start" ]]; then
             started=1
+            rc-service xray zap >/dev/null 2>&1
             rc-service xray start || startResult=$?
         elif xrayDaemonRunning && [[ "$1" == "stop" ]]; then
             rc-service xray stop

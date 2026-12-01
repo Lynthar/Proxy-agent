@@ -3675,7 +3675,7 @@ assert_equals "mkdirTools aliasInstall subscribeRebuildAfterUpgrade" \
     "菜单入口：建好目录之后、dry-run 以外跑升级重建"
 # 纯 Xray 机换内核：外层把二进制挪成备份再进内层，内层开头读不到安装态；起内核与补建时 coreKind 要是 1（原文执行，下载、校验、起停与补建是桩）
 UX_ROOT="${MOCK_ROOT}/update-xray.root"
-UX_FN=$(sed -n '/^readInstallType() {/,/^}/p' install.sh; sed -n '/^updateXray() {/,/^}/p' install.sh | sed "s|/etc/|${UX_ROOT}/etc/|g")
+UX_FN=$(sed -n '/^readInstallType() {/,/^}/p;/^updateXray() {/,/^}/p' install.sh)
 rm -rf "${UX_ROOT}" && mkdir -p "${UX_ROOT}/xray/conf"
 echo '{"inbounds":[]}' >"${UX_ROOT}/xray/conf/02_VLESS_TCP_inbounds.json"
 printf '#!/bin/sh\necho "Xray 26.3.27 (Xray, Penetrates Everything.)"\n' >"${UX_ROOT}/xray/xray"
@@ -3697,14 +3697,13 @@ assert_equals "handleXray start coreKind=1|rebuild coreKind=1" "$(grep -E '^(han
     "updateXray：纯 Xray 机换内核后重读安装态，起内核与订阅补建时 coreKind 是 1"
 assert_equals "Xray 26.11.9|absent" "$("${UX_ROOT}/xray/xray")|$([[ -e "${UX_ROOT}/xray/xray.update-bak" ]] && echo present || echo absent)" \
     "updateXray：换上的是新二进制，备份删掉"
-# 新内核起不来：换回备份，先清掉刚崩过的服务状态再起旧的，返回 1、不补建订阅。run_ux_fail INIT [fail] → INIT 是 systemd / openrc，fail 时旧内核也起不来
+# 新内核起不来：换回备份再起旧的（刚崩过的服务状态由 handleXray 清），返回 1、不补建订阅。run_ux_fail [fail] → fail 时旧内核也起不来
 run_ux_fail() {
-    rm -rf "${UX_ROOT}" && mkdir -p "${UX_ROOT}/xray/conf" "${UX_ROOT}/etc/systemd/system" "${UX_ROOT}/etc/init.d"
+    rm -rf "${UX_ROOT}" && mkdir -p "${UX_ROOT}/xray/conf"
     echo '{"inbounds":[]}' >"${UX_ROOT}/xray/conf/02_VLESS_TCP_inbounds.json"
     printf '#!/bin/sh\necho "Xray 26.3.27 (Xray, Penetrates Everything.)"\n' >"${UX_ROOT}/xray/xray"
     chmod +x "${UX_ROOT}/xray/xray"
-    if [[ "$1" == systemd ]]; then : >"${UX_ROOT}/etc/systemd/system/xray.service"; else : >"${UX_ROOT}/etc/init.d/xray"; fi
-    env PROXY_AGENT_DIR="${UX_ROOT}" UX_FN="${UX_FN}" UX_OLD="${2:-}" V2RAY_LANG=zh_CN bash -c '
+    env PROXY_AGENT_DIR="${UX_ROOT}" UX_FN="${UX_FN}" UX_OLD="${1:-}" V2RAY_LANG=zh_CN bash -c '
         source lib/i18n.sh; source lib/constants.sh; source lib/utils.sh; source lib/json-utils.sh
         eval "${UX_FN}"
         resolveXrayVersion() { echo v26.11.9; }
@@ -3718,21 +3717,18 @@ run_ux_fail() {
             log "start $("${XRAY_BIN}" | cut -d" " -f2)"
             [[ "$("${XRAY_BIN}")" == *26.3.27* && "${UX_OLD}" != fail ]] || exit 1
         }
-        systemctl() { log "systemctl $*"; }; rc-service() { log "rc-service $*"; }
         subscribeRebuildAfterUpgrade() { log rebuild; }
         echoContent() { log "$2"; }
         xrayCoreCPUVendor=Xray-linux-64 release=debian
         readInstallType
         updateXray <<<y; log "rc=$?"' >/dev/null 2>&1
-    grep -E '^(handleXray|start|systemctl|rc-service|rebuild|rc=)| ---> 更新失败' "${UX_ROOT}/calls" | paste -sd'|' -
+    grep -E '^(handleXray|start|rebuild|rc=)| ---> 更新失败' "${UX_ROOT}/calls" | paste -sd'|' -
     echo "|$("${UX_ROOT}/xray/xray" | cut -d' ' -f2)|$([[ -e "${UX_ROOT}/xray/xray.update-bak" ]] && echo bak || echo nobak)"
 }
-assert_equals "handleXray stop|start 26.11.9| ---> 更新失败，已恢复更新前的二进制|systemctl reset-failed xray.service|start 26.3.27|rc=1 |26.3.27|nobak" \
-    "$(run_ux_fail systemd | paste -sd' ' -)" "updateXray（新内核起不来，systemd）：换回原来的二进制，清掉失败状态再起，返回 1、不补建订阅"
-assert_equals "handleXray stop|start 26.11.9| ---> 更新失败，已恢复更新前的二进制|rc-service xray zap|start 26.3.27|rc=1 |26.3.27|nobak" \
-    "$(run_ux_fail openrc | paste -sd' ' -)" "updateXray（新内核起不来，OpenRC）：换回原来的二进制，把 crashed 状态清掉再起"
-assert_equals "handleXray stop|start 26.11.9| ---> 更新失败，已恢复更新前的二进制|systemctl reset-failed xray.service|start 26.3.27 |26.3.27|nobak" \
-    "$(run_ux_fail systemd fail | paste -sd' ' -)" "updateXray（换回去的旧内核也起不来）：照常退出，盘上留的是旧二进制"
+assert_equals "handleXray stop|start 26.11.9| ---> 更新失败，已恢复更新前的二进制|start 26.3.27|rc=1 |26.3.27|nobak" \
+    "$(run_ux_fail | paste -sd' ' -)" "updateXray（新内核起不来）：换回原来的二进制再起，返回 1、不补建订阅"
+assert_equals "handleXray stop|start 26.11.9| ---> 更新失败，已恢复更新前的二进制|start 26.3.27 |26.3.27|nobak" \
+    "$(run_ux_fail fail | paste -sd' ' -)" "updateXray（换回去的旧内核也起不来）：照常退出，盘上留的是旧二进制"
 rm -rf "${UX_ROOT}"
 
 # --- 用量头：成员的用量写进 subscribe.conf include 的 map；用量变化每小时至多重载一次，成员、配额、到期变了立刻生效 ---
@@ -3923,6 +3919,43 @@ assert_equals "merge rc=1|up" "$(run_hs yes 1 | paste -sd'|' -)" "handleSingBox 
 assert_equals "merge start rc=0|up" "$(run_hs "" 0 | paste -sd'|' -)" "handleSingBox start（没在跑）：合并后启动"
 assert_equals "merge rc=1|down" "$(run_hs "" 1 | paste -sd'|' -)" "handleSingBox start（没在跑、合并失败）：不启动，退出 1"
 rm -rf "${HS_DIR}"
+
+# 内核崩过之后再起：服务管理器还记着那次崩溃（OpenRC 停在 crashed，start 只说已经起了；systemd 连崩撞上启动上限，start 被拒）。
+# 原文执行，两种服务管理器按这个行为桩掉。run_crashed CORE INIT → CORE 是 xray / singbox，INIT 是 openrc / systemd，打印 rc 与进程起没起来
+CRASHED_FNS=$(sed -n '/^handleXray() {/,/^}/p;/^handleSingBox() {/,/^}/p' install.sh)
+CRASHED_DIR="${MOCK_ROOT}/crashed"
+run_crashed() {
+    rm -rf "${CRASHED_DIR}" && mkdir -p "${CRASHED_DIR}/systemd" "${CRASHED_DIR}/init.d"
+    if [[ "$2" == systemd ]]; then
+        : >"${CRASHED_DIR}/systemd/xray.service"; : >"${CRASHED_DIR}/systemd/sing-box.service"; echo limit >"${CRASHED_DIR}/svc"
+    else
+        : >"${CRASHED_DIR}/init.d/xray"; : >"${CRASHED_DIR}/init.d/sing-box"; echo crashed >"${CRASHED_DIR}/svc"
+    fi
+    env CRASHED_FNS="${CRASHED_FNS}" CRASHED_DIR="${CRASHED_DIR}" CRASHED_INIT="$2" CRASHED_CORE="$1" bash -c '
+        eval "$(sed -e "s|/etc/systemd/system/|${CRASHED_DIR}/systemd/|g" -e "s|/etc/init.d/|${CRASHED_DIR}/init.d/|g" <<<"${CRASHED_FNS}")"
+        for f in ownCoreBinary labelCoreBinary removeLegacyAllowInsecure ensureXrayLogPaths ensureRealityMinClientVer ensureXrayHandshakePolicy \
+            ensureXrayDirectStrategy ensureXrayDirectFinalRules ensureXrayTrustedXff ensureCorePortTargets ensureCarpoolXray migrateChainEntryState \
+            legacyRoutingClear writeXrayRouting singBoxMergeConfig ensureAlpineProcps markCoreStarted echoContent journalctl sleep; do eval "$f() { :; }"; done
+        find() { [[ "${CRASHED_INIT}" == systemd ]] && echo found; }
+        xrayDaemonRunning() { [[ -e "${CRASHED_DIR}/up" ]]; }
+        singBoxDaemonRunning() { [[ -e "${CRASHED_DIR}/up" ]]; }
+        svcStart() {
+            case "$(cat "${CRASHED_DIR}/svc")" in
+                crashed) echo "already started" ;;
+                limit) return 1 ;;
+                *) echo started >"${CRASHED_DIR}/svc"; : >"${CRASHED_DIR}/up" ;;
+            esac
+        }
+        rc-service() { case "$2" in start) svcStart ;; zap) echo stopped >"${CRASHED_DIR}/svc" ;; esac; }
+        systemctl() { case "$1" in start) svcStart ;; reset-failed) echo stopped >"${CRASHED_DIR}/svc" ;; esac; }
+        if [[ "${CRASHED_CORE}" == xray ]]; then (handleXray start); else (handleSingBox start); fi >/dev/null 2>&1
+        echo "rc=$?"'
+    [[ -e "${CRASHED_DIR}/up" ]] && echo up || echo down
+}
+assert_equals "rc=0 up" "$(run_crashed xray openrc | paste -sd' ' -)" "handleXray start（OpenRC 上崩过、停在 crashed）：照样把 Xray 起来"
+assert_equals "rc=0 up" "$(run_crashed xray systemd | paste -sd' ' -)" "handleXray start（systemd 上连崩撞了启动上限）：照样把 Xray 起来"
+assert_equals "rc=0 up" "$(run_crashed singbox openrc | paste -sd' ' -)" "handleSingBox start（OpenRC 上崩过、停在 crashed）：照样把 sing-box 起来"
+rm -rf "${CRASHED_DIR}"
 
 # ============================================================================
 # reloadCore：Xray 内核上旁挂的 sing-box 片段里有入站就跟着重启，一个不剩就停掉

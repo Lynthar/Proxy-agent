@@ -481,6 +481,38 @@ if ip addr add "${selfAddr}/32" dev lo 2>/dev/null; then
 fi
 
 # ============================================================================
+# 内核崩过之后服务管理器不再拉它（OpenRC 停在 crashed，systemd 连崩撞上启动上限），菜单「打开」照样起得来；systemd 上的 sing-box 隔 10 秒才重拉、撞不上，不跑
+# ============================================================================
+
+if [[ "${SERVICE_MANAGER}" == openrc || "${E2E_CORE}" == xray ]]; then
+    echo ""
+    echo -e "${YELLOW}=== 内核崩过之后经菜单打开 ===${NC}"
+    # SIGKILL 像被 OOM 杀掉；systemd 每次都立刻重拉，就连着杀到它不再拉为止
+    for crashRound in 1 2 3 4 5 6 7 8 9 10; do
+        pkill -9 -f "${CORE_BIN} run"
+        sleep 0.3
+        [[ "${SERVICE_MANAGER}" == systemd && "$(systemctl is-active "${CORE_SERVICE}")" != failed ]] || break
+    done
+    if [[ "${SERVICE_MANAGER}" == systemd ]]; then
+        # Result 留的是最后一次失败的原因（signal），撞上限只在日志里
+        assert_equals "failed|yes" "$(systemctl is-active "${CORE_SERVICE}")|$(journalctl -u "${CORE_SERVICE}" --no-pager -o cat 2>/dev/null | grep 'Start request repeated too quickly' >/dev/null && echo yes || echo no)" \
+            "对照：连崩 ${crashRound} 次后 systemd 撞上启动上限、不再拉起"
+    else
+        assert_contains "$(rc-service "${CORE_SERVICE}" status 2>&1)" "crashed" "对照：崩过之后 OpenRC 停在 crashed"
+    fi
+    if [[ "${E2E_CORE}" == "xray" ]]; then
+        openOut=$(printf '16\n1\n5\n' | V2RAY_LANG=en pasly 2>&1)
+    else
+        openOut=$(printf '16\n2\n3\n' | V2RAY_LANG=en pasly 2>&1)
+    fi
+    openRc=$?
+    [[ ${openRc} -ne 0 ]] && sed 's/\x1b\[[0-9;]*m//g' <<<"${openOut}" | tail -n 15
+    assert_equals "0" "${openRc}" "崩过之后经菜单打开 ${CORE_SERVICE}：退出码 0"
+    assert_not_empty "$(pgrep -f "${CORE_BIN} run" || true)" "崩过之后经菜单打开：${CORE_SERVICE} 进程在跑"
+    assert_equals "204" "$(realityProbe)" "崩过之后经菜单打开：客户端经服务端访问外网返回 204"
+fi
+
+# ============================================================================
 # 重入：pasly 认得出已装状态，doctor 全绿
 # ============================================================================
 
