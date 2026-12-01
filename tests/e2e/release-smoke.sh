@@ -108,6 +108,8 @@ tree)
     addr=$(ip -o -4 addr show scope global | awk '{ sub(/\/.*/, "", $4); print $4; exit }')
     assert_not_empty "${addr}" "容器网卡有全局地址（${addr}）"
     assert_equals "false" "$(localBlockHas "${addr}")" "起点 ${OLD_TAG} 的本机封锁名单里没有网卡地址"
+    policy="${INSTALL_ROOT}/xray/conf/12_policy.json"
+    assert_equals "true" "$(jq '.policy.levels."0".handshake | . >= 1 and . <= 4' "${policy}" 2>/dev/null)" "起点 ${OLD_TAG} 的 12_policy.json 带 1–4 秒的 handshake"
     # 自更新换的就是这几样，内核与配置不动、不重启
     cp -f /src/install.sh "${INSTALL_ROOT}/install.sh" && chmod 700 "${INSTALL_ROOT}/install.sh" &&
         cp -f /src/lib/*.sh "${INSTALL_ROOT}/lib/" && cp -f /src/shell/lang/*.sh "${INSTALL_ROOT}/shell/lang/" &&
@@ -123,6 +125,7 @@ tree)
     printf 'y\n' | script -qec 'V2RAY_LANG=en pasly' /dev/null >>"${LOG}" 2>&1
     assert_equals "${newVer}" "$(cat "${INSTALL_ROOT}/xray/started_version" 2>/dev/null)" "终端上答 y：Xray 由本版脚本重启，记下 ${newVer}"
     assert_equals "true" "$(localBlockHas "${addr}")" "重启后本机封锁名单里有网卡地址"
+    assert_equals "false" "$(jq '.policy.levels."0" | has("handshake")' "${policy}" 2>/dev/null)" "重启前的修正删掉了 handshake，回到 Xray 默认的 60 秒"
     assert_equals "active" "$(systemctl is-active xray 2>/dev/null)" "重启后 Xray 在跑"
     assert_equals "0" "$(V2RAY_LANG=en pasly </dev/null 2>&1 | grep -c 'started by an older version')" "再打开菜单不再提示"
     ;;

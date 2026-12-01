@@ -621,6 +621,104 @@ assert_equals '[{"action":"block","port":"25"}]' \
 assert_equals "" "$(run_df none ensureXrayDirectFinalRules)" "直连出站：文件不在时不新建（WARP / IPv6 全局删掉过它）"
 assert_equals "${_dfAllow}" "$(run_df none 'addXrayOutbound z_direct_outbound')" "直连出站：新写的就带着"
 assert_contains "$(sed -n '/^handleXray() {/,/^}/p' install.sh)" "ensureXrayDirectFinalRules" "handleXray start 前挂了 finalRules 补齐（存量机器靠它补上）"
+# 脚本以前随机写的 1–4 秒 handshake 删掉、回到 Xray 默认 60 秒；手改的值、别的字段不动（原文执行）
+HP_ROOT="${MOCK_ROOT}/handshake-policy.root"
+HP_FN=$(sed -n '/^ensureXrayHandshakePolicy() {/,/^}/p' install.sh)
+assert_contains "${HP_FN}" "ensureXrayHandshakePolicy() {" "抽到握手超时修正的函数原文"
+# run_hp JSON|none → 先写 12_policy.json（none 不建），跑一次，打印 rc 与 levels."0"（文件不在打印 absent）
+run_hp() {
+    rm -rf "${HP_ROOT}" && mkdir -p "${HP_ROOT}/xray/conf"
+    [[ "$1" == none ]] || printf '%s\n' "$1" >"${HP_ROOT}/xray/conf/12_policy.json"
+    env PROXY_AGENT_DIR="${HP_ROOT}" HP_FN="${HP_FN}" bash -c '
+        source lib/constants.sh; source lib/utils.sh; source lib/json-utils.sh
+        t() { printf "%s" "$1"; }
+        eval "${HP_FN}"
+        ensureXrayHandshakePolicy >/dev/null; echo "rc=$?"
+        if [[ -f "${XRAY_CONF_DIR}/12_policy.json" ]]; then jq -Sc ".policy.levels.\"0\"" "${XRAY_CONF_DIR}/12_policy.json"; else echo absent; fi'
+}
+for _hs in 1 3 4; do
+    assert_equals $'rc=0\n{"connIdle":280,"statsUserDownlink":true,"statsUserUplink":true}' \
+        "$(run_hp '{"policy":{"levels":{"0":{"handshake":'"${_hs}"',"connIdle":280,"statsUserUplink":true,"statsUserDownlink":true}}}}')" \
+        "握手超时：脚本写的 ${_hs} 秒删掉，connIdle 与拼车的统计开关原样"
+done
+assert_equals $'rc=0\n{"connIdle":280,"handshake":30}' "$(run_hp '{"policy":{"levels":{"0":{"handshake":30,"connIdle":280}}}}')" \
+    "握手超时：1–4 之外的值当作手改的，不动"
+run_hp '{"policy":{"levels":{"0":{"connIdle":280}}}}' >/dev/null
+assert_equals "" "$(ls "${HP_ROOT}/xray/conf" | grep -v '^12_policy.json$')" "握手超时：没有 handshake 时不改写、不留备份与临时文件"
+assert_equals $'rc=0\nabsent' "$(run_hp none)" "握手超时：12_policy.json 不在时不新建"
+assert_contains "$(sed -n '/^handleXray() {/,/^}/p' install.sh)" "ensureXrayHandshakePolicy" "handleXray start 前挂了握手超时修正（存量机器靠它改掉）"
+_hsNew=$(sed -n '/12_policy.json" \]\]; then/,/^EOF/p' install.sh)
+assert_contains "${_hsNew}" '"connIdle"' "抽到新装写 12_policy.json 的那段"
+assert_equals "0" "$(grep -c handshake <<<"${_hsNew}")" "新装写的 12_policy.json 不带 handshake"
+
+# --- 菜单 18：用内核自带的模块开 BBR、TCP 缓冲区优化（sysctl 是桩，/etc 换到临时目录，原文执行）---
+BB_ROOT="${MOCK_ROOT}/bbr.root"
+BB_FN=$(sed -n '/^enableBBR() {/,/^}/p;/^bbrInstallHint() {/,/^}/p;/^optimizeTCPBuffers() {/,/^}/p' install.sh \
+    | sed "s#/etc/sysctl.d#${BB_ROOT}/sysctl.d#g; s#/etc/sysctl.conf#${BB_ROOT}/sysctl.conf#g")
+assert_equals "3" "$(grep -cE '^(enableBBR|bbrInstallHint|optimizeTCPBuffers)\(\) \{$' <<<"${BB_FN}")" "菜单 18：抽到三个函数原文"
+# run_bb CC QDISC AVAIL CALL... → 当前拥塞控制与默认队列是 CC / QDISC，内核只认 AVAIL 里的拥塞控制；跑 CALL，
+# 打印输出、rc、之后的 CC|QDISC、sysctl.d 里的文件名。BB_MEM 是 free -m 报的内存（MB）
+run_bb() {
+    rm -rf "${BB_ROOT}" && mkdir -p "${BB_ROOT}/sysctl.d" "${BB_ROOT}/state"
+    printf '%s' "$1" >"${BB_ROOT}/state/net.ipv4.tcp_congestion_control"
+    printf '%s' "$2" >"${BB_ROOT}/state/net.core.default_qdisc"
+    [[ -n "${BB_OTHER:-}" ]] && printf '%s\n' "${BB_OTHER}" >"${BB_ROOT}/sysctl.d/99-sysctl.conf"
+    env BB_ROOT="${BB_ROOT}" BB_FN="${BB_FN}" BB_AVAIL="$3" BB_MEM="${BB_MEM:-1500}" bash -c '
+        source lib/constants.sh; source lib/utils.sh
+        t() { printf "%s" "$1"; [[ $# -gt 1 ]] && printf " %s" "${@:2}"; return 0; }
+        free() { printf "Mem: %s 0 0\n" "${BB_MEM}"; }
+        sysctl() {
+            local k v line rc=0
+            case "$1" in
+                -n) [[ -f "${BB_ROOT}/state/$2" ]] && cat "${BB_ROOT}/state/$2" && echo ;;
+                -w) k=${2%%=*}; v=${2#*=}; printf "%s" "${v}" >"${BB_ROOT}/state/${k}" ;;
+                -p) while IFS= read -r line; do
+                        [[ "${line}" =~ ^([a-z0-9_.]+)\ =\ (.*)$ ]] || continue
+                        k=${BASH_REMATCH[1]}; v=${BASH_REMATCH[2]}
+                        if [[ "${k}" == net.ipv4.tcp_congestion_control && " ${BB_AVAIL} " != *" ${v} "* ]]; then rc=255; continue; fi
+                        printf "%s" "${v}" >"${BB_ROOT}/state/${k}"
+                    done <"$2"; return "${rc}" ;;
+            esac
+        }
+        eval "${BB_FN}"
+        shift 3; "$@"; echo "rc=$?"
+        echo "$(cat "${BB_ROOT}/state/net.ipv4.tcp_congestion_control")|$(cat "${BB_ROOT}/state/net.core.default_qdisc")"
+        ls "${BB_ROOT}/sysctl.d" | paste -sd, -' _ "$@" 2>&1
+}
+_bb=$(run_bb cubic fq_codel "reno cubic bbr" enableBBR)
+assert_contains "${_bb}" "BBR_ENABLED ${BB_ROOT}/sysctl.d/99-proxy-agent-bbr.conf" "开 BBR：报已开启、文件在哪"
+assert_contains "${_bb}" "BBR_FQ_LATER" "开 BBR：说明 fq 要重启后才用到已有网卡"
+assert_contains "${_bb}" $'rc=0\nbbr|fq\n99-proxy-agent-bbr.conf' "开 BBR：立即生效，只多一个自己的文件"
+assert_equals $'net.core.default_qdisc = fq\nnet.ipv4.tcp_congestion_control = bbr' "$(cat "${BB_ROOT}/sysctl.d/99-proxy-agent-bbr.conf")" "开 BBR：文件里只有这两项"
+_bb=$(run_bb bbr fq "reno cubic bbr" enableBBR)
+assert_contains "${_bb}" "BBR_ALREADY_ON" "开 BBR：已经是 bbr + fq 就说开着"
+assert_equals $'rc=0\nbbr|fq' "$(tail -n 2 <<<"${_bb}")" "开 BBR：已经开着时不写文件，返回 0"
+assert_equals "" "$(ls "${BB_ROOT}/sysctl.d")" "开 BBR：已经开着时 sysctl.d 里没有新文件"
+# 容器不在初始网络命名空间：读不到 default_qdisc（桩里是空串），只写拥塞控制，sysctl -p 不会因为它失败
+_bb=$(run_bb cubic "" "reno cubic bbr" enableBBR)
+assert_equals $'rc=0\nbbr|' "$(grep -A1 '^rc=' <<<"${_bb}")" "开 BBR（读不到默认队列）：照样开成"
+assert_equals "net.ipv4.tcp_congestion_control = bbr|0" \
+    "$(cat "${BB_ROOT}/sysctl.d/99-proxy-agent-bbr.conf")|$(grep -c BBR_FQ_LATER <<<"${_bb}")" "开 BBR（读不到默认队列）：只写拥塞控制，不提 fq"
+assert_contains "$(run_bb bbr "" "cubic bbr" enableBBR)" "BBR_ALREADY_ON" "开 BBR（读不到默认队列）：已经是 bbr 就说开着"
+_bb=$(run_bb cubic fq_codel "reno cubic" enableBBR)
+assert_contains "${_bb}" "BBR_ENABLE_FAILED" "开 BBR：内核不认 bbr（容器、没有模块）时报开不了"
+assert_equals $'rc=1\ncubic|fq_codel' "$(tail -n 2 <<<"${_bb}")" "开 BBR：失败时返回 1，已经改掉的默认队列也还原"
+assert_equals "" "$(ls "${BB_ROOT}/sysctl.d")" "开 BBR：失败时删掉自己写的文件"
+_bb=$(BB_OTHER="net.ipv4.tcp_congestion_control = cubic" run_bb cubic fq_codel "reno cubic bbr" enableBBR)
+assert_contains "${_bb}" "BBR_OTHER_FILES ${BB_ROOT}/sysctl.d/99-sysctl.conf" "开 BBR：别的文件也设了拥塞控制就列出来（开机时可能盖掉）"
+_bb=$(run_bb cubic fq_codel "reno cubic bbr" enableBBR)
+assert_equals "0" "$(grep -c BBR_OTHER_FILES <<<"${_bb}")" "开 BBR：只有自己的文件时不提示"
+assert_contains "$(run_bb cubic fq_codel "cubic bbr" bbrInstallHint)" "BBR_INSTALL_HINT cubic" "装完提示：拥塞控制不是 bbr 时提示去菜单 18"
+assert_equals "0" "$(run_bb bbr fq "cubic bbr" bbrInstallHint | grep -c BBR_INSTALL_HINT)" "装完提示：已经是 bbr 不提示"
+assert_contains "$(sed -n '/^checkGFWStatue() {/,/^}/p' install.sh)" "bbrInstallHint" "装完验证服务启动之后挂了 BBR 提示"
+assert_equals "0" "$(grep -cE 'ylx2016|tcpx' install.sh)" "菜单 18 不再下载执行第三方的 tcpx.sh"
+for _mem in 400 800 1500 4000; do
+    BB_MEM=${_mem} run_bb bbr fq "cubic bbr" optimizeTCPBuffers >/dev/null
+    _conf=$(cat "${BB_ROOT}/sysctl.d/99-proxy-agent-tcp.conf")
+    assert_equals "131072|16384|0" \
+        "$(awk '/^net.ipv4.tcp_rmem/{print $4}' <<<"${_conf}")|$(awk '/^net.ipv4.tcp_notsent_lowat/{print $3}' <<<"${_conf}")|$(grep -cE '^(fs.file-max|vm.swappiness|net.ipv4.tcp_tw_reuse|net.ipv4.tcp_fastopen)' <<<"${_conf}")" \
+        "缓冲区优化（${_mem} MB）：初始接收缓冲不低于内核默认，补 notsent_lowat，不写 file-max / swappiness / tw_reuse / fastopen"
+done
 # 只有 15 采信 XFF，而且要 nginx 给它发的是 $remote_addr；1 / 3 经回落进来，XFF 只会是客户端写的，脚本写过的信任删掉（原文执行）
 XF_FN=$(sed -n '/^ensureXhttpNginxXff() {/,/^}/p;/^ensureXrayTrustedXff() {/,/^}/p' install.sh)
 assert_equals "2" "$(grep -cE '^(ensureXhttpNginxXff|ensureXrayTrustedXff)\(\) \{$' <<<"${XF_FN}")" "XFF：抽到两个函数原文"
@@ -6661,6 +6759,9 @@ assert_equals "2" "$(grep -A3 'reality-opts:' "${DB_SUB}/clashMeta/rea" | grep -
     "Clash 订阅：Xray 的 Reality Vision 与 XHTTP 都开 support-x25519mlkem768"
 assert_equals "2" "$(grep -c '^vless://.*security=reality.*&support-x25519mlkem768=true#' "${DB_SUB}/default/rea")" \
     "分享链接：Reality Vision 与 XHTTP 都带 support-x25519mlkem768（mihomo 吃通用订阅、手动导链接时靠它，不带就连不上新版 Xray）"
+# mihomo 的 XHTTP 不写 reuse-settings 就每条代理连接都重新握手；它得缩进在 xhttp-opts 里，Vision 节点不带
+assert_equals "1|1" "$(grep -A3 '^    xhttp-opts:' "${DB_SUB}/clashMeta/rea" | grep -c '^      reuse-settings:$')|$(grep -c 'reuse-settings' "${DB_SUB}/clashMeta/rea")" \
+    "Clash 订阅：Reality XHTTP 在 xhttp-opts 里带连接复用，Reality Vision 不带"
 db_reset
 run_db 2 vlessReality 443 rea-x uuid1 >/dev/null 2>&1
 assert_equals "1" "$(grep -A3 'reality-opts:' "${DB_SUB}/clashMeta/rea" | grep -c '^      support-x25519mlkem768: true$')" \
@@ -6671,8 +6772,9 @@ run_db 1 vlessXHTTPTLS 443 xt-x uuid3 cdn.example.net /abcdxhttp >/dev/null 2>&1
 assert_equals "vless://uuid3@cdn.example.net:443?encryption=none&security=tls&type=xhttp&mode=auto&host=example.org&sni=example.org&fp=chrome&alpn=h2&path=/abcdxhttp#xt-x" \
     "$(cat "${DB_SUB}/default/xt")" "XHTTP+TLS：分享链接"
 assert_equals "$(printf '%s\n' '  - name: "xt-x"' '    type: vless' '    server: cdn.example.net' '    port: 443' '    uuid: uuid3' '    udp: true' '    tls: true' \
-    '    network: xhttp' '    client-fingerprint: chrome' '    alpn:' '      - h2' '    servername: example.org' '    xhttp-opts:' '      path: /abcdxhttp' '      host: example.org')" \
-    "$(cat "${DB_SUB}/clashMeta/xt")" "XHTTP+TLS：Clash 节点没有 reality-opts，SNI 和 Host 是本机域名"
+    '    network: xhttp' '    client-fingerprint: chrome' '    alpn:' '      - h2' '    servername: example.org' '    xhttp-opts:' '      path: /abcdxhttp' '      host: example.org' \
+    '      reuse-settings:' '        max-concurrency: "16-32"' '        h-max-request-times: "600-900"' '        h-max-reusable-secs: "1800-3000"')" \
+    "$(cat "${DB_SUB}/clashMeta/xt")" "XHTTP+TLS：Clash 节点没有 reality-opts，SNI 和 Host 是本机域名，带连接复用"
 assert_equals "[]" "$(jq -c . "${DB_SUB}/sing-box/xt")" "XHTTP+TLS：不进 sing-box 订阅"
 # 15 开了加密：链接与 Clash 节点带 encryption 与 Vision 的 flow；没开时照旧是 none、不写 flow
 db_reset

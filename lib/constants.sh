@@ -81,6 +81,9 @@ readonly REALITY_MIN_CLIENT_VER="1.8.0"
 readonly REALITY_LOCAL_DEST_PORT=31305
 # 15（VLESS+XHTTP+TLS）的入站只在回环上听，nginx 的 h2 块按路径 grpc_pass 到这里。与上面同样避开那些段，也避开 sing-box 11 的 31306
 readonly XHTTP_TLS_LOCAL_PORT=31307
+# Clash 订阅里 XHTTP 节点的连接复用：mihomo 不写就不复用，每条代理连接都重新握手；1.19.23 起认，更早的忽略。值取 mihomo 文档的示例，
+# h-max-request-times 要低于 nginx 默认的 keepalive_requests（1000）：15 经 nginx 进来，请求数到了 nginx 就关连接
+readonly CLASH_XHTTP_REUSE_SETTINGS=$'      reuse-settings:\n        max-concurrency: "16-32"\n        h-max-request-times: "600-900"\n        h-max-reusable-secs: "1800-3000"'
 
 # Xray-core 的默认版本。26.9.9 起 REALITY 服务端要求 ClientHello 带 X25519MLKEM768 份额，官方 sing-box 1.14.5 才不再剥掉它
 # （SagerNet/sing-box#4520）：更早的 sing-box 系客户端连 7 / 12 报 reality verification failed。升级菜单装这个版本

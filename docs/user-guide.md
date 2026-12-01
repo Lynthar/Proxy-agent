@@ -215,6 +215,8 @@ UUID 回车随机，用户名例子里填 `owner`。
 
 客户端是按 User-Agent 认的，改过 UA 的可能被认错；导入失败时改用对应格式的地址。Stash 拿到的是给 mihomo 生成的 Clash 配置，没有实测过。
 
+Clash 配置里的 XHTTP 节点带连接复用（`reuse-settings`）：mihomo 不写这一项就每条连接都重新做一次 TCP 和 TLS 握手，多等两个来回。mihomo 1.19.23 起才认它，更早的版本忽略它、照常能连。旧版脚本生成的订阅没有这一项，走 **7 → 4 → 1** 重建一次。
+
 订阅响应带 `Profile-Update-Interval: 12`。Clash Verge Rev、Clash Party、Clash Meta for Android、Hiddify 导入时把自动更新间隔设成 12 小时，其中 Clash Party 与 Hiddify 之后每次更新都会重新采用；FlClash、v2rayN、v2rayNG 和 sing-box 官方客户端不看这个头，按各自的设置更新。Clash 配置里的节点另由 proxy-provider 每小时刷新一次。
 
 ### 确认一切正常
@@ -1100,7 +1102,7 @@ apt-key del <fingerprint>
    ```
 
 2. 用 `top` 看服务器负载。CPU 使用率很高，可能要升级配置。
-3. 启用 BBR：**18 → 1** 运行第三方脚本（ylx2016 的 Linux-NetSpeed）安装 BBR，可以提升 TCP 传输效率。**18 → 2** 按内存优化 TCP 缓冲区，脚本建议先装 BBR。
+3. 启用 BBR：**18 → 1** 用系统内核自带的模块开 BBR，可以提升 TCP 传输效率。**18 → 2** 按内存优化 TCP 缓冲区，建议先开 BBR。
 4. 换协议试试。UDP 协议（Hysteria2、TUIC）通常更快。
 
 ### 常见问题
@@ -1467,11 +1469,11 @@ apt-key del <fingerprint>
 </details>
 
 <details>
-<summary><b>18. 安装 BBR、DD 脚本</b>：网络优化</summary>
+<summary><b>18. BBR 与 TCP 优化</b>：网络优化</summary>
 
-- **1. 安装脚本**：运行第三方脚本（ylx2016 的 Linux-NetSpeed），推荐原版 BBR+FQ
-- **2. TCP 缓冲区优化**：按内存自适应，建议先装 BBR
-- **3. 回退主目录**
+- **1. 开启 BBR**：用内核自带的 BBR 模块，不换内核。写进 `/etc/sysctl.d/99-proxy-agent-bbr.conf`，新连接立即生效，重启后保持；默认队列同时设成 fq，已有网卡要重启后才换上，BBR 不依赖它；容器里读不到默认队列，就只设拥塞控制。开不了（多半是容器）就还原原来的设置；别的 sysctl 文件也设了这两项时会列出来，开机时排在后面的那份生效。安装结束时拥塞控制不是 BBR，脚本会提示一句来这里开，不会自己改
+- **2. TCP 缓冲区优化**：按内存自适应，写进 `/etc/sysctl.d/99-proxy-agent-tcp.conf`，建议先开 BBR
+- **3. 返回主菜单**
 
 </details>
 

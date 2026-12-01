@@ -66,7 +66,7 @@ Description: Multi-Protocol Proxy Script
 -------------------------Version Management-----------------------------
 16.Core Management
 17.Update Script
-18.Install BBR/DD Script
+18.BBR and TCP Tuning
 19.One-click Reality (no domain)
 -------------------------Script Management-----------------------------
 20.Uninstall Script
@@ -178,8 +178,8 @@ This runs as root, edits systemd and firewall rules, and updates itself.
 replaced: the installed script and modules stay as they are.
 
 **It installs a few third-party components for you**: acme.sh through its official
-installer, BBR through a third-party script, and the Xray and sing-box binaries
-from their own GitHub releases. sing-box is the latest stable release; Xray-core is
+installer, and the Xray and sing-box binaries from their own GitHub releases.
+sing-box is the latest stable release; Xray-core is
 pinned to v26.11.9 by default and only moves after a newer release has been tested
 (the core menu can install the latest release explicitly). Its Reality requires an
 X25519MLKEM768 key share, so sing-box based clients need 1.14.5 or newer. Nothing

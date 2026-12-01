@@ -430,7 +430,7 @@ if ! type t &>/dev/null; then
     MSG_MENU_ADD_PORT="添加新端口"
     MSG_MENU_CORE="Core 管理"
     MSG_MENU_UPDATE_SCRIPT="更新脚本"
-    MSG_MENU_BBR="安装 BBR、DD 脚本"
+    MSG_MENU_BBR="BBR 与 TCP 优化"
     MSG_MENU_UNINSTALL="卸载脚本"
     MSG_MENU_TOOL_MGMT="工具管理"
     MSG_MENU_VERSION_MGMT="版本管理"
@@ -4284,6 +4284,7 @@ checkGFWStatue() {
         echoContent red " ---> 服务启动失败，请检查终端是否有日志打印"
         exit 1
     fi
+    bbrInstallHint
 }
 
 # 安装alpine开机启动
@@ -4510,6 +4511,17 @@ ensureRealityMinClientVer() {
             fi
         fi
     done
+}
+
+# 1–4 秒的 handshake 是脚本以前随机写的，删掉回到 Xray 默认 60 秒：0 号的 TLS 握手也算在这个时限里，丢包线路上 1 秒就断；
+# 连上不说话几秒就被掐，探测一下就能和 nginx 的 60 秒区分开。其他值当作手改的，不动
+ensureXrayHandshakePolicy() {
+    local file="${XRAY_CONF_DIR}/12_policy.json"
+    [[ -f "${file}" ]] || return 0
+    jq -e '.policy.levels."0".handshake | type == "number" and . >= 1 and . <= 4' "${file}" >/dev/null 2>&1 || return 0
+    if jsonModifyFile "${file}" 'del(.policy.levels."0".handshake)' false; then
+        echoContent yellow " ---> $(t XRAY_HANDSHAKE_POLICY_RESET)"
+    fi
 }
 
 # hostHasRouteTo IP → 0=内核有到它的路由。UDP connect 不发包，Xray 探测本机网络也是这个做法
@@ -4813,6 +4825,7 @@ handleXray() {
         removeLegacyAllowInsecure
         ensureXrayLogPaths
         ensureRealityMinClientVer
+        ensureXrayHandshakePolicy
         ensureXrayDirectStrategy
         ensureXrayDirectFinalRules
         ensureXrayTrustedXff
@@ -6213,16 +6226,15 @@ initXrayConfig() {
 EOF
     fi
 
+    # 不写 handshake，用 Xray 默认的 60 秒（理由见 ensureXrayHandshakePolicy）
     if [[ ! -f "${XRAY_CONF_DIR}/12_policy.json" ]]; then
-        local handshakeVal connIdleVal
-        handshakeVal=$(randomNum 1 4)
+        local connIdleVal
         connIdleVal=$(randomNum 250 300)
         cat <<EOF >${XRAY_CONF_DIR}/12_policy.json
 {
   "policy": {
       "levels": {
           "0": {
-              "handshake": ${handshakeVal},
               "connIdle": ${connIdleVal}
           }
       }
@@ -7274,6 +7286,7 @@ EOF
     xhttp-opts:
       path: ${path}
       host: ${xrayVLESSRealityXHTTPServerName}
+${CLASH_XHTTP_REUSE_SETTINGS}
 EOF
 
         shareQrCode " ---> 二维码 VLESS(VLESS+reality+XHTTP)" "$(tail -n 1 "${SUBSCRIBE_LOCAL_DIR}/default/${user}")"
@@ -7309,6 +7322,7 @@ EOF
     xhttp-opts:
       path: ${path}
       host: ${currentHost}
+${CLASH_XHTTP_REUSE_SETTINGS}
 EOF
 
         shareQrCode " ---> $(t ACCOUNT_QR_XHTTP_TLS)" "$(tail -n 1 "${SUBSCRIBE_LOCAL_DIR}/default/${user}")"
@@ -10671,22 +10685,61 @@ updateV2RayAgent() {
     exit 0
 }
 
-# 安装BBR
+# bbrInstall → 主菜单 18：开 BBR、TCP 缓冲区优化
 bbrInstall() {
-    echoContent red "\n=============================================================="
-    echoContent green "BBR、DD脚本用的[ylx2016]的成熟作品，地址[https://github.com/ylx2016/Linux-NetSpeed]，请熟知"
-    echoContent yellow "1.安装脚本【推荐原版BBR+FQ】"
-    echoContent yellow "2.TCP 缓冲区优化（内存自适应）"
-    echoContent yellow "3.回退主目录"
-    echoContent red "=============================================================="
-    read -r -p "请选择:" installBBRStatus
+    echoContent skyBlue "\n=============================================================="
+    echoContent yellow "1.$(t BBR_MENU_ENABLE)"
+    echoContent yellow "2.$(t BBR_MENU_BUFFERS)"
+    echoContent yellow "3.$(t SCRIPT_VERSION_BACK)"
+    echoContent skyBlue "=============================================================="
+    read -r -p "$(t PROMPT_SELECT):" installBBRStatus
     if [[ "${installBBRStatus}" == "1" ]]; then
-        wget -O tcpx.sh "https://github.com/ylx2016/Linux-NetSpeed/raw/master/tcpx.sh" && chmod +x tcpx.sh && ./tcpx.sh
+        enableBBR
     elif [[ "${installBBRStatus}" == "2" ]]; then
         optimizeTCPBuffers
     else
         menu
     fi
+}
+
+# enableBBR → 写 sysctl.d 开 BBR + fq 并立即应用；读回不是 bbr 就删掉文件、两项还原成原值，返回 1。
+# 新连接马上用上，内核不用重启；fq 只用于新建的队列，已有网卡重启后才换上，BBR 不依赖它（内核 4.13 起自己控速）。
+# 读不到 default_qdisc（容器不在初始网络命名空间，队列归宿主机管）就只写拥塞控制，不然 sysctl -p 失败、能开的也开不成
+enableBBR() {
+    local file="/etc/sysctl.d/99-proxy-agent-bbr.conf" oldCC oldQdisc others lines
+    oldCC=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)
+    oldQdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null)
+    if [[ "${oldCC}" == "bbr" && "${oldQdisc:-fq}" == "fq" ]]; then
+        echoContent green " ---> $(t BBR_ALREADY_ON)"
+        return 0
+    fi
+    lines=("net.ipv4.tcp_congestion_control = bbr")
+    [[ -n "${oldQdisc}" ]] && lines=("net.core.default_qdisc = fq" "${lines[@]}")
+    if ! printf '%s\n' "${lines[@]}" >"${file}" \
+        || ! sysctl -p "${file}" >/dev/null 2>&1 \
+        || [[ "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)" != "bbr" ]]; then
+        rm -f "${file}"
+        [[ -n "${oldQdisc}" ]] && sysctl -w "net.core.default_qdisc=${oldQdisc}" >/dev/null 2>&1
+        [[ -n "${oldCC}" ]] && sysctl -w "net.ipv4.tcp_congestion_control=${oldCC}" >/dev/null 2>&1
+        echoContent red " ---> $(t BBR_ENABLE_FAILED)"
+        return 1
+    fi
+    echoContent green " ---> $(t BBR_ENABLED "${file}")"
+    [[ -n "${oldQdisc}" ]] && echoContent yellow " ---> $(t BBR_FQ_LATER)"
+    # 开机时 sysctl 按文件名顺序应用，别的文件也写了这两项就可能盖掉这里
+    others=$(grep -lE '^[[:space:]]*net\.(ipv4\.tcp_congestion_control|core\.default_qdisc)[[:space:]]*=' /etc/sysctl.conf /etc/sysctl.d/*.conf 2>/dev/null | grep -vxF "${file}" | paste -sd' ' -)
+    [[ -n "${others}" ]] && echoContent yellow " ---> $(t BBR_OTHER_FILES "${others}")"
+    return 0
+}
+
+# bbrInstallHint → 装完时拥塞控制不是 bbr 就提示一句去菜单 18 开；装机不替用户改整台机器的 TCP 参数
+bbrInstallHint() {
+    local cc
+    cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)
+    if [[ -n "${cc}" && "${cc}" != "bbr" ]]; then
+        echoContent yellow " ---> $(t BBR_INSTALL_HINT "${cc}")"
+    fi
+    return 0
 }
 
 # TCP缓冲区内存自适应优化
@@ -10698,7 +10751,7 @@ optimizeTCPBuffers() {
     currentCC=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)
     if [[ "${currentCC}" != "bbr" ]]; then
         echoContent yellow " ---> 当前拥塞控制算法: ${currentCC}"
-        echoContent yellow " ---> 建议先安装 BBR 再进行缓冲区优化"
+        echoContent yellow " ---> 建议先在本菜单选 1 开 BBR 再进行缓冲区优化"
         read -r -p "是否继续优化? [y/n]:" confirmOptimize
         if ! isYesInput "${confirmOptimize}"; then
             return
@@ -10717,34 +10770,32 @@ optimizeTCPBuffers() {
     echoContent green " ---> 检测到系统内存: ${memMB} MB"
 
     # 根据内存计算缓冲区参数
-    local rmemMax wmemMax tcpRmem tcpWmem somaxconn fileMax netdevMaxBacklog
+    # tcp_rmem 的中间值是新连接的初始接收缓冲，不低于内核 4.20 起的默认 131072，否则起步更慢
+    local rmemMax wmemMax tcpRmem tcpWmem somaxconn netdevMaxBacklog
 
     if [[ ${memMB} -le 512 ]]; then
         echoContent yellow " ---> 小内存模式 (≤512MB)"
         rmemMax=8388608
         wmemMax=8388608
-        tcpRmem="4096 65536 8388608"
+        tcpRmem="4096 131072 8388608"
         tcpWmem="4096 65536 8388608"
         somaxconn=32768
-        fileMax=262144
         netdevMaxBacklog=16384
     elif [[ ${memMB} -le 1024 ]]; then
         echoContent yellow " ---> 标准模式 (512MB-1GB)"
         rmemMax=16777216
         wmemMax=16777216
-        tcpRmem="4096 65536 16777216"
+        tcpRmem="4096 131072 16777216"
         tcpWmem="4096 65536 16777216"
         somaxconn=49152
-        fileMax=524288
         netdevMaxBacklog=32768
     elif [[ ${memMB} -le 2048 ]]; then
         echoContent yellow " ---> 高性能模式 (1GB-2GB)"
         rmemMax=33554432
         wmemMax=33554432
-        tcpRmem="4096 87380 33554432"
+        tcpRmem="4096 131072 33554432"
         tcpWmem="4096 65536 33554432"
         somaxconn=65535
-        fileMax=1048576
         netdevMaxBacklog=32768
     else
         echoContent yellow " ---> 大内存模式 (>2GB)"
@@ -10753,7 +10804,6 @@ optimizeTCPBuffers() {
         tcpRmem="4096 131072 67108864"
         tcpWmem="4096 87380 67108864"
         somaxconn=65535
-        fileMax=2097152
         netdevMaxBacklog=65536
     fi
 
@@ -10781,18 +10831,12 @@ net.core.somaxconn = ${somaxconn}
 net.ipv4.tcp_max_syn_backlog = ${somaxconn}
 net.core.netdev_max_backlog = ${netdevMaxBacklog}
 
-# File Descriptors
-fs.file-max = ${fileMax}
-
 # TCP Optimization
 net.ipv4.tcp_fin_timeout = 15
-net.ipv4.tcp_tw_reuse = 1
-net.ipv4.tcp_fastopen = 3
 net.ipv4.tcp_slow_start_after_idle = 0
 net.ipv4.tcp_mtu_probing = 1
-
-# Memory Management
-vm.swappiness = 10
+# Unsent data kept in the socket send buffer; with BBR this cuts queueing delay
+net.ipv4.tcp_notsent_lowat = 16384
 EOF
 
     # 应用配置
