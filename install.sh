@@ -4158,7 +4158,7 @@ updateGeoSite() {
 }
 
 # 更新Xray
-# 下载/校验全部通过前不停服务、不动旧二进制；失败时从 xray.update-bak 恢复。
+# 下载/校验全部通过前不停服务、不动旧二进制；失败或新内核起不来时从 xray.update-bak 恢复。
 # 调用侧先 mv 旧二进制到 .update-bak（而非 rm），让本分支的失败路径有东西可恢复。
 updateXray() {
     readInstallType
@@ -4220,12 +4220,26 @@ updateXray() {
             echoContent red " ---> $(t UPDATE_CORE_EXTRACT_FAIL_KEEP)"
             return 1
         fi
-        rm -f "${xrayZipFile}" "${xrayDgstFile}" "${xrayBakBin}"
+        rm -f "${xrayZipFile}" "${xrayDgstFile}"
         chmod 755 ${XRAY_BIN}
         # 换内核时开头那次读不到挪走的二进制、coreKind 是空的：起内核时的拼车对账与后面的订阅补建都靠它
         readInstallType
         handleXray stop
-        handleXray start
+        # 新内核起不来（回退或预览版不认现在的配置）就换回备份再起，所以备份留到新内核起来之后才删
+        if ! (handleXray start); then
+            [[ -f "${xrayBakBin}" ]] || exit 1
+            mv -f "${xrayBakBin}" "${XRAY_BIN}"
+            echoContent red " ---> $(t UPDATE_CORE_FAIL_RESTORED)"
+            # 刚崩过的服务先清状态：systemd 连崩几次就拒绝再起，OpenRC 停在 crashed、start 只说已经起了
+            if [[ -f /etc/systemd/system/xray.service ]]; then
+                systemctl reset-failed xray.service >/dev/null 2>&1
+            elif [[ -f /etc/init.d/xray ]]; then
+                rc-service xray zap >/dev/null 2>&1
+            fi
+            handleXray start
+            return 1
+        fi
+        rm -f "${xrayBakBin}"
         # 换内核之后老写法的节点可能被拒，进菜单时没建成的订阅这里再补一次
         subscribeRebuildAfterUpgrade
     else
@@ -6861,6 +6875,7 @@ EOF
         echoContent yellow "\n================== 配置 Hysteria2 ==================\n"
         echoContent skyBlue "\n开始配置Hysteria2协议端口"
         echo
+        local hysteria2OldPort=${hysteria2InboundPort}
         mapfile -t result < <(initSingBoxPort "${hysteria2InboundPort}" 6 "${portKeep}")
         echoContent green "\n ---> Hysteria2端口：${result[-1]}"
         initHysteria2Network
@@ -6886,8 +6901,10 @@ EOF
             echoContent red " ---> $(t HY2_WRITE_FAILED)"
             exit 1
         fi
-    elif [[ -z "${3:-}" ]]; then
-        rm ${SINGBOX_FRAGMENT_DIR}/06_hysteria2_inbounds.json >/dev/null 2>&1
+        hysteria2HoppingFollow "${hysteria2OldPort}" "${result[-1]}"
+    elif [[ -z "${3:-}" && -f "${SINGBOX_FRAGMENT_DIR}/06_hysteria2_inbounds.json" ]]; then
+        removeProtocolPortHopping hysteria2 "${SINGBOX_FRAGMENT_DIR}/06_hysteria2_inbounds.json"
+        rm -f "${SINGBOX_FRAGMENT_DIR}/06_hysteria2_inbounds.json"
     fi
 
     if echo "${selectCustomInstallType}" | grep -q ",4," || [[ "$1" == "all" ]]; then
@@ -12741,8 +12758,9 @@ removeChainProxy() {
 migrateChainEntryState() {
     local old mode name=chain_1 hops entry="" fragment="" state nodeId
     [[ -f "${CHAIN_ENTRY_INFO}" ]] || return 0
-    if [[ -f "${CHAIN_MULTI_INFO}" ]]; then
-        # 上次转到一半（新状态已经写好）：路由重新生成、收掉旧文件
+    # 新状态里有出口是上次转到一半：路由重新生成、收掉旧文件。一个出口都没有的是迁移失败后进向导、没配成留下的空表，
+    # 当它不在、照常转换：不然旧入口连同钉住的账号被一起删掉
+    if [[ -f "${CHAIN_MULTI_INFO}" ]] && ! jq -e '.chains | length == 0' "${CHAIN_MULTI_INFO}" >/dev/null 2>&1; then
         generateMultiChainRouteConfig || return 1
         rm -f "${CHAIN_ENTRY_INFO}" "${SINGBOX_FRAGMENT_DIR}/chain_outbound.json"
         chainEntryMigrated=true
@@ -13875,12 +13893,13 @@ configureMultiChainRules() {
 }
 
 # multiChainRestoreAccounts INFO → 重新配置多链路时带回账号的出口映射：指向还在的链路或直连的留下，其余当场列出、回到跟随默认。
-# 指向不存在的链路或被引用的链路没有 bridge_port 都算非法映射，sing-box 整个合并失败，所以先过滤，端口走 chainAccountAssignPorts
+# 指向不存在的链路、指向解锁 SNI 出口（只能当分流规则的目标）、被引用的链路没有 bridge_port，都算非法映射，sing-box 整个合并失败，
+# 所以先按 chainAccountReadState 的口径过滤，端口走 chainAccountAssignPorts
 multiChainRestoreAccounts() {
     local infoFile=$1 state kept dropped
     [[ -n "${multiChainCarriedAccounts:-}" && "${multiChainCarriedAccounts}" != "{}" ]] || return 0
     state=$(cat "${infoFile}") || return 1
-    kept=$(jq -c --argjson old "${multiChainCarriedAccounts}" '([.chains[].name] + ["direct"]) as $exits
+    kept=$(jq -c --argjson old "${multiChainCarriedAccounts}" '([.chains[]? | select(.source != "sni") | .name] + ["direct"]) as $exits
         | $old | with_entries(select(.value as $v | $exits | index($v)))' <<<"${state}") || return 1
     dropped=$(jq -r --argjson kept "${kept}" '[to_entries[] | select(.key as $k | $kept | has($k) | not) | "\(.key)→\(.value)"] | join(", ")' \
         <<<"${multiChainCarriedAccounts}") || return 1

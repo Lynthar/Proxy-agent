@@ -3673,12 +3673,9 @@ _menuFn=$(sed -n '/^menu() {/,/^}/p' install.sh)
 assert_equals "mkdirTools aliasInstall subscribeRebuildAfterUpgrade" \
     "$(sed -n '/if ! isDryRun; then/,/fi/p' <<<"${_menuFn}" | grep -oE 'mkdirTools|aliasInstall|subscribeRebuildAfterUpgrade' | paste -sd' ' -)" \
     "菜单入口：建好目录之后、dry-run 以外跑升级重建"
-assert_equals "handleXray start|subscribeRebuildAfterUpgrade" \
-    "$(sed -n '/^updateXray() {/,/^}/p' install.sh | grep -oE 'handleXray start|subscribeRebuildAfterUpgrade' | paste -sd'|' -)" \
-    "updateXray：新内核起来后再补一次升级重建"
 # 纯 Xray 机换内核：外层把二进制挪成备份再进内层，内层开头读不到安装态；起内核与补建时 coreKind 要是 1（原文执行，下载、校验、起停与补建是桩）
-UX_FN=$(sed -n '/^readInstallType() {/,/^}/p;/^updateXray() {/,/^}/p' install.sh)
 UX_ROOT="${MOCK_ROOT}/update-xray.root"
+UX_FN=$(sed -n '/^readInstallType() {/,/^}/p' install.sh; sed -n '/^updateXray() {/,/^}/p' install.sh | sed "s|/etc/|${UX_ROOT}/etc/|g")
 rm -rf "${UX_ROOT}" && mkdir -p "${UX_ROOT}/xray/conf"
 echo '{"inbounds":[]}' >"${UX_ROOT}/xray/conf/02_VLESS_TCP_inbounds.json"
 printf '#!/bin/sh\necho "Xray 26.3.27 (Xray, Penetrates Everything.)"\n' >"${UX_ROOT}/xray/xray"
@@ -3700,6 +3697,42 @@ assert_equals "handleXray start coreKind=1|rebuild coreKind=1" "$(grep -E '^(han
     "updateXray：纯 Xray 机换内核后重读安装态，起内核与订阅补建时 coreKind 是 1"
 assert_equals "Xray 26.11.9|absent" "$("${UX_ROOT}/xray/xray")|$([[ -e "${UX_ROOT}/xray/xray.update-bak" ]] && echo present || echo absent)" \
     "updateXray：换上的是新二进制，备份删掉"
+# 新内核起不来：换回备份，先清掉刚崩过的服务状态再起旧的，返回 1、不补建订阅。run_ux_fail INIT [fail] → INIT 是 systemd / openrc，fail 时旧内核也起不来
+run_ux_fail() {
+    rm -rf "${UX_ROOT}" && mkdir -p "${UX_ROOT}/xray/conf" "${UX_ROOT}/etc/systemd/system" "${UX_ROOT}/etc/init.d"
+    echo '{"inbounds":[]}' >"${UX_ROOT}/xray/conf/02_VLESS_TCP_inbounds.json"
+    printf '#!/bin/sh\necho "Xray 26.3.27 (Xray, Penetrates Everything.)"\n' >"${UX_ROOT}/xray/xray"
+    chmod +x "${UX_ROOT}/xray/xray"
+    if [[ "$1" == systemd ]]; then : >"${UX_ROOT}/etc/systemd/system/xray.service"; else : >"${UX_ROOT}/etc/init.d/xray"; fi
+    env PROXY_AGENT_DIR="${UX_ROOT}" UX_FN="${UX_FN}" UX_OLD="${2:-}" V2RAY_LANG=zh_CN bash -c '
+        source lib/i18n.sh; source lib/constants.sh; source lib/utils.sh; source lib/json-utils.sh
+        eval "${UX_FN}"
+        resolveXrayVersion() { echo v26.11.9; }
+        wget() { local a; for a in "$@"; do [[ "${a}" != https://* ]] || echo x >"${XRAY_DIR}/${a##*/}"; done; }
+        extractXrayHash() { echo deadbeef; }
+        verifySHA256() { return 0; }
+        unzip() { printf "#!/bin/sh\necho Xray 26.11.9\n" >"${XRAY_BIN}"; }
+        log() { echo "$*" >>"${PROXY_AGENT_DIR}/calls"; }
+        handleXray() {
+            [[ "$1" == start ]] || { log "handleXray $1"; return 0; }
+            log "start $("${XRAY_BIN}" | cut -d" " -f2)"
+            [[ "$("${XRAY_BIN}")" == *26.3.27* && "${UX_OLD}" != fail ]] || exit 1
+        }
+        systemctl() { log "systemctl $*"; }; rc-service() { log "rc-service $*"; }
+        subscribeRebuildAfterUpgrade() { log rebuild; }
+        echoContent() { log "$2"; }
+        xrayCoreCPUVendor=Xray-linux-64 release=debian
+        readInstallType
+        updateXray <<<y; log "rc=$?"' >/dev/null 2>&1
+    grep -E '^(handleXray|start|systemctl|rc-service|rebuild|rc=)| ---> 更新失败' "${UX_ROOT}/calls" | paste -sd'|' -
+    echo "|$("${UX_ROOT}/xray/xray" | cut -d' ' -f2)|$([[ -e "${UX_ROOT}/xray/xray.update-bak" ]] && echo bak || echo nobak)"
+}
+assert_equals "handleXray stop|start 26.11.9| ---> 更新失败，已恢复更新前的二进制|systemctl reset-failed xray.service|start 26.3.27|rc=1 |26.3.27|nobak" \
+    "$(run_ux_fail systemd | paste -sd' ' -)" "updateXray（新内核起不来，systemd）：换回原来的二进制，清掉失败状态再起，返回 1、不补建订阅"
+assert_equals "handleXray stop|start 26.11.9| ---> 更新失败，已恢复更新前的二进制|rc-service xray zap|start 26.3.27|rc=1 |26.3.27|nobak" \
+    "$(run_ux_fail openrc | paste -sd' ' -)" "updateXray（新内核起不来，OpenRC）：换回原来的二进制，把 crashed 状态清掉再起"
+assert_equals "handleXray stop|start 26.11.9| ---> 更新失败，已恢复更新前的二进制|systemctl reset-failed xray.service|start 26.3.27 |26.3.27|nobak" \
+    "$(run_ux_fail systemd fail | paste -sd' ' -)" "updateXray（换回去的旧内核也起不来）：照常退出，盘上留的是旧二进制"
 rm -rf "${UX_ROOT}"
 
 # --- 用量头：成员的用量写进 subscribe.conf include 的 map；用量变化每小时至多重载一次，成员、配额、到期变了立刻生效 ---
@@ -4826,6 +4859,16 @@ printf '%s\n' '{"outbounds":[]}' >"${CA_F}/chain_outbound.json"
 _caKept=$(cat "${CA_MULTI}")
 _out=$(run_ca 'chainEntryMigrated=false; migrateChainEntryState; echo "rc=$?|${chainEntryMigrated}"' 2>&1)
 assert_equals "rc=0|true|gone|same" "$(tail -n 1 <<<"${_out}")|$(ca_old_gone)|$([[ "${_caKept}" == "$(cat "${CA_MULTI}")" ]] && echo same || echo changed)" "迁移入口（上次转到一半）：新状态不动，把旧文件收掉"
+# 迁移失败过一次、进向导又没配成，留下 chainInitEntryState 写的空表：不是转到一半，旧入口照常转换，钉住的账号带过去
+ca_ext_nodes
+printf '%s\n' '{"role":"entry","exit_ip":"198.51.100.7","exit_port":5000,"method":"m","password":"k1","has_xray":true,"default_chain":"direct","accounts":{"alice":"chain_outbound","bob":"direct"}}' >"${CA_ENTRY}"
+printf '%s\n' '{"outbounds":[{"type":"shadowsocks","tag":"chain_outbound"}]}' >"${CA_F}/chain_outbound.json"
+printf '%s\n' '{"schema_version":1,"role":"entry","mode":"multi_chain","chains":[],"rules":[],"default_chain":"direct","bridge_port":31111,"has_xray":false}' >"${CA_MULTI}"
+_out=$(run_ca 'chainEntryMigrated=false; migrateChainEntryState; echo "rc=$?|${chainEntryMigrated}"' 2>&1)
+assert_equals 'rc=0|true|gone|chain_1:198.51.100.7:31112|{"alice":"chain_1","bob":"direct"}|true' \
+    "$(tail -n 1 <<<"${_out}")|$(ca_old_gone)|$(jq -r '[.chains[] | "\(.name):\(.ip):\(.bridge_port)"] | join(",")' "${CA_MULTI}")|$(jq -cS '.accounts' "${CA_MULTI}")|$(jq '.has_xray' "${CA_MULTI}")" \
+    "迁移入口（新状态是向导留下的空表）：照常转换，旧出口与钉住的账号都在"
+assert_equals 'chain_1' "$(jq -r '.outbounds[-1].tag' "${CA_F}/chain_outbound_chain_1.json")" "迁移入口（新状态是向导留下的空表）：出站片段生成了"
 _out=$(run_ca 'chainEntryMigrated=false; migrateChainEntryState; echo "rc=$?|${chainEntryMigrated}"' 2>&1)
 assert_equals "rc=0|false" "$(tail -n 1 <<<"${_out}")" "迁移入口（没有旧状态）：什么都不做"
 # 合并路径：转了而 Xray 在跑，就把 Xray 一起重启（它的路由要和新合并出来的成对生效）；没转不碰 Xray
@@ -6680,6 +6723,34 @@ assert_equals 'follow 443 443 |17={"new":1}|6=kept' \
 assert_equals ' |17={"new":1}|6=kept' "$(HI_OLD6="${_hiOld6}" HI_CLIENTS="${_hiClients}" HS_SELECT=",17," run_hs17 custom true n | paste -sd' ' -)" \
     "追加安装（菜单 4）：这一段不再问（入口已经问过），也不动跳跃规则（留给内核校验之后）"
 
+# sing-box 机的 6：重装后跳跃规则跟着端口走（同 17 的 hysteria2HoppingFollow）；不选 6 的重装把它连同跳跃规则一起收掉
+H6_SECTION=$(awk -v s='    if echo "${selectCustomInstallType}" | grep -q ",6," || [[ "$1" == "all" ]]; then' '$0 == s {f=1} f; f && /^    fi$/ {exit}' install.sh)
+assert_equals "1|1" "$(grep -c 'hysteria2InboundJson' <<<"${H6_SECTION}")|$(grep -c '^    fi$' <<<"${H6_SECTION}")" "6 段：抽到原文，且只抽到这一段"
+# run_h6 MODE APPEND NEW_PORT → 打印跳跃跟随、跳跃收回的调用，以及结束后 6 的入站；原来的 6 在 443，H6_SELECT 是个性化安装选的协议
+run_h6() {
+    rm -rf "${HI_DIR}" && mkdir -p "${HI_DIR}"
+    printf '%s\n' '{"inbounds":[{"listen_port":443}]}' >"${HI_DIR}/06_hysteria2_inbounds.json"
+    env H6_SECTION="${H6_SECTION}" H6_SELECT="${H6_SELECT:-}" H6_PORT="$3" HI_DIR="${HI_DIR}" bash -c '
+        source lib/json-utils.sh
+        eval "h6Section() {
+${H6_SECTION}
+}"
+        SINGBOX_FRAGMENT_DIR=${HI_DIR} selectCustomInstallType=${H6_SELECT} hysteria2InboundPort=443 btDomain=x
+        echoContent() { :; }; t() { :; }
+        initSingBoxPort() { echo "${H6_PORT}"; }
+        initHysteria2Network() { :; }; initSingBoxClients() { echo "[]"; }
+        hysteria2InboundJson() { echo "{\"listen_port\":$1}"; }
+        hysteria2HoppingFollow() { echo "follow $*"; }
+        removeProtocolPortHopping() { echo "remove $1 ${2##*/} $(jq -c .inbounds[0].listen_port "$2")"; }
+        h6Section "$@"' _ "$1" "" "$2" 2>&1 | grep -E '^(follow|remove) ' | paste -sd'|' -
+    echo "|6=$(jq -c '.listen_port // .inbounds[0].listen_port' "${HI_DIR}/06_hysteria2_inbounds.json" 2>/dev/null)"
+}
+assert_equals 'follow 443 8443 |6=8443' "$(run_h6 all "" 8443 | paste -sd' ' -)" "重装 6（换了端口）：跳跃规则跟着走，旧端口传给 hysteria2HoppingFollow"
+assert_equals 'follow 443 443 |6=443' "$(H6_SELECT=",6," run_h6 custom true 443 | paste -sd' ' -)" "重装 6（菜单 4 → 1，端口没变）：跳跃规则按现在的写法重加"
+assert_equals 'remove hysteria2 06_hysteria2_inbounds.json 443 |6=' "$(H6_SELECT=",7," run_h6 custom "" 443 | paste -sd' ' -)" \
+    "sing-box 重装没选 6：6 删掉之前先收它的跳跃规则（读得到它的端口）"
+assert_equals ' |6=443' "$(H6_SELECT=",9," run_h6 custom true 443 | paste -sd' ' -)" "追加安装别的协议：6 与它的跳跃规则都不动"
+
 # 追加安装（菜单 4、5、6）不问「是否使用上次配置」：答 n 会让这次写的协议用一份别的协议都没有的账号，下次加删用户时被整份名单盖掉
 RA_FN=$(sed -n '/^reuseInstallAccounts() {/,/^}/p' install.sh)
 # run_ra UUID LAST APPEND ANSWER → 打印返回码与有没有读走答案
@@ -7288,6 +7359,13 @@ assert_contains "${_out}" "已带上 3 个账号" "多链路重配：说明带�
 assert_contains "${_out}" "rc=0" "多链路重配：返回 0"
 assert_contains "${_out}" "valid=0" "多链路重配：结果过映射校验（缺桥端口时不过，sing-box 就合并失败）"
 assert_equals "31112|31120" "$(jq -r '[.chains[].bridge_port] | map(tostring) | join("|")' "${AH_CONF}/chain_multi_info.json")" "多链路重配：新被引用的链路分到空着的桥端口，已有的不变"
+# 新表里同名的出口换成了解锁 SNI：它只能当分流规则的目标，带回去的话映射校验不过、两个内核都起不来
+ah_reset
+jq -n '{role: "entry", mode: "multi_chain", chains: [{name: "chain_1", source: "sni", server: "198.51.100.40"}, {name: "a"}], rules: [], default_chain: "direct"}' >"${AH_CONF}/chain_multi_info.json"
+_out=$(run_ah 'multiChainCarriedAccounts='"'"'{"alice":"chain_1","dan":"a"}'"'"'; multiChainRestoreAccounts "${CHAIN_MULTI_INFO}"; echo "rc=$?"; chainAccountReadState >/dev/null; echo "valid=$?"' </dev/null)
+assert_equals 'rc=0|valid=0|{"dan":"a"}|null' "$(grep -E '^(rc|valid)=' <<<"${_out}" | paste -sd'|' -)|$(jq -c '.accounts' "${AH_CONF}/chain_multi_info.json")|$(jq -c '.chains[0].bridge_port' "${AH_CONF}/chain_multi_info.json")" \
+    "多链路重配（同名出口换成了解锁 SNI）：指向它的映射不带，结果过映射校验，也不给它分桥端口"
+assert_contains "${_out}" "alice→chain_1" "多链路重配（同名出口换成了解锁 SNI）：没带上的当场列出"
 ah_reset; ah_multi_state
 _before=$(cat "${AH_CONF}/chain_multi_info.json")
 _out=$(run_ah 'multiChainRestoreAccounts "${CHAIN_MULTI_INFO}"; echo "rc=$?"' </dev/null)
