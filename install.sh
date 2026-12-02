@@ -5364,7 +5364,7 @@ destSupportsTls13() {
 
 # initShadowTlsConfig → 定 16 的握手目标与内层服务端密钥，写进 shadowTlsTarget、shadowTlsServerKey。重装时沿用，已发出去的节点才不失效
 initShadowTlsConfig() {
-    local file="${SINGBOX_FRAGMENT_DIR}/$(getProtocolConfigFileName 16)" reuse tries=0
+    local file="${SINGBOX_FRAGMENT_DIR}/$(getProtocolConfigFileName 16)" reuse probe tries=0
     shadowTlsTarget=
     shadowTlsServerKey=
     if [[ -f "${file}" ]]; then
@@ -5374,6 +5374,10 @@ initShadowTlsConfig() {
             read -r -p "$(t SHADOWTLS_TARGET_REUSE "${shadowTlsTarget}")" reuse
             isYesInput "${reuse}" || shadowTlsTarget=
         fi
+    fi
+    if [[ -n "${shadowTlsTarget}" ]]; then
+        probe=$(destProbe "${shadowTlsTarget}")
+        noteDestLatency "${shadowTlsTarget}" 443 "${probe%% *}"
     fi
     # 试几次还不行就用最后一个并告警：验证连不出去时不能卡死在这里，安装走到这儿服务已经停了
     while [[ -z "${shadowTlsTarget}" ]]; do
@@ -5385,7 +5389,7 @@ initShadowTlsConfig() {
             echoContent red " ---> $(t SHADOWTLS_TARGET_INVALID)"
             shadowTlsTarget=
             continue
-        elif ! checkRealityDest "${shadowTlsTarget}"; then
+        elif ! checkRealityDest "${shadowTlsTarget}" 443; then
             shadowTlsTarget=
             continue
         fi
@@ -17706,14 +17710,38 @@ initRealityMldsa65() {
         echoContent green " 目标域名不支持X25519MLKEM768，忽略ML-DSA-65。"
     fi
 }
-# realityDestBehindCloudflare DOMAIN → 0 = 目标挂在 Cloudflare 代理后面：Reality 会把 VPS 变成别人的免费中转。探测失败（无网/超时）按没挂
-realityDestBehindCloudflare() {
-    curl -s --connect-timeout 5 --max-time 10 "https://$1/cdn-cgi/trace" 2>/dev/null | grep "visit_scheme=https" >/dev/null
+# destProbe HOST [PORT] → 打印「握手毫秒 Cloudflare」：两次请求里 TCP 连接加 TLS 握手快的那次（不含 DNS），挂在 Cloudflare 代理后面是 1
+# （拿它当目标，VPS 就成了别人的免费中转）。两次都没握上手返回 1、不打印
+destProbe() {
+    local out sample ms= cf=0
+    for sample in 1 2; do
+        out=$(curl -sk --connect-timeout 3 --max-time 5 -w '\n%{time_namelookup} %{time_appconnect}' "https://$1:${2:-443}/cdn-cgi/trace" 2>/dev/null)
+        [[ "${out}" == *visit_scheme=https* ]] && cf=1
+        ms=$(LC_ALL=C awk -v best="${ms}" '{ dns = $1; tls = $2 } END {
+            if (tls > 0) { v = int((tls - dns) * 1000 + 0.5); if (best == "" || v < best + 0) best = v }
+            print best }' <<<"${out}")
+    done
+    [[ -n "${ms}" ]] || return 1
+    printf '%s %s\n' "${ms}" "${cf}"
 }
 
-# checkRealityDest DOMAIN → 用户自己输的目标挂在 Cloudflare 代理后面时要二次确认，答否返回 1（由调用方重问）
+# noteDestLatency HOST PORT MS → 报目标的握手耗时，超过 DEST_SLOW_MS 黄字提醒，MS 空就是本机连不上它。只提醒、不拦
+noteDestLatency() {
+    if [[ -z "$3" ]]; then
+        echoContent yellow " ---> $(t DEST_UNREACHABLE "$1:$2")"
+    elif (($3 > DEST_SLOW_MS)); then
+        echoContent yellow " ---> $(t DEST_SLOW "$1:$2" "$3")"
+    else
+        echoContent green " ---> $(t DEST_LATENCY "$1:$2" "$3")"
+    fi
+}
+
+# checkRealityDest DOMAIN [PORT] → 自己输的或沿用的目标挂在 Cloudflare 代理后面要二次确认，答否返回 1（由调用方重问）。
+# 给了 PORT 再报握手耗时；本机域名当目标时不给，那时真正拨的是回环
 checkRealityDest() {
-    if realityDestBehindCloudflare "$1"; then
+    local probe
+    probe=$(destProbe "$1" "${2:-443}")
+    if [[ "${probe}" == *" 1" ]]; then
         echoContent red "\n ---> $(t REALITY_CF_WARNING)\n"
         read -r -p "$(t PROMPT_CONTINUE):" setRealityDestStatus
         if ! isYesInput "${setRealityDestStatus}"; then
@@ -17721,6 +17749,7 @@ checkRealityDest() {
         fi
         echoContent yellow "\n ---> $(t REALITY_IGNORE_RISK)"
     fi
+    [[ -z "${2:-}" ]] || noteDestLatency "$1" "$2" "${probe%% *}"
 }
 
 # 初始化客户端可用的ServersName
@@ -17732,17 +17761,29 @@ realityDestList() {
     printf '%s\n' "${realityDestDomainList}"
 }
 
-# pickRandomDest → 乱序取第一个没挂在 Cloudflare 后面的候选；全挂着就取乱序后的第一个并返回 1。随机挑的不问用户：问了而用户回车，安装会在服务已停时退出
+# pickRandomDest → 并行测各候选，在握手最快的 DEST_PICK_TOP 个里、比最快的慢不过 DEST_PICK_SPREAD_MS 的随机挑，挂在 Cloudflare 后面的不算；
+# 挑中的耗时打在 stderr。一个都没测到（断网）就随机取一个；测到的全挂在 Cloudflare 后面也随机取一个并返回 1。
+# 不问用户：问了而用户回车，安装会在服务已停时退出
 pickRandomDest() {
-    local candidate first=
-    while read -r candidate; do
-        [[ -z "${first}" ]] && first=${candidate}
-        if ! realityDestBehindCloudflare "${candidate}"; then
-            printf '%s\n' "${candidate}"
-            return 0
-        fi
-    done < <(tr ',' '\n' <<<"$(realityDestList)" | awk -v seed="${RANDOM}" 'BEGIN {srand(seed)} {print rand() "\t" $0}' | sort -n | cut -f2-)
-    printf '%s\n' "${first}"
+    local candidate probe results all=() pool=() pick
+    results=$(while read -r candidate; do
+        { probe=$(destProbe "${candidate}") && printf '%s %s\n' "${probe}" "${candidate}"; } &
+    done < <(realityDestList | tr ',' '\n'); wait)
+    mapfile -t pool < <(awk '$2 == 0' <<<"${results}" | sort -n | awk -v top="${DEST_PICK_TOP}" -v spread="${DEST_PICK_SPREAD_MS}" \
+        'NR == 1 { best = $1 } NR <= top && $1 <= best + spread { print $1 " " $3 }')
+    if ((${#pool[@]} > 0)); then
+        pick=${pool[RANDOM % ${#pool[@]}]}
+        echoContent green " ---> $(t DEST_PICKED "${pick#* }" "${pick%% *}")" >&2
+        printf '%s\n' "${pick#* }"
+        return 0
+    fi
+    mapfile -t all < <(realityDestList | tr ',' '\n')
+    pick=${all[RANDOM % ${#all[@]}]}
+    printf '%s\n' "${pick}"
+    if [[ -z "${results}" ]]; then
+        echoContent yellow " ---> $(t DEST_PROBE_FAILED "${pick}")" >&2
+        return 0
+    fi
     return 1
 }
 
@@ -17807,7 +17848,10 @@ initRealityClientServersName() {
         fi
     fi
 
-    if [[ -z "${realityDestRandom}" ]] && ! checkRealityDest "${realityServerName}"; then
+    # 本机域名当目标时不报耗时：真正拨的是回环
+    local destPort=${realityDomainPort}
+    [[ -n "${realityDestHost}" ]] && destPort=
+    if [[ -z "${realityDestRandom}" ]] && ! checkRealityDest "${realityServerName}" "${destPort}"; then
         realityServerName=
         initRealityClientServersName
         return
@@ -18586,6 +18630,30 @@ _doctorCheckNetwork() {
     fi
 
     _doctorCheckClock
+    _doctorCheckDestLatency
+}
+
+# _doctorCheckDestLatency → 每个 Reality / ShadowTLS 外部目标一行握手耗时：服务端每条新连接都先拨目标，超过 DEST_SLOW_MS 告警。
+# 本机域名当目标的（127.0.0.1）归 _doctorCheckRealityLocalDest；没有这类入站不出这一行
+_doctorCheckDestLatency() {
+    local files=() dests dest probe
+    mapfile -t files < <(_doctorConfigFiles)
+    dests=$(_doctorJqFiles '[.inbounds[]?
+        | (.streamSettings.realitySettings | objects | (.target // .dest) | strings),
+          (.tls.reality.handshake // empty | "\(.server):\(.server_port // 443)"),
+          (select(.type == "shadowtls") | .handshake // empty | "\(.server):\(.server_port // 443)")]
+        | .[] | select(contains(":") and (startswith("127.0.0.1:") | not))' "${files[@]}" | sort -u)
+    [[ -n "${dests}" ]] || return 0
+    while IFS= read -r dest; do
+        probe=$(destProbe "${dest%:*}" "${dest##*:}")
+        if [[ -z "${probe}" ]]; then
+            _doctorRow "$(t DOCTOR_CHECK_DEST_LATENCY)" warn "$(t DOCTOR_DETAIL_DEST_UNREACHABLE "${dest}")"
+        elif ((${probe%% *} > DEST_SLOW_MS)); then
+            _doctorRow "$(t DOCTOR_CHECK_DEST_LATENCY)" warn "$(t DOCTOR_DETAIL_DEST_SLOW "${dest}" "${probe%% *}")"
+        else
+            _doctorRow "$(t DOCTOR_CHECK_DEST_LATENCY)" pass "${dest} ${probe%% *} ms"
+        fi
+    done <<<"${dests}"
 }
 
 # _doctorCheckClock → 本机时钟与 Cloudflare 的差。容差最小的是 SS2022 的 30 秒（链式桥也用它），两台机器各偏一半就到头，所以 15 秒起告警。

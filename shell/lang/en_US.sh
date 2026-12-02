@@ -216,6 +216,11 @@ MSG_ERR_IP_INVALID="Invalid IP address; enter a valid IPv4 or IPv6 address"
 # =============================================================================
 MSG_REALITY_CF_WARNING="Domain is hosted on Cloudflare with proxy enabled. Using this may allow others to use your VPS traffic [not recommended]"
 MSG_REALITY_IGNORE_RISK="Ignore risk, continue"
+MSG_DEST_PICKED="Picked %s at random (handshake about %s ms)"
+MSG_DEST_PROBE_FAILED="Could not time any candidate (no outbound connection?), picked %s at random"
+MSG_DEST_LATENCY="Target %s: handshake about %s ms"
+MSG_DEST_SLOW="Target %s takes %s ms to handshake, and every new connection waits that long: press Enter for a random target to get one close to this machine"
+MSG_DEST_UNREACHABLE="This machine cannot reach target %s: while it can't, every handshake of this protocol fails"
 
 # =============================================================================
 # Chain Proxy Messages
@@ -848,6 +853,9 @@ MSG_DOCTOR_CHECK_CLOCK="System clock"
 MSG_DOCTOR_DETAIL_CLOCK_OK="%ss from Cloudflare"
 MSG_DOCTOR_DETAIL_CLOCK_DRIFT="%ss from Cloudflare. Past 30s SS2022 and chain bridges break, past 60s Xray Reality fails, past 120s VMess fails; turn on time sync with timedatectl set-ntp true (setup-ntp on Alpine)"
 MSG_DOCTOR_DETAIL_CLOCK_DRIFT_CONTAINER="%ss from Cloudflare. Past 30s SS2022 and chain bridges break, past 60s Xray Reality fails, past 120s VMess fails; this is a container, so fix the clock on the host"
+MSG_DOCTOR_CHECK_DEST_LATENCY="Reality / ShadowTLS target handshake"
+MSG_DOCTOR_DETAIL_DEST_SLOW="%s takes %s ms, and every new connection waits that long: pick the target again and press Enter for a random one close by (Reality in menu 5; for ShadowTLS, reinstall it without reusing the last target). Clients need a subscription update after the target changes"
+MSG_DOCTOR_DETAIL_DEST_UNREACHABLE="%s is unreachable: every handshake of that protocol fails meanwhile"
 MSG_DOCTOR_CHECK_CERT_DIR="TLS directory"
 MSG_DOCTOR_CHECK_CERT_EXPIRY="Certificate expiry"
 MSG_DOCTOR_CHECK_CERT_MATCH="Certificate / key match"

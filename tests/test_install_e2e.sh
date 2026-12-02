@@ -298,6 +298,9 @@ elif [[ -f "${realityConf}" ]]; then
     publicKey=$(sed -n 's/^publicKey://p' "${SINGBOX_FRAGMENT_DIR}/reality_key" 2>/dev/null)
     assert_not_empty "${publicKey}" "reality_key 里记了公钥"
 fi
+# 手输的目标装的时候报了握手耗时（数字取决于容器所在的网络，只看报了）
+assert_equals "yes" "$(sed 's/\x1b\[[0-9;]*m//g' "${E2E_LOG}" | grep -E "Target ${E2E_SNI//./\\.}:443(: handshake about| takes) [0-9]+ ms" >/dev/null && echo yes || echo no)" \
+    "安装时报了目标 ${E2E_SNI}:443 的握手耗时"
 assert_equals "2" "$(grep -c . <<<"${shortIds:-}")" "两个 shortId"
 assert_equals "" "$(grep -vE '^[0-9a-f]{16}$' <<<"${shortIds:-}")" "shortId 都是 16 位十六进制"
 
@@ -540,6 +543,7 @@ assert_contains "${doctorOut}" "[PASS] Core process" "doctor 看到核心进程"
 assert_contains "${doctorOut}" "[PASS] Core started by this script version" "doctor：内核由本版脚本起"
 assert_contains "${doctorOut}" "[PASS] Config file validation" "doctor 配置校验通过"
 assert_contains "${doctorOut}" "System clock" "doctor 查了系统时钟"
+assert_contains "$(grep -F 'Reality / ShadowTLS target handshake' <<<"${doctorOut}")" "${E2E_SNI}:443" "doctor 测了 Reality 目标的握手耗时"
 assert_contains "${doctorOut}" "[PASS] Account UUIDs" "doctor 配置安全这一节跑了：账号 UUID 没有弱值"
 assert_contains "${doctorOut}" "[PASS] Log level" "doctor 配置安全这一节跑了：日志级别正常"
 

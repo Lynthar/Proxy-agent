@@ -216,6 +216,11 @@ MSG_ERR_IP_INVALID="IP地址格式无效，请输入正确的IPv4或IPv6地址"
 # =============================================================================
 MSG_REALITY_CF_WARNING="检测到使用的域名，托管在 Cloudflare 并开启了代理，使用此类型域名可能导致 VPS 流量被其他人使用 [不建议使用]"
 MSG_REALITY_IGNORE_RISK="忽略风险，继续使用"
+MSG_DEST_PICKED="随机选了 %s（握手约 %s ms）"
+MSG_DEST_PROBE_FAILED="测不到各候选的握手耗时（本机连不出去？），随机选了 %s"
+MSG_DEST_LATENCY="目标 %s 握手约 %s ms"
+MSG_DEST_SLOW="目标 %s 握手要 %s ms：每条新连接都要多等这么久，回车随机会挑离本机近的"
+MSG_DEST_UNREACHABLE="本机连不上目标 %s：连不上时这个协议的握手全部失败"
 
 # =============================================================================
 # 链式代理 - Chain Proxy Messages
@@ -848,6 +853,9 @@ MSG_DOCTOR_CHECK_CLOCK="系统时钟"
 MSG_DOCTOR_DETAIL_CLOCK_OK="与 Cloudflare 差 %s 秒"
 MSG_DOCTOR_DETAIL_CLOCK_DRIFT="与 Cloudflare 差 %s 秒。超过 30 秒 SS2022 与链式桥会断，60 秒 Xray Reality 握不上，120 秒 VMess 连不上；用 timedatectl set-ntp true 打开校时（Alpine 用 setup-ntp）"
 MSG_DOCTOR_DETAIL_CLOCK_DRIFT_CONTAINER="与 Cloudflare 差 %s 秒。超过 30 秒 SS2022 与链式桥会断，60 秒 Xray Reality 握不上，120 秒 VMess 连不上；这是容器，时钟要在宿主机上校"
+MSG_DOCTOR_CHECK_DEST_LATENCY="Reality / ShadowTLS 目标握手"
+MSG_DOCTOR_DETAIL_DEST_SLOW="%s 要 %s ms，每条新连接都多等这么久：重选目标时回车随机会挑近的（Reality 在菜单 5，ShadowTLS 重装时不沿用上次的目标；换了目标客户端要更新订阅）"
+MSG_DOCTOR_DETAIL_DEST_UNREACHABLE="%s 连不上：这时协议的握手全部失败"
 MSG_DOCTOR_CHECK_CERT_DIR="TLS 目录"
 MSG_DOCTOR_CHECK_CERT_EXPIRY="证书有效期"
 MSG_DOCTOR_CHECK_CERT_MATCH="证书私钥匹配"

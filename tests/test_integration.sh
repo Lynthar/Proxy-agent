@@ -1788,7 +1788,7 @@ assert_equals "未检测到已安装核心" "$(doctor_cert_rows "")" "doctor 证
 rm -rf "${DOCTOR_TLS}"
 
 # --- doctor：在用证书与配置安全。真 openssl 造证书，函数原文执行 ---
-DS_FNS=$(sed -n '/^_doctorConfigFiles() {/,/^}/p;/^_doctorJqFiles() {/,/^}/p;/^_doctorCertsInUse() {/,/^}/p;/^_doctorCheckOneCert() {/,/^}/p;/^_doctorCheckCert() {/,/^}/p;/^auditUuidWeak() {/,/^}/p;/^_doctorCheckSecurity() {/,/^}/p;/^_doctorCheckConfig() {/,/^}/p;/^_doctorCheckRealityLocalDest() {/,/^}/p;/^_doctorCheckChainWiring() {/,/^}/p;/^xrayChainUnwired() {/,/^}/p;/^verifyCertExpiry() {/,/^}/p;/^verifyCertKeyMatch() {/,/^}/p' install.sh)
+DS_FNS=$(sed -n '/^_doctorConfigFiles() {/,/^}/p;/^_doctorJqFiles() {/,/^}/p;/^_doctorCertsInUse() {/,/^}/p;/^_doctorCheckOneCert() {/,/^}/p;/^_doctorCheckCert() {/,/^}/p;/^auditUuidWeak() {/,/^}/p;/^_doctorCheckSecurity() {/,/^}/p;/^_doctorCheckConfig() {/,/^}/p;/^_doctorCheckRealityLocalDest() {/,/^}/p;/^_doctorCheckDestLatency() {/,/^}/p;/^_doctorCheckChainWiring() {/,/^}/p;/^xrayChainUnwired() {/,/^}/p;/^verifyCertExpiry() {/,/^}/p;/^verifyCertKeyMatch() {/,/^}/p' install.sh)
 DC_ROOT="${MOCK_ROOT}/doctor-sec.root"
 DS_CA="${MOCK_ROOT}/doctor-sec.ca"
 rm -rf "${DS_CA}" && mkdir -p "${DS_CA}"
@@ -1810,12 +1810,13 @@ dc_use() {
 }
 # run_dc FUNC → 打印 状态|行名|详情
 run_dc() {
-    env PROXY_AGENT_DIR="${DC_ROOT}" V2RAY_LANG=en DS_FNS="${DS_FNS}" DS_CORE="${DS_CORE:-1}" DS_HOST="${DS_HOST:-}" DS_LISTEN="${DS_LISTEN:-}" bash -c '
+    env PROXY_AGENT_DIR="${DC_ROOT}" V2RAY_LANG=en DS_FNS="${DS_FNS}" DS_CORE="${DS_CORE:-1}" DS_HOST="${DS_HOST:-}" DS_LISTEN="${DS_LISTEN:-}" DS_PROBE="${DS_PROBE:-}" bash -c '
         source lib/i18n.sh; source lib/constants.sh; source lib/utils.sh; source lib/json-utils.sh; source lib/protocol-registry.sh
         eval "${DS_FNS}"
         _doctorSection() { :; }; _doctorRow() { printf "%s|%s|%s\n" "$2" "$1" "$3"; }
         echoContent() { :; }
         listeningPorts() { printf "%s\n" ${DS_LISTEN}; }
+        destProbe() { local h ms; while read -r h ms; do [[ "${h}" == "$1:$2" ]] && { echo "${ms} 0"; return 0; }; done <<<"${DS_PROBE:-}"; return 1; }
         coreKind=${DS_CORE} currentHost=${DS_HOST} currentInstallProtocolType=",0,"
         "$1"' _ "$1" 2>&1
 }
@@ -1911,6 +1912,22 @@ assert_equals "" "$(run_dc _doctorCheckConfig | grep 'Reality local target')" "d
 printf '%s\n' '{"inbounds":[{"tls":{"reality":{"handshake":{"server":"127.0.0.1","server_port":31305}}}}]}' >"${DC_ROOT}/sing-box/conf/config/07_VLESS_vision_reality_inbounds.json"
 assert_contains "$(DS_CORE=2 DS_LISTEN="443" run_dc _doctorCheckConfig)" "fail|Reality local target|nothing listens on 127.0.0.1:31305," \
     "doctor 配置：sing-box 的 7 以本机域名为目标时也查"
+# doctor 网络：Reality / ShadowTLS 的外部目标各一行握手耗时，超过 100 ms 告警、连不上告警；本机目标不测，7 与 12 同一个目标只测一次。
+# Xray 机上旁挂的 sing-box 片段也算（destProbe 按「目标 毫秒」表打桩，不在表里的算连不上）
+dc_reset
+: >"${DC_ROOT}/sing-box/sing-box"
+printf '%s\n' '{"inbounds":[{"port":443},{"streamSettings":{"realitySettings":{"target":"far.example:443"}}}]}' >"${DC_ROOT}/xray/conf/07_VLESS_vision_reality_inbounds.json"
+printf '%s\n' '{"inbounds":[{"streamSettings":{"realitySettings":{"target":"far.example:443"}}}]}' >"${DC_ROOT}/xray/conf/12_VLESS_XHTTP_inbounds.json"
+printf '%s\n' '{"inbounds":[{"tls":{"reality":{"handshake":{"server":"near.example","server_port":8443}}}}]}' >"${DC_ROOT}/sing-box/conf/config/08.json"
+printf '%s\n' '{"inbounds":[{"type":"shadowtls","handshake":{"server":"st.example","server_port":443}},{"type":"shadowsocks"}]}' >"${DC_ROOT}/sing-box/conf/config/16.json"
+printf '%s\n' '{"inbounds":[{"tls":{"reality":{"handshake":{"server":"127.0.0.1","server_port":31305}}}}]}' >"${DC_ROOT}/sing-box/conf/config/09.json"
+assert_equals "warn|Reality / ShadowTLS target handshake|far.example:443 takes 101 ms, and every new connection waits that long: pick the target again and press Enter for a random one close by (Reality in menu 5; for ShadowTLS, reinstall it without reusing the last target). Clients need a subscription update after the target changes
+pass|Reality / ShadowTLS target handshake|near.example:8443 100 ms
+warn|Reality / ShadowTLS target handshake|st.example:443 is unreachable: every handshake of that protocol fails meanwhile" \
+    "$(DS_PROBE=$'far.example:443 101\nnear.example:8443 100' run_dc _doctorCheckDestLatency)" \
+    "doctor 网络：外部目标各报一行耗时（超过 100 ms 与连不上告警），本机目标不测，同一个目标只测一次"
+rm -f "${DC_ROOT}"/xray/conf/*.json "${DC_ROOT}"/sing-box/conf/config/0[8].json "${DC_ROOT}"/sing-box/conf/config/16.json
+assert_equals "" "$(run_dc _doctorCheckDestLatency)" "doctor 网络：只有本机目标时没有这一行"
 # doctor 配置：有出口表又装了 Xray 协议时，Xray 没接进出口表要红（Xray 账号从本机直连，菜单里照样列着出口）
 dc_reset
 printf '%s\n' '{"inbounds":[{"port":443}]}' >"${DC_ROOT}/xray/conf/07_VLESS_vision_reality_inbounds.json"
@@ -8261,16 +8278,16 @@ assert_equals "23456" "$(printf 'abc\n70000\n23456\n\n' | env SS_FN="${SS_FN}" b
     initSS2022Config
     echo "${ss2022Port}"' 2>&1 | tail -n 1)" "SS2022 端口输错重问，不退出"
 
-RDT_FN=$(sed -n '/^realityDestBehindCloudflare() {/,/^}/p;/^checkRealityDest() {/,/^}/p;/^realityDestList() {/,/^}/p;/^pickRandomDest() {/,/^}/p;/^initRealityClientServersName() {/,/^}/p' install.sh)
+RDT_FN=$(sed -n '/^destProbe() {/,/^}/p;/^noteDestLatency() {/,/^}/p;/^checkRealityDest() {/,/^}/p;/^realityDestList() {/,/^}/p;/^pickRandomDest() {/,/^}/p;/^initRealityClientServersName() {/,/^}/p' install.sh)
 # run_rd_typed INPUT CF_HOSTS → 手输 Reality 目标；打印最后定下的 目标:端口
 run_rd_typed() {
     printf "$1" | env RDT_FN="${RDT_FN}" CF="$2" bash -c '
-        eval "${RDT_FN}"
+        source lib/constants.sh; eval "${RDT_FN}"
         echoContent() { :; }
         t() { echo "$1"; }
         isYesInput() { [[ "${1,,}" == y ]]; }
         isValidDomain() { [[ "$1" != *"!"* ]]; }
-        curl() { local u="${*: -1}"; u=${u#https://}; u=${u%%/*}; [[ " ${CF} " == *" ${u} "* ]] && echo "visit_scheme=https"; return 0; }
+        curl() { local u="${*: -1}"; u=${u#https://}; u=${u%%/*}; u=${u%:*}; [[ " ${CF} " == *" ${u} "* ]] && echo "visit_scheme=https"; printf "\n0.001 0.020"; }
         realityServerName= domain= lastInstallationConfig=
         initRealityClientServersName >/dev/null 2>&1
         echo "${realityServerName}:${realityDomainPort}"' 2>&1
@@ -8284,7 +8301,7 @@ assert_equals "no" "$(run_rd_typed 'cf.example\n' "cf.example" | grep -q '^cf\.e
 # read -p 不在终端上不打提示，问没问沿用看输入被谁吃掉：没问的话第一行就被当成新目标
 run_rd_prev() {
     printf "$4" | env RDT_FN="${RDT_FN}" P_NAME="$1" P_PORT="$2" P_HOST="$3" P_LAST="${5:-}" bash -c '
-        eval "${RDT_FN}"
+        source lib/constants.sh; eval "${RDT_FN}"
         echoContent() { [[ "$2" != *REALITY_DEST_NOT_IN_LIST* ]] || hint=1; return 0; }
         t() { echo "$1"; }
         isYesInput() { [[ "${1,,}" == y ]]; }
@@ -8418,16 +8435,16 @@ for f in 06_hysteria2_inbounds 09_tuic_inbounds; do
 done
 
 # --- Reality 回车随机目标：挑到挂在 Cloudflare 后面的就换一个，不问（问了回车即退出，服务已停着） ---
-RD_FN=$(sed -n '/^realityDestBehindCloudflare() {/,/^}/p;/^checkRealityDest() {/,/^}/p;/^realityDestList() {/,/^}/p;/^pickRandomDest() {/,/^}/p;/^initRealityClientServersName() {/,/^}/p' install.sh)
+RD_FN=$(sed -n '/^destProbe() {/,/^}/p;/^noteDestLatency() {/,/^}/p;/^checkRealityDest() {/,/^}/p;/^realityDestList() {/,/^}/p;/^pickRandomDest() {/,/^}/p;/^initRealityClientServersName() {/,/^}/p' install.sh)
 # run_rd CF_HOSTS → curl 桩：CF_HOSTS 里的域名回 Cloudflare trace；回车选随机 30 次，打印挑中过的目标（去重），
 # 30 次都没被追问、没退出才在末尾打 END（追问后回车会 exit，END 就打不出来）
 run_rd() {
     env RD_FN="${RD_FN}" CF="$1" bash -c '
-        eval "${RD_FN}"
+        source lib/constants.sh; eval "${RD_FN}"
         echoContent() { :; }
         t() { echo "$1"; }
         isValidDomain() { return 0; }
-        curl() { local u="${*: -1}"; u=${u#https://}; u=${u%%/*}; [[ " ${CF} " == *" ${u} "* ]] && echo "visit_scheme=https"; return 0; }
+        curl() { local u="${*: -1}"; u=${u#https://}; u=${u%%/*}; u=${u%:*}; [[ " ${CF} " == *" ${u} "* ]] && echo "visit_scheme=https"; printf "\n0.001 0.020"; }
         for i in $(seq 1 30); do
             realityServerName= domain= lastInstallationConfig=
             initRealityClientServersName </dev/null >/dev/null 2>&1
@@ -8439,6 +8456,60 @@ rdAll=$(sed -n 's/^    local realityDestDomainList="\(.*\)"$/\1/p' install.sh | 
 assert_equals "END $(cut -d' ' -f1 <<<"${rdAll}")" "$(run_rd "$(cut -d' ' -f2- <<<"${rdAll}")")" \
     "随机目标：只剩一个没挂 Cloudflare 时 30 次都挑它，不追问也不退出"
 assert_equals "yes" "$(run_rd "" | awk '{ok = ($1 == "END" && NF > 2); print (ok ? "yes" : "no")}')" "随机目标：都没挂时照常随机（30 次挑中不止一个）"
+
+# --- 回车随机挑目标看握手耗时：最快的 DEST_PICK_TOP 个里、比最快的慢不过 DEST_PICK_SPREAD_MS 的随机挑，挂 Cloudflare 的不算（函数原文执行） ---
+RDP_FN=$(sed -n '/^destProbe() {/,/^}/p;/^noteDestLatency() {/,/^}/p;/^checkRealityDest() {/,/^}/p;/^realityDestList() {/,/^}/p;/^pickRandomDest() {/,/^}/p' install.sh)
+RDP_CNT="${MOCK_ROOT}/destprobe.cnt"
+# run_probe [PORT] SAMPLE… → curl 桩依次回各次的「DNS 秒 握手秒」（握手 0 是没握上手，cf: 开头的正文带 Cloudflare trace）；打印 destProbe 的输出、返回码与请求的地址
+run_probe() {
+    rm -f "${RDP_CNT}" "${RDP_CNT}.url"
+    env RDP_FN="${RDP_FN}" C="${RDP_CNT}" bash -c '
+        source lib/constants.sh; eval "${RDP_FN}"
+        port=$1; shift; samples=("$@")
+        curl() {
+            local i s; i=$(cat "${C}" 2>/dev/null || echo 0); echo $((i + 1)) >"${C}"; echo "${*: -1}" >"${C}.url"
+            s=${samples[i]}; [[ "${s}" == cf:* ]] && { echo "visit_scheme=https"; s=${s#cf:}; }; printf "\n%s" "${s}"
+        }
+        out=$(destProbe x.example ${port}); echo "${out}|rc=$?|$(cat "${C}.url")"' _ "$@"
+}
+assert_equals "40 0|rc=0|https://x.example:443/cdn-cgi/trace" "$(run_probe "" "0.010000 0.130000" "0.005000 0.045000")" \
+    "destProbe：两次里取快的，扣掉 DNS（120 与 40 取 40）"
+assert_equals "120 0|rc=0|https://x.example:8443/cdn-cgi/trace" "$(run_probe 8443 "0.010000 0.130000" "0.000000 0.000000")" \
+    "destProbe：一次没握上手只算另一次；测的是给的端口"
+assert_equals "|rc=1|https://x.example:443/cdn-cgi/trace" "$(run_probe "" "0.000000 0.000000" "0.004000 0.000000")" "destProbe：两次都没握上手返回 1、不打印"
+assert_equals "20 1|rc=0|https://x.example:443/cdn-cgi/trace" "$(run_probe "" "cf:0.001000 0.021000" "0.001000 0.031000")" "destProbe：正文是 Cloudflare 的 trace 就标 1"
+rm -f "${RDP_CNT}" "${RDP_CNT}.url"
+# run_pick TABLE [N] → destProbe 桩按 TABLE（每行「域名 毫秒 Cloudflare」，不在表里的算测不通）回；挑 N 次，打印挑中过的（去重），
+# 再挑一次打印「rc=返回码 stderr 的提示」
+run_pick() {
+    env RDP_FN="${RDP_FN}" TABLE="$1" N="${2:-1}" bash -c '
+        source lib/constants.sh; eval "${RDP_FN}"
+        echoContent() { echo "$2"; }; t() { echo "$1"; }
+        destProbe() { local h ms cf; while read -r h ms cf; do [[ "${h}" == "$1" ]] && { echo "${ms} ${cf}"; return 0; }; done <<<"${TABLE}"; return 1; }
+        for i in $(seq 1 "${N}"); do pickRandomDest 2>/dev/null; done | LC_ALL=C sort -u | paste -sd" " -
+        note=$(pickRandomDest 2>&1 >/dev/null); pickRandomDest >/dev/null 2>&1; echo "rc=$? ${note}"'
+}
+RDP_TABLE=$'dl.google.com 10 0\nwww.python.org 12 0\ngo.dev 15 0\npypi.org 20 0\nreact.dev 25 0\nnextjs.org 26 0\nwww.kernel.org 60 0\nvuejs.org 11 1'
+assert_equals "dl.google.com go.dev pypi.org react.dev www.python.org|rc=0  ---> DEST_PICKED" "$(run_pick "${RDP_TABLE}" 60 | paste -sd'|' -)" \
+    "随机目标：只在最快的 5 个里挑（第 6 快、慢的、挂 Cloudflare 的都不挑），挑中的耗时打出来"
+assert_equals "dl.google.com pypi.org" "$(run_pick $'dl.google.com 10 0\npypi.org 40 0\nwww.python.org 41 0\ngo.dev 50 0' 40 | head -n 1)" \
+    "随机目标：比最快的慢 30 ms 以内的才算（40 算、41 不算），近的不足 5 个时不混进远的"
+_out=$(run_pick "" 30)
+assert_equals "yes|rc=0  ---> DEST_PROBE_FAILED" "$([[ $(head -n 1 <<<"${_out}" | wc -w) -gt 1 ]] && echo yes || echo no)|$(tail -n 1 <<<"${_out}")" \
+    "随机目标：一个都测不到（断网）照旧随机挑、不报错，说一声没测到"
+assert_equals "rc=1 " "$(run_pick $'dl.google.com 10 1\ngo.dev 12 1' | tail -n 1)" "随机目标：测到的全挂在 Cloudflare 后面就返回 1，由调用方追问"
+# run_note TABLE ARGS… → destProbe 按表打桩，跑 checkRealityDest ARGS，打印它报的耗时那一行（颜色 键 参数）
+run_note() {
+    env RDP_FN="${RDP_FN}" TABLE="$1" bash -c '
+        source lib/constants.sh; eval "${RDP_FN}"
+        echoContent() { echo "$1$2"; }; t() { echo "$*"; }
+        destProbe() { local h ms cf; while read -r h ms cf; do [[ "${h}" == "$1" ]] && { echo "${ms} ${cf}"; return 0; }; done <<<"${TABLE}"; return 1; }
+        checkRealityDest "$@"; echo "rc=$?"' _ "${@:2}" | paste -sd'|' -
+}
+assert_equals "yellow ---> DEST_SLOW a.example:443 101|rc=0" "$(run_note 'a.example 101 0' a.example 443)" "手输目标：握手超过 100 ms 黄字提醒，不拦"
+assert_equals "green ---> DEST_LATENCY a.example:8443 100|rc=0" "$(run_note 'a.example 100 0' a.example 8443)" "手输目标：100 ms 以内照常报耗时"
+assert_equals "yellow ---> DEST_UNREACHABLE a.example:443|rc=0" "$(run_note '' a.example 443)" "手输目标：本机连不上也说一声"
+assert_equals "rc=0" "$(run_note 'a.example 300 0' a.example)" "本机域名当目标（不给端口）：不报耗时，真正拨的是回环"
 
 # --- 开了端口跳跃：sing-box 订阅也要带上区间，不然 sing-box 系客户端只连固定端口 ---
 assert_contains "$(grep -F 'singBoxPorts=",' install.sh)" '\"server_ports\":[\"${port/-/:}' \
@@ -8523,7 +8594,9 @@ run_sc() {
         getProtocolConfigFileName() { echo 16_shadowtls_inbounds.json; }
         t() { echo "$1"; }; echoContent() { :; }
         jsonWriteFile() { echo "$2" >"$1"; }
-        isYesInput() { [[ "$1" == "y" ]]; }; isValidDomain() { [[ "$1" != *" "* ]]; }; checkRealityDest() { return 0; }
+        isYesInput() { [[ "$1" == "y" ]]; }; isValidDomain() { [[ "$1" != *" "* ]]; }
+        checkRealityDest() { echo "check $*" >>"${SC_DIR}/notes"; }
+        destProbe() { echo "180 0"; }; noteDestLatency() { echo "note $*" >>"${SC_DIR}/notes"; }
         pickRandomDest() { echo random.example; }
         destSupportsTls13() { [[ "${TLS13}" == yes ]]; }
         initShadowTlsConfig >/dev/null 2>&1
@@ -8538,6 +8611,13 @@ assert_equals '{"dns":{"servers":[{"type":"local","tag":"local"}]}}' "$(cat "${S
 assert_equals "24" "$(run_sc "" yes "" "\n" | cut -d'|' -f2 | tr -d '\n' | wc -c | tr -d ' ')" "16：新装生成 16 字节服务端密钥"
 assert_equals "random.example" "$(run_sc "" no "" "" | cut -d'|' -f1)" "16：TLS 1.3 一直验不过、输入也读完了：试几次后用最后一个，不卡死安装"
 assert_equals "good.example" "$(run_sc "" yes "" "bad domain\ngood.example\n" | cut -d'|' -f1)" "16：输错重问"
+# 握手耗时：沿用的目标现测一次报出来；手输的经 checkRealityDest 按 443 报；回车随机的由 pickRandomDest 自己报
+run_sc y yes "${SC_OLD}" "" >/dev/null
+assert_equals "note old.example 443 180" "$(cat "${SC_DIR}/notes" 2>/dev/null)" "16：沿用的握手目标也报耗时"
+run_sc "" yes "${SC_OLD}" "n\nnew.example\n" >/dev/null
+assert_equals "check new.example 443" "$(cat "${SC_DIR}/notes" 2>/dev/null)" "16：手输的目标按 443 查 Cloudflare 并报耗时"
+run_sc "" yes "" "\n" >/dev/null
+assert_equals "" "$(cat "${SC_DIR}/notes" 2>/dev/null)" "16：回车随机时这里不再报一遍"
 rm -rf "${SC_DIR}"
 
 # --- Clash 的 TUIC 节点按域名发 SNI 并校验证书：mihomo 见 disable-sni 会直接关掉证书校验 ---

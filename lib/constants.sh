@@ -79,6 +79,11 @@ readonly REALITY_MIN_CLIENT_VER="1.8.0"
 # Reality 目标选本机域名时转交连接的落点：nginx 只在回环上听、用这个域名的证书。不指订阅端口（订阅一改一删 Reality 就断），
 # 也不经公网 IP 回连自己（云上的 1:1 NAT 常常不回环）。避开端口池、链式桥与拼车 API 段、nginx 的 31300 / 31302 回落
 readonly REALITY_LOCAL_DEST_PORT=31305
+# Reality / ShadowTLS 服务端每条新连接都先拨目标、等它回 ServerHello，目标远就每条连接多等约两个来回。回车随机时在握手最快的
+# DEST_PICK_TOP 个里、比最快的慢不过 DEST_PICK_SPREAD_MS 毫秒的随机挑（留着随机，各台机器才不扎堆用同一个目标）；超过 DEST_SLOW_MS 就提醒
+readonly DEST_PICK_TOP=5
+readonly DEST_PICK_SPREAD_MS=30
+readonly DEST_SLOW_MS=100
 # 15（VLESS+XHTTP+TLS）的入站只在回环上听，nginx 的 h2 块按路径 grpc_pass 到这里。与上面同样避开那些段，也避开 sing-box 11 的 31306
 readonly XHTTP_TLS_LOCAL_PORT=31307
 # Clash 订阅里 XHTTP 节点的连接复用：mihomo 不写就不复用，每条代理连接都重新握手；1.19.23 起认，更早的忽略。值取 mihomo 文档的示例，
