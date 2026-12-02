@@ -7110,8 +7110,8 @@ run_db 1 vlessXHTTPTLS 443 xt-x uuid3 cdn.example.net /abcdxhttp none >/dev/null
 assert_equals "0|0" "$(grep -c 'flow' "${DB_SUB}/default/xt")|$(grep -c 'encryption\|flow' "${DB_SUB}/clashMeta/xt")" "XHTTP+TLS 没开加密：链接不带 flow，Clash 节点不写 encryption 与 flow"
 
 # --- 15 的 VLESS Encryption 开关（主菜单 10）：入站怎么改、客户端串怎么推、内核校验不过就整份还原 ---
-XE_FN=$(sed -n '/^xhttpTlsKeptSettings() {/,/^}/p;/^xhttpTlsWriteSettings() {/,/^}/p;/^xhttpTlsClientEncryption() {/,/^}/p;/^xhttpTlsSetEncryption() {/,/^}/p;/^manageXhttpTls() {/,/^}/p' install.sh)
-assert_equals "5" "$(grep -c '^[a-zA-Z]*() {$' <<<"${XE_FN}")" "15 的加密开关：五个函数都抽到了"
+XE_FN=$(sed -n '/^xhttpTlsKeptSettings() {/,/^}/p;/^xhttpTlsSettingsLines() {/,/^}/p;/^xhttpTlsWriteSettings() {/,/^}/p;/^xhttpTlsClientEncryption() {/,/^}/p;/^xhttpTlsSetEncryption() {/,/^}/p;/^manageXhttpTls() {/,/^}/p' install.sh)
+assert_equals "6" "$(grep -c '^[a-zA-Z]*() {$' <<<"${XE_FN}")" "15 的加密开关：六个函数都抽到了"
 XE_ROOT="${MOCK_ROOT}/xhttpenc.root"
 XE_FILE="${XE_ROOT}/xray/conf/15_VLESS_XHTTP_TLS_inbounds.json"
 XE_PRIV="$(printf 'k%.0s' {1..42})1"
@@ -7148,21 +7148,19 @@ xe_calls() { paste -sd'|' "${XE_ROOT}/calls" 2>/dev/null; }
 xe_settings() { jq -c '.inbounds[0].settings | [.decryption, (.flow // "-"), [.clients[].email]]' "${XE_FILE}"; }
 xe_reset
 assert_equals "none" "$(run_xe xhttpTlsClientEncryption)" "15 没开加密：客户端串是 none"
+assert_equals '"decryption": "none"' "$(run_xe xhttpTlsSettingsLines)" "15 没开加密：重写入站时 clients 之后只有 decryption none"
 _out=$(run_xe 'xhttpTlsSetEncryption on')
 assert_equals "[\"mlkem768x25519plus.native.600s.${XE_PRIV}\",\"xtls-rprx-vision\",[\"alice-VLESS_XHTTP_TLS\"]]" "$(xe_settings)" \
     "开启：decryption 用新生成的 X25519 私钥、600 秒票据，入站级 flow 是 Vision，用户不动"
 assert_equals "xrayConfigTest|reloadCore|refreshSubscribe" "$(xe_calls)" "开启：先过内核校验，再重载、重建订阅"
 assert_contains "${_out}" "现在要更新一次订阅" "开启：提醒 15 的客户端要更新订阅"
 assert_equals "mlkem768x25519plus.native.0rtt.${XE_PW}" "$(run_xe xhttpTlsClientEncryption)" "开启后：客户端串由私钥经 xray x25519 -i 推出，0rtt"
-_kept=$(run_xe xhttpTlsKeptSettings)
-jq '.inbounds[0].settings.decryption = "none"' "${XE_FILE}" >"${XE_FILE}.t" && cat "${XE_FILE}.t" >"${XE_FILE}" && rm -f "${XE_FILE}.t"
-run_xe "xhttpTlsWriteSettings '${_kept}'" >/dev/null
-assert_equals "[\"mlkem768x25519plus.native.600s.${XE_PRIV}\",\"xtls-rprx-vision\",[\"alice-VLESS_XHTTP_TLS\"]]" "$(xe_settings)" \
-    "重装沿用：重写入站前取出的 decryption 与 flow 原样写回"
+assert_equals "\"decryption\": \"mlkem768x25519plus.native.600s.${XE_PRIV}\", \"flow\": \"xtls-rprx-vision\"" "$(run_xe xhttpTlsSettingsLines)" \
+    "开启后：重写入站时 clients 之后是原来的 decryption 与入站级 flow"
 rm -f "${XE_ROOT}/calls"
 run_xe 'xhttpTlsSetEncryption off' >/dev/null
 assert_equals '["none","-",["alice-VLESS_XHTTP_TLS"]]|xrayConfigTest|reloadCore|refreshSubscribe' "$(xe_settings)|$(xe_calls)" "关闭：decryption 回到 none、flow 删掉，照样校验、重载、重建"
-assert_equals "" "$(run_xe xhttpTlsKeptSettings)" "关闭后：没有要沿用的加密设置"
+assert_equals "|\"decryption\": \"none\"" "$(run_xe xhttpTlsKeptSettings)|$(run_xe xhttpTlsSettingsLines)" "关闭后：没有要沿用的加密设置，重写时是 none、不带 flow"
 xe_reset
 cp "${XE_FILE}" "${XE_ROOT}/before.json"
 _out=$(XE_TEST_RC=1 run_xe 'xhttpTlsSetEncryption on; echo rc=$?')
@@ -7190,19 +7188,21 @@ assert_contains "$(run_xe manageXhttpTls </dev/null)" "没装 15" "菜单 10：�
 xe_reset
 assert_contains "$(XE_CORE=2 run_xe manageXhttpTls </dev/null)" "没装 15" "菜单 10：sing-box 内核的机器没有 15"
 _xtBlock=$(sed -n '/# VLESS_XHTTP_TLS：只听回环/,/rm ${XRAY_CONF_DIR}\/15_VLESS_XHTTP_TLS_inbounds.json/p' install.sh)
-assert_equals "xhttpTlsKeptSettings|cat <<EOF|xhttpTlsWriteSettings" "$(grep -oE 'xhttpTlsKeptSettings|cat <<EOF|xhttpTlsWriteSettings' <<<"${_xtBlock}" | paste -sd'|' -)" \
-    "initXrayConfig：重写 15 的入站前取出加密设置，写完再写回"
+assert_equals "xhttpTlsSettingsLines|cat <<EOF|0" "$(grep -oE 'xhttpTlsSettingsLines|cat <<EOF|xhttpTlsWriteSettings' <<<"${_xtBlock}" | paste -sd'|' -)|$(grep -c '"decryption": "none"' <<<"${_xtBlock}")" \
+    "initXrayConfig：重写 15 的入站前取出加密设置，和入站一次写下去（不先写 none 再补）"
 # 重装 15（个性化安装选 0 与 15）：initXrayConfig 原文整个跑一遍，入站按新名单与路径重写，加密开关与入站级 flow 跟着原来的走
 XI_FN=$(for _n in initXrayConfig reuseInstallAccounts initXrayClients addXrayOutbound removeXrayOutbound; do
     awk -v n="${_n}() {" 'f && /^[a-zA-Z_][a-zA-Z0-9_]*\(\) \{/ {exit} index($0, n) == 1 {f=1} f' install.sh
 done)
 assert_equals "5" "$(grep -cE '^[a-zA-Z]+\(\) \{$' <<<"${XI_FN}")" "重装 15：五个函数都抽到了"
-# run_xi → 以 XE_ROOT 为安装根跑 initXrayConfig custom：选 0 与 15、沿用 alice 与 bob 两个账号不问、路径 abcd；嗅探是桩
+# run_xi [PRE] → 以 XE_ROOT 为安装根跑 initXrayConfig custom：选 0 与 15、沿用 alice 与 bob 两个账号不问、路径 abcd；嗅探是桩，
+# PRE 在函数都定义好之后、开跑之前执行
 run_xi() (
-    env PROXY_AGENT_DIR="${XE_ROOT}" XE_FN="${XE_FN}" XI_FN="${XI_FN}" V2RAY_LANG=zh_CN bash -c '
+    env PROXY_AGENT_DIR="${XE_ROOT}" XE_FN="${XE_FN}" XI_FN="${XI_FN}" XI_PRE="${1:-}" V2RAY_LANG=zh_CN bash -c '
         source lib/i18n.sh; source lib/constants.sh; source lib/utils.sh; source lib/json-utils.sh
         eval "${XE_FN}"; eval "${XI_FN}"
         installSniffing() { :; }
+        eval "${XI_PRE}"
         selectCustomInstallType=",0,15," currentUUID=a1 lastInstallationConfig=true port=443 domain=example.com customPath=abcd totalProgress=9
         currentClients="[{\"id\":\"a1\",\"email\":\"alice-VLESS_TCP/TLS_Vision\"},{\"id\":\"b2\",\"email\":\"bob-VLESS_TCP/TLS_Vision\"}]"
         initXrayConfig custom 9' 2>&1
@@ -7211,14 +7211,20 @@ xi_result() { printf '%s|%s' "$(xe_settings)" "$(jq -r '.inbounds[0].streamSetti
 xe_reset
 jq --arg d "mlkem768x25519plus.native.600s.${XE_PRIV}" '.inbounds[0].settings += {decryption: $d, flow: "xtls-rprx-vision"}
     | .inbounds[0].streamSettings = {network: "xhttp", xhttpSettings: {path: "/oldxhttp"}}' "${XE_FILE}" >"${XE_FILE}.t" && mv "${XE_FILE}.t" "${XE_FILE}"
-_out=$(run_xi)
-assert_equals "[\"mlkem768x25519plus.native.600s.${XE_PRIV}\",\"xtls-rprx-vision\",[\"alice-VLESS_XHTTP_TLS\",\"bob-VLESS_XHTTP_TLS\"]]|/abcdxhttp|0" \
-    "$(xi_result)|$(grep -c '没能沿用 15 原来的加密设置' <<<"${_out}")" "重装 15：开着的加密原样留着（decryption 与入站级 flow），名单与路径按这次的重写"
+cp "${XE_FILE}" "${XE_ROOT}/enc-on.json"
+run_xi >/dev/null
+assert_equals "[\"mlkem768x25519plus.native.600s.${XE_PRIV}\",\"xtls-rprx-vision\",[\"alice-VLESS_XHTTP_TLS\",\"bob-VLESS_XHTTP_TLS\"]]|/abcdxhttp" \
+    "$(xi_result)" "重装 15：开着的加密原样留着（decryption 与入站级 flow），名单与路径按这次的重写"
+# 入站写下去之后任何一次改写都不成（磁盘满、jq 出错）：加密设置已经在那一次写入里，不会落成 none
+cp "${XE_ROOT}/enc-on.json" "${XE_FILE}"
+run_xi 'jsonWriteFile() { return 1; }; jsonModifyFile() { return 1; }' >/dev/null
+assert_equals "[\"mlkem768x25519plus.native.600s.${XE_PRIV}\",\"xtls-rprx-vision\",[\"alice-VLESS_XHTTP_TLS\",\"bob-VLESS_XHTTP_TLS\"]]|/abcdxhttp" \
+    "$(xi_result)" "重装 15：之后的改写全失败，开着的加密照样留着（不靠第二次写入）"
 xe_reset
 jq '.inbounds[0].streamSettings = {network: "xhttp", xhttpSettings: {path: "/oldxhttp"}}' "${XE_FILE}" >"${XE_FILE}.t" && mv "${XE_FILE}.t" "${XE_FILE}"
-_out=$(run_xi)
-assert_equals '["none","-",["alice-VLESS_XHTTP_TLS","bob-VLESS_XHTTP_TLS"]]|/abcdxhttp|0' \
-    "$(xi_result)|$(grep -c '没能沿用 15 原来的加密设置' <<<"${_out}")" "重装 15：原来没开加密的仍是没开、不带 flow，也不报沿用失败"
+run_xi >/dev/null
+assert_equals '["none","-",["alice-VLESS_XHTTP_TLS","bob-VLESS_XHTTP_TLS"]]|/abcdxhttp' \
+    "$(xi_result)" "重装 15：原来没开加密的仍是没开、不带 flow"
 assert_equals "1" "$(grep -c '"/${currentPath}xhttp" "${xhttpTlsEnc}"$' install.sh)" "showAccounts：15 的客户端串算一次、交给每个人的链接"
 _menuFn=$(sed -n '/^menu() {/,/^}/p' install.sh)
 assert_equals "1|1" "$(grep -c '"10.$(t MENU_XHTTP_TLS)"' <<<"${_menuFn}")|$(grep -A1 '^    10)$' <<<"${_menuFn}" | grep -c 'manageXhttpTls')" "主菜单：10 是 XHTTP+TLS 管理"

@@ -6403,9 +6403,9 @@ EOF
     fi
     # VLESS_XHTTP_TLS：只听回环，0 把 h2 回落给 nginx，nginx 按路径转进来；host 不写，校验交给 nginx 的 server_name
     if echo "${selectCustomInstallType}" | grep -q ",15," || [[ "$1" == "all" ]]; then
-        # 重装沿用加密开关与密钥：换掉的话已发出去的 15 订阅全部连不上
-        local xhttpTlsKept
-        xhttpTlsKept=$(xhttpTlsKeptSettings)
+        # 重装沿用加密开关与密钥，和入站同一次写入：写成 none 再补的话，补不上时已发出去的 15 订阅全部连不上
+        local xhttpTlsSettings
+        xhttpTlsSettings=$(xhttpTlsSettingsLines)
         cat <<EOF >${XRAY_CONF_DIR}/15_VLESS_XHTTP_TLS_inbounds.json
 {
 "inbounds":[
@@ -6416,7 +6416,7 @@ EOF
 	  "tag":"VLESSXHTTPTLS",
 	  "settings": {
 		"clients": $(initXrayClients 15),
-		"decryption": "none"
+		${xhttpTlsSettings}
 	  },
 	  "streamSettings": {
 		"network": "xhttp",
@@ -6433,9 +6433,6 @@ EOF
 ]
 }
 EOF
-        if [[ -n "${xhttpTlsKept}" ]] && ! xhttpTlsWriteSettings "${xhttpTlsKept}"; then
-            echoContent red " ---> $(t XHTTP_TLS_KEEP_FAILED)"
-        fi
     elif [[ -z "${3:-}" ]]; then
         rm ${XRAY_CONF_DIR}/15_VLESS_XHTTP_TLS_inbounds.json >/dev/null 2>&1
     fi
@@ -18135,10 +18132,19 @@ manageTuic() {
         unInstallSingBox tuic
     fi
 }
-# xhttpTlsKeptSettings → 15 的入站开着加密时打出它的 {decryption, flow}，供重写入站后原样写回；没开或没装输出空
+# xhttpTlsKeptSettings → 15 的入站开着加密时打出它的 {decryption, flow}；没开或没装输出空
 xhttpTlsKeptSettings() {
     jq -c '.inbounds[0].settings | select((.decryption // "none") != "none") | {decryption, flow}' \
         "${XRAY_CONF_DIR}/15_VLESS_XHTTP_TLS_inbounds.json" 2>/dev/null
+}
+
+# xhttpTlsSettingsLines → 重写 15 的入站时 settings 里 clients 之后的字段：开着加密是原来的 decryption 与 flow，
+# 没开或没装是 none。重写的人把它和入站一次写下去，不许先写 none 再补
+xhttpTlsSettingsLines() {
+    local kept
+    kept=$(xhttpTlsKeptSettings)
+    [[ -n "${kept}" ]] || kept='{"decryption": "none"}'
+    jq -r 'to_entries | map(select(.value != null) | "\(.key | tojson): \(.value | tojson)") | join(", ")' <<<"${kept}"
 }
 
 # xhttpTlsWriteSettings SETTINGS → 把 {decryption, flow} 并进 15 入站的 settings，flow 为 null 就删掉
