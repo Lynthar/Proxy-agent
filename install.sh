@@ -4781,10 +4781,15 @@ singBoxDaemonRunning() {
     [[ -n $(singBoxDaemonPid) ]]
 }
 
-# xrayDaemonRunning → 0=Xray 服务进程在跑。只认服务那条 `run -confdir` 命令行：拼车统计的 `xray api statsquery`、
-# 配置检查的 `xray run -test` 也含 xray/xray，算进来会把它们当成服务——启动被跳过、停止报失败
+# xrayDaemonPid → Xray 服务进程的 PID。只认服务那条 `run -confdir` 命令行：拼车统计的 `xray api statsquery`、配置检查的
+# `xray run -test` 也含 xray/xray，算进来启动被跳过、停止报失败。模式里的 [x] 不能去掉：另一个脚本进程（定时任务）同时在判时，
+# 两边的 pgrep 会在对方的命令行里认出这串，都以为 Xray 在跑，各自报停止失败退出，Xray 就一直停着
+xrayDaemonPid() {
+    pgrep -f "xray/[x]ray run -confdir"
+}
+
 xrayDaemonRunning() {
-    [[ -n $(pgrep -f "xray/xray run -confdir") ]]
+    [[ -n $(xrayDaemonPid) ]]
 }
 
 # markCoreStarted FILE → 记下这次起内核的脚本版本，入口靠它认出在跑的内核还没用上本版的启动前修正
@@ -19427,7 +19432,7 @@ topoCoreStart() {
 topoIssues() {
     local issues='[]' pid start newest state
     if [[ "${coreKind}" == "1" ]]; then
-        pid=$(pgrep -f "${XRAY_BIN}" | head -n 1)
+        pid=$(xrayDaemonPid | head -n 1)
         if [[ -z "${pid}" ]]; then
             issues=$(jq -c --arg s "$(t TOPO_ISSUE_NOT_RUNNING Xray)" '. + [$s]' <<<"${issues}")
         else

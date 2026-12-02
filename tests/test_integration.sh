@@ -1614,7 +1614,7 @@ echo ""
 
 echo -e "${BLUE}[showInstallStatus] 协议显示行${NC}"
 
-SHOW_STATUS_FN=$(sed -n '/^showInstallStatus() {/,/^}/p;/^xrayDaemonRunning() {/,/^}/p;/^singBoxDaemonPid() {/,/^}/p;/^singBoxDaemonRunning() {/,/^}/p' install.sh)
+SHOW_STATUS_FN=$(sed -n '/^showInstallStatus() {/,/^}/p;/^xrayDaemonPid() {/,/^}/p;/^xrayDaemonRunning() {/,/^}/p;/^singBoxDaemonPid() {/,/^}/p;/^singBoxDaemonRunning() {/,/^}/p' install.sh)
 assert_not_empty "${SHOW_STATUS_FN}" "showInstallStatus：抽到函数原文"
 
 # 子 shell 里跑：桩掉进程探测与重扫盘，echoContent 只留文本并去掉行尾 \c，t 只留键名
@@ -1684,9 +1684,9 @@ assert_equals 'pgrep --ns $$ --nslist pid -x nginx' "$(sed 's/^[^ ]* //' <<< "${
     "install.sh 与 lib/ 判 nginx 进程只有 nginxPids 一处，按名字精确、限本 PID 命名空间"
 
 # Xray 在不在跑只认服务那条 run -confdir：拼车统计的 api statsquery、配置检查的 run -test 都不算
-XRAY_PGREP_CALLS=$(grep -nE 'pgrep[^|;&]*xray' install.sh lib/*.sh | grep -v '^install.sh:[0-9]*: *\[\[ -n \$(pgrep -f "xray/xray run -confdir") \]\]$')
-assert_equals "" "${XRAY_PGREP_CALLS}" "install.sh 与 lib/ 判 Xray 进程一律经 xrayDaemonRunning"
-XRAY_ALIVE_FN=$(sed -n '/^xrayDaemonRunning() {/,/^}/p' install.sh)
+XRAY_PGREP_CALLS=$(grep -niE 'pgrep[^|;&]*xray' install.sh lib/*.sh | grep -vE '^[^:]+:[0-9]+: *#' | grep -vF ':    pgrep -f "xray/[x]ray run -confdir"')
+assert_equals "" "${XRAY_PGREP_CALLS}" "install.sh 与 lib/ 判 Xray 进程一律经 xrayDaemonPid（XRAY_BIN 这类大写写法也算）"
+XRAY_ALIVE_FN=$(sed -n '/^xrayDaemonPid() {/,/^}/p;/^xrayDaemonRunning() {/,/^}/p' install.sh)
 XRAY_ALIVE_DIR=$(mktemp -d)
 mkdir -p "${XRAY_ALIVE_DIR}/xray"
 printf '#!/bin/sh\nwhile :; do sleep 1; done\n' >"${XRAY_ALIVE_DIR}/xray/xray"
@@ -1703,6 +1703,12 @@ xray_alive_with() { # ARGS... → 起一个带这串参数的假 xray，打印 x
 assert_equals "no" "$(xray_alive_with api statsquery -s 127.0.0.1:31211 -reset)" "xrayDaemonRunning：拼车统计的 statsquery 不算服务在跑"
 assert_equals "no" "$(xray_alive_with run -test -confdir /x/conf)" "xrayDaemonRunning：配置检查的 run -test 不算服务在跑"
 assert_equals "yes" "$(xray_alive_with run -confdir /x/conf)" "xrayDaemonRunning：服务那条 run -confdir 算在跑"
+# 两个脚本进程同时判（菜单操作撞上定时任务）：两边的 pgrep 不能在对方的命令行里认出模式，否则 Xray 停着也都说在跑
+_xrayPeerHits=0
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    [[ -n "$( (eval "${XRAY_ALIVE_FN}"; xrayDaemonPid & xrayDaemonPid; wait) )" ]] && _xrayPeerHits=$((_xrayPeerHits + 1))
+done
+assert_equals "0" "${_xrayPeerHits}" "xrayDaemonPid：Xray 没在跑时，两处同时判 20 轮都说没在跑"
 rm -rf "${XRAY_ALIVE_DIR}"
 
 # sing-box 在不在跑只认服务那条 run -c <合并配置>：同机另一个叫 sing-box 的进程（客户端、第二个实例）不算
@@ -2005,7 +2011,7 @@ DOTTED_ROOT="${MOCK_ROOT}/dotted.root"
 mkdir -p "${DOTTED_ROOT}/xray/conf" && : >"${DOTTED_ROOT}/xray/xray"
 printf '%s\n' '{"inbounds":[{"port":443,"settings":{"clients":[{"id":"a1","email":"alice"}]}}]}' \
     >"${DOTTED_ROOT}/xray/conf/02_VLESS_TCP_inbounds.json"
-DOTTED_FNS=$(sed -n '/^readInstallType() {/,/^}/p;/^readInstallProtocolType() {/,/^}/p;/^initXrayClients() {/,/^}/p;/^applyAccountChangeAllProtocols() {/,/^}/p;/^xrayConfigTest() {/,/^}/p;/^xrayDaemonRunning() {/,/^}/p;/^sidecarBlocksReload() {/,/^}/p' install.sh)
+DOTTED_FNS=$(sed -n '/^readInstallType() {/,/^}/p;/^readInstallProtocolType() {/,/^}/p;/^initXrayClients() {/,/^}/p;/^applyAccountChangeAllProtocols() {/,/^}/p;/^xrayConfigTest() {/,/^}/p;/^xrayDaemonPid() {/,/^}/p;/^xrayDaemonRunning() {/,/^}/p;/^sidecarBlocksReload() {/,/^}/p' install.sh)
 env PROXY_AGENT_DIR="${DOTTED_ROOT}" DOTTED_FNS="${DOTTED_FNS}" bash -c '
     source lib/constants.sh; source lib/utils.sh; source lib/json-utils.sh; source lib/protocol-registry.sh
     eval "${DOTTED_FNS}"
@@ -2376,7 +2382,7 @@ echo ""
 
 echo -e "${YELLOW}=== 测试拼车钩子与 tick ===${NC}"
 
-CP_FN_NAMES="subscribeIsMerged subscribeLocationsFile subscribeAuthority applyAccountChangeAllProtocols carpoolUserinfoUsageDropped carpoolSyncUserinfo nginxPids xrayConfigTest readInstallType readInstallProtocolType carpoolLock carpoolUnlock carpoolEnabled xrayDaemonRunning singBoxDaemonPid singBoxDaemonRunning singBoxFragmentsHaveInbounds singBoxWanted sidecarBlocksReload carpoolCurrentClientsMap crontabHas crontabReplace ensureCarpoolCron ensureCarpoolXray carpoolReconcile carpoolCollect carpoolMachineStep carpoolCollectBeforeStop carpoolSubscribeMd5 carpoolMemberPageKey carpoolWritePlaceholders carpoolRefreshSubscribe carpoolJudgeAndWrite carpoolSetNotified carpoolSubscribeSettled carpoolSettle carpoolTick carpoolRefuseIfEnabled carpoolCheckPrerequisites xrayInstalledVersion carpoolPickApiPort carpoolApiReady carpoolAllAccounts carpoolFillUuids carpoolRemoveCron removeSubscriptionFiles carpoolConfirmReenable carpoolEnable carpoolDisable stdinIsTty carpoolApply carpoolResetUsage carpoolUsageHeader carpoolWritePage carpoolRemovePages carpoolReloadNginx carpoolInsertPageBlock carpoolEnsureNginxLocation carpoolPendingText carpoolRenderPages carpoolPageUrlBase carpoolShowPageLinks carpoolPageSetToken carpoolPageEnable carpoolPageDisable carpoolTelegramSend carpoolNotifyEvents carpoolTickExitTrap carpoolTelegramMask carpoolTelegramConfigure carpoolTelegramTest carpoolTelegramDisable carpoolPageMenu carpoolMembersClean carpoolMembersEditApply carpoolAsk carpoolShowProtocolChoices carpoolShowMemberLinks carpoolMemberAdd carpoolMemberEdit carpoolMenu addUser removeAccount cronFunction backupConfigSnapshot restoreConfigSnapshot installCronTLS removeOwnCronEntries chainAccountReadState chainAccountBridges writeXrayChainConfig chainAccountForget accountAllNames accountListMenu accountMenu accountShowLinks subscribeSettingsMenu shareQrCode"
+CP_FN_NAMES="subscribeIsMerged subscribeLocationsFile subscribeAuthority applyAccountChangeAllProtocols carpoolUserinfoUsageDropped carpoolSyncUserinfo nginxPids xrayConfigTest readInstallType readInstallProtocolType carpoolLock carpoolUnlock carpoolEnabled xrayDaemonPid xrayDaemonRunning singBoxDaemonPid singBoxDaemonRunning singBoxFragmentsHaveInbounds singBoxWanted sidecarBlocksReload carpoolCurrentClientsMap crontabHas crontabReplace ensureCarpoolCron ensureCarpoolXray carpoolReconcile carpoolCollect carpoolMachineStep carpoolCollectBeforeStop carpoolSubscribeMd5 carpoolMemberPageKey carpoolWritePlaceholders carpoolRefreshSubscribe carpoolJudgeAndWrite carpoolSetNotified carpoolSubscribeSettled carpoolSettle carpoolTick carpoolRefuseIfEnabled carpoolCheckPrerequisites xrayInstalledVersion carpoolPickApiPort carpoolApiReady carpoolAllAccounts carpoolFillUuids carpoolRemoveCron removeSubscriptionFiles carpoolConfirmReenable carpoolEnable carpoolDisable stdinIsTty carpoolApply carpoolResetUsage carpoolUsageHeader carpoolWritePage carpoolRemovePages carpoolReloadNginx carpoolInsertPageBlock carpoolEnsureNginxLocation carpoolPendingText carpoolRenderPages carpoolPageUrlBase carpoolShowPageLinks carpoolPageSetToken carpoolPageEnable carpoolPageDisable carpoolTelegramSend carpoolNotifyEvents carpoolTickExitTrap carpoolTelegramMask carpoolTelegramConfigure carpoolTelegramTest carpoolTelegramDisable carpoolPageMenu carpoolMembersClean carpoolMembersEditApply carpoolAsk carpoolShowProtocolChoices carpoolShowMemberLinks carpoolMemberAdd carpoolMemberEdit carpoolMenu addUser removeAccount cronFunction backupConfigSnapshot restoreConfigSnapshot installCronTLS removeOwnCronEntries chainAccountReadState chainAccountBridges writeXrayChainConfig chainAccountForget accountAllNames accountListMenu accountMenu accountShowLinks subscribeSettingsMenu shareQrCode"
 CP_FNS=$(sed -n "$(for _f in ${CP_FN_NAMES}; do printf '/^%s() {/,/^}/p\n' "${_f}"; done)" install.sh)
 assert_not_empty "${CP_FNS}" "拼车：抽到 install.sh 原文"
 assert_equals "$(wc -w <<<"${CP_FN_NAMES}" | tr -d ' ')" "$(grep -c '^[a-zA-Z0-9]*() {$' <<<"${CP_FNS}")" "拼车：每个函数都抽到了（抽不到说明函数体里出现了顶格的 }）"
@@ -2629,7 +2635,7 @@ cp_reset_tree
 mkdir -p "${CP_ROOT}/sing-box/conf/config" && : >"${CP_ROOT}/sing-box/sing-box"
 printf '%s\n' '{"inbounds":[{"type":"socks","tag":"chain_bridge_in"}]}' >"${CP_ROOT}/sing-box/conf/config/chain_bridge_inbound.json"
 jq -n --argjson six $((6 * GiB)) '{stat: [{name: "user>>>alice-VLESS_TCP/TLS_Vision>>>traffic>>>uplink", value: $six}]}' >"${CP_STATS}"
-CP_MERGE_RC=1 run_cp 'pgrep() { [[ "$*" == *"xray/xray run"* ]] && echo 4242; }; carpoolTick' >/dev/null 2>&1
+CP_MERGE_RC=1 run_cp 'pgrep() { [[ "$*" == *"ray run -confdir"* ]] && echo 4242; }; carpoolTick' >/dev/null 2>&1
 assert_equals '["zed","bob"]|1' "$(cp_emails 02_VLESS_TCP_inbounds.json '.inbounds[0].settings.clients')|$(grep -c '^reloadCore$' "${CP_CALLS}")" \
     "tick（旁挂没在跑）：合并不过也不拦，clients 写下并重载"
 
@@ -4061,8 +4067,8 @@ rm -rf "${CRASHED_DIR}"
 
 echo -e "${YELLOW}=== 测试 reloadCore 的分派 ===${NC}"
 
-RELOAD_FN=$(sed -n '/^singBoxFragmentsHaveInbounds() {/,/^}/p;/^singBoxWanted() {/,/^}/p;/^sidecarBlocksReload() {/,/^}/p;/^reloadCore() {/,/^}/p;/^singBoxDaemonPid() {/,/^}/p;/^singBoxDaemonRunning() {/,/^}/p;/^xrayDaemonRunning() {/,/^}/p' install.sh)
-assert_equals "7" "$(grep -c '^[a-zA-Z]*() {$' <<<"${RELOAD_FN}")" "reloadCore：抽到七个函数原文"
+RELOAD_FN=$(sed -n '/^singBoxFragmentsHaveInbounds() {/,/^}/p;/^singBoxWanted() {/,/^}/p;/^sidecarBlocksReload() {/,/^}/p;/^reloadCore() {/,/^}/p;/^singBoxDaemonPid() {/,/^}/p;/^singBoxDaemonRunning() {/,/^}/p;/^xrayDaemonPid() {/,/^}/p;/^xrayDaemonRunning() {/,/^}/p' install.sh)
+assert_equals "8" "$(grep -c '^[a-zA-Z]*() {$' <<<"${RELOAD_FN}")" "reloadCore：抽到八个函数原文"
 RELOAD_DIR="${MOCK_ROOT}/reload"
 RELOAD_CALLS="${MOCK_ROOT}/reload_calls"
 
@@ -4081,7 +4087,7 @@ run_reload() {
         singBoxAutostart() { echo "autostart-$1" >>"${R_CALLS}"; }
         singBoxMergeConfig() { echo merge >>"${R_CALLS}"; return "${R_MERGE_RC}"; }
         echoContent() { :; }; t() { :; }
-        pgrep() { if [[ "$*" == *"xray/xray run"* ]]; then [[ -z "${R_XRAY_DOWN}" ]]; else [[ -n "${RUNNING}" ]]; fi && echo 4242; }
+        pgrep() { if [[ "$*" == *"ray run -confdir"* ]]; then [[ -z "${R_XRAY_DOWN}" ]]; else [[ -n "${RUNNING}" ]]; fi && echo 4242; }
         (reloadCore) >/dev/null' || echo "rc=$?" >>"${RELOAD_CALLS}"
     paste -sd' ' - <"${RELOAD_CALLS}"
 }
@@ -8909,7 +8915,7 @@ assert_equals "warn|Enforcing, not labeled bin_t: sing-box (restart the core onc
 rm -rf "${DSE_DIR}"
 
 # --- 路由总览：采集器在 mock 树上跑。断言画出来的走向，也断言密钥进不了模型和页面 ---
-TP_FN_NAMES="topoInbounds topoDirectExit topoRoutingPlain topoRoutingMulti topoRoutingEntry topoRouting topoCoreStart topoIssues topoCoresText topoCollect topoSshTarget topoServe topoCommand chainRuleLabel getPresetDisplayName chainExternalSingleOnXray carpoolEnabled singBoxFragmentsHaveInbounds"
+TP_FN_NAMES="topoInbounds topoDirectExit topoRoutingPlain topoRoutingMulti topoRoutingEntry topoRouting topoCoreStart topoIssues xrayDaemonPid topoCoresText topoCollect topoSshTarget topoServe topoCommand chainRuleLabel getPresetDisplayName chainExternalSingleOnXray carpoolEnabled singBoxFragmentsHaveInbounds"
 TP_FNS=""
 for _tpName in ${TP_FN_NAMES}; do
     TP_FNS+=$(sed -n "/^${_tpName}() {/,/^}/p" install.sh)$'\n'
