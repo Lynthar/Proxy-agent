@@ -795,13 +795,14 @@ run_cs() {
     [[ "$2" == up ]] && touch "${CS_ROOT}/sb.up"
     [[ "${CS_XRAY_VER:-none}" == none ]] || printf '%s\n' "${CS_XRAY_VER}" >"${CS_ROOT}/xray/started_version"
     [[ "${CS_SB_VER:-none}" == none ]] || printf '%s\n' "${CS_SB_VER}" >"${CS_ROOT}/sing-box/started_version"
-    env PROXY_AGENT_DIR="${CS_ROOT}" CS_FNS="${CS_FNS}" V2RAY_LANG=en bash -c '
+    env PROXY_AGENT_DIR="${CS_ROOT}" CS_FNS="${CS_FNS}" CS_SIDECAR="${CS_SIDECAR:-}" V2RAY_LANG=en bash -c '
         source lib/i18n.sh; source lib/constants.sh; source lib/utils.sh
         SCRIPT_VERSION=v9.9.9
         echoContent() { printf "%s\n" "$2"; }
         isDryRun() { [[ -n "${DRY_RUN:-}" ]]; }
         xrayDaemonRunning() { [[ -f "${PROXY_AGENT_DIR}/xray.up" ]]; }
         singBoxDaemonRunning() { [[ -f "${PROXY_AGENT_DIR}/sb.up" ]]; }
+        singBoxFragmentsHaveInbounds() { [[ -n "${CS_SIDECAR:-}" ]]; }
         reloadCore() { echo RELOAD; }
         for f in ownCoreBinary labelCoreBinary removeLegacyAllowInsecure ensureXrayLogPaths ensureRealityMinClientVer ensureXrayDirectStrategy ensureXrayDirectFinalRules ensureCorePortTargets \
             migrateChainEntryState legacyRoutingClear ensureCarpoolXray writeXrayRouting carpoolCollectBeforeStop sleep; do eval "$f() { :; }"; done
@@ -836,6 +837,11 @@ assert_contains "${_out}" "rc=0" "记不下版本：不让内核的启动报失�
 _out=$(run_cs up down 'coreKind=1; _doctorCheckCore' 2>&1)
 assert_contains "${_out}" "Core started by this script version — Xray was started by an older script version" "doctor：Xray 是旧版脚本起的，内核段报 WARN 并说怎么办"
 assert_contains "$(CS_XRAY_VER=v9.9.9 run_cs up down 'coreKind=1; _doctorCheckCore' 2>&1)" "Core started by this script version — v9.9.9" "doctor：本版起的，这一行通过并写出版本"
+# Xray 机上的旁挂 sing-box（6 / 9、链式的桥与出口靠它）：片段里有入站才查，停了要红
+assert_contains "$(CS_SIDECAR=1 run_cs up down 'coreKind=1; _doctorCheckCore' 2>&1)" "Sidecar sing-box process — sing-box not running" "doctor：Xray 在跑、旁挂的 sing-box 停了，报出来（以前内核段全绿）"
+assert_contains "$(CS_SIDECAR=1 run_cs up up 'coreKind=1; _doctorCheckCore' 2>&1)" "Sidecar sing-box process — sing-box running" "doctor：旁挂在跑，这一行通过"
+assert_equals "0|0" "$(run_cs up down 'coreKind=1; _doctorCheckCore' 2>&1 | grep -c Sidecar)|$(CS_SIDECAR=1 run_cs down up 'coreKind=2; _doctorCheckCore' 2>&1 | grep -c Sidecar)" \
+    "doctor：片段里没有入站、或本机就是 sing-box 内核时没有旁挂这一行"
 assert_equals "cronFunction offerCoreRestart menu" "$(sed -n '/^# 顶层入口分发/,$p' install.sh | grep -oE '^(cronFunction|offerCoreRestart|menu)$' | paste -sd' ' -)" \
     "入口：定时任务分发之后、菜单之前才问重启（cron 入口不提示）"
 assert_contains "$(sed -n '/^updateV2RayAgent() {/,/^}/p' install.sh | grep -A1 'if stdinIsTty; then')" 'exec env PROXY_AGENT_DIR="${PROXY_AGENT_DIR}" /bin/bash "${installDir}/install.sh"' \
@@ -1816,12 +1822,14 @@ dc_use() {
 }
 # run_dc FUNC → 打印 状态|行名|详情
 run_dc() {
-    env PROXY_AGENT_DIR="${DC_ROOT}" V2RAY_LANG=en DS_FNS="${DS_FNS}" DS_CORE="${DS_CORE:-1}" DS_HOST="${DS_HOST:-}" DS_LISTEN="${DS_LISTEN:-}" DS_PROBE="${DS_PROBE:-}" bash -c '
+    env PROXY_AGENT_DIR="${DC_ROOT}" V2RAY_LANG=en DS_FNS="${DS_FNS}" DS_CORE="${DS_CORE:-1}" DS_HOST="${DS_HOST:-}" DS_LISTEN="${DS_LISTEN:-}" DS_PROBE="${DS_PROBE:-}" DS_XTEST="${DS_XTEST:-}" DS_SIDECAR="${DS_SIDECAR:-}" bash -c '
         source lib/i18n.sh; source lib/constants.sh; source lib/utils.sh; source lib/json-utils.sh; source lib/protocol-registry.sh
         eval "${DS_FNS}"
         _doctorSection() { :; }; _doctorRow() { printf "%s|%s|%s\n" "$2" "$1" "$3"; }
         echoContent() { :; }
         listeningPorts() { printf "%s\n" ${DS_LISTEN}; }
+        xrayConfigTest() { [[ -z "${DS_XTEST:-}" ]] || { printf "%s\n" "${DS_XTEST}"; return 1; }; }
+        singBoxFragmentsHaveInbounds() { [[ -n "${DS_SIDECAR:-}" ]]; }
         destProbe() { local h ms; while read -r h ms; do [[ "${h}" == "$1:$2" ]] && { echo "${ms} 0"; return 0; }; done <<<"${DS_PROBE:-}"; return 1; }
         coreKind=${DS_CORE} currentHost=${DS_HOST} currentInstallProtocolType=",0,"
         "$1"' _ "$1" 2>&1
@@ -1904,6 +1912,17 @@ dc_reset
 printf '%s\n' '{}' >"${DC_ROOT}/xray/conf/ok.json"
 : >"${DC_ROOT}/xray/conf/empty.json"
 assert_contains "$(run_dc _doctorCheckConfig)" "fail|Config file validation|1/2 invalid: empty.json" "doctor 配置：空文件算坏（jq -e . 对空输入返回 0，放过去了）"
+# JSON 都读得懂之后交给内核整份校验；Xray 机上片段里有入站的旁挂 sing-box 也查它合并出来的配置
+assert_contains "$(DS_XTEST=$'Xray 26.11.9\n\nFailed to start: unknown field' run_dc _doctorCheckConfig)" "fail|Config file validation|1/2 invalid: empty.json" "doctor 配置：有读不懂的文件时先报它，不再往下校验"
+rm -f "${DC_ROOT}/xray/conf/empty.json"
+assert_contains "$(run_dc _doctorCheckConfig)" "pass|Config file validation|1 files OK" "doctor 配置：JSON 与内核校验都过，通过"
+assert_contains "$(DS_XTEST=$'Xray 26.11.9\n\nFailed to start: unknown field' run_dc _doctorCheckConfig)" "fail|Config file validation|xray run -test: Failed to start: unknown field" \
+    "doctor 配置：JSON 语法没问题、内核不认（以前只查语法，这里是绿的），报内核给的最后一行原因"
+assert_equals "0" "$(run_dc _doctorCheckConfig | grep -c 'Sidecar')" "doctor 配置：没有旁挂时不查 sing-box"
+printf '#!/bin/sh\n[ "$1" = check ] && [ -s "$3" ]\n' >"${DC_ROOT}/sing-box/sing-box" && chmod +x "${DC_ROOT}/sing-box/sing-box"
+assert_contains "$(DS_SIDECAR=1 run_dc _doctorCheckConfig)" "fail|Sidecar sing-box config validation|sing-box check failed" "doctor 配置：旁挂的合并配置不在或 check 不过，红"
+printf '{}\n' >"${DC_ROOT}/sing-box/conf/config.json"
+assert_contains "$(DS_SIDECAR=1 run_dc _doctorCheckConfig)" "pass|Sidecar sing-box config validation|sing-box check OK" "doctor 配置：旁挂的合并配置 check 通过，绿"
 # doctor 配置：Reality 的目标在回环上（本机域名当目标）时看那个端口有没有人听。Xray 的 7 / 12 写 target，sing-box 的 7 写 handshake
 dc_reset
 printf '%s\n' '{"inbounds":[{"port":443},{"streamSettings":{"realitySettings":{"target":"127.0.0.1:31305"}}}]}' >"${DC_ROOT}/xray/conf/07_VLESS_vision_reality_inbounds.json"
@@ -4864,7 +4883,16 @@ assert_equals "rc=1|${_caTable}|yes|yes|" \
     "$(tail -n 1 <<<"${_out}")|$(cat "${CA_MULTI}")|$([[ -e "${CA_F}/chain_outbound_v6.json" ]] && echo yes || echo no)|$([[ -e "${CA_F}/chain_route.json" ]] && echo yes || echo no)|$(cat "${CA_CALLS}")" \
     "出口机重新配置选批量导入：返回 1，出口表、出站片段与 chain_route.json 都还在，不进导入向导"
 assert_contains "${_out}" "只能加 WARP" "出口机重新配置选批量导入：说明为什么不行"
-rm -f "${CA_MULTI}"
+# 出口机重新配置选逐个添加、一条没配成：旧表连同 chain_route.json 已经清了，收链路流量的那份路由要重新生成并重载
+: >"${CA_CALLS}"
+_caExitRebuild="${_caEntrySetupNew}"$'\n'"${_caEntryStubs}; setupMultiChainInteractive() { rm -f \"\${CHAIN_MULTI_INFO}\"; return 1; }
+    generateMultiChainRouteConfig() { echo \"route:\$([[ -e \"\${CHAIN_MULTI_INFO}\" ]] && echo entry || echo exit-only)\" >>\"\${CA_CALLS}\"; echo regenerated >\"\${SINGBOX_FRAGMENT_DIR}/chain_route.json\"; }
+    singBoxMergeConfig() { echo merge >>\"\${CA_CALLS}\"; }; setupMultiChainEntry; echo rc=\$?"
+_out=$(printf '2\ny\n1\n' | run_ca "${_caExitRebuild}" 2>&1)
+assert_equals "rc=1|no|regenerated|route:exit-only merge reloadCore" \
+    "$(tail -n 1 <<<"${_out}")|$([[ -e "${CA_MULTI}" ]] && echo yes || echo no)|$(cat "${CA_F}/chain_route.json" 2>/dev/null)|$(paste -sd' ' "${CA_CALLS}")" \
+    "出口机重新配置（旧的清了、新的一条没配成）：按没有出口表重新生成 chain_route.json，合并后重载"
+: >"${CA_CALLS}"
 _out=$(printf '2\n' | run_ca "${_caBatchRun}" 2>&1)
 assert_equals "rc=1|no|" "$(tail -n 1 <<<"${_out}")|$([[ -e "${CA_MULTI}" ]] && echo yes || echo no)|$(cat "${CA_CALLS}")" "出口机（还没有出口表）选批量导入：同样拒绝，不进导入向导"
 rm -f "${CA_EXIT}" "${CA_F}/chain_outbound_v6.json" "${CA_F}/chain_route.json"
@@ -8278,7 +8306,7 @@ assert_equals "remove 5000/tcp|revoke 5000 tcp any| ---> CHAIN_PORT_RULE_NOT_FOU
 assert_equals "remove 5000/tcp|revoke 5000 tcp any|rc=0" "$(run_cr 'Status: inactive' 1 1 5000 '')" "收回链式端口（iptables / nft）：收回带标记的就够了，不提示"
 
 # --- revokePort：只删 allowPort 同样参数加的那一条（ufw 整行、firewalld 整项），同端口的别的规则不碰 ---
-RP_FN=$(sed -n '/^revokePort() {/,/^}/p;/^firewalldRichRule() {/,/^}/p;/^allowPort() {/,/^}/p;/^debPackageInstalled() {/,/^}/p;/^inboundDefaultDenies() {/,/^}/p' install.sh)
+RP_FN=$(sed -n '/^revokePort() {/,/^}/p;/^ipv6Hex() {/,/^}/p;/^firewalldRichRule() {/,/^}/p;/^allowPort() {/,/^}/p;/^debPackageInstalled() {/,/^}/p;/^inboundDefaultDenies() {/,/^}/p' install.sh)
 RP_DIR="${MOCK_ROOT}/revokeport"
 # run_rp UFW FIREWALLD CODE → UFW 是 ufw 的状态（active / inactive / alpine 为 OpenRC 上开着，空为没装），FIREWALLD 非空为在跑；
 # 规则存在 RP_DIR 的 ufw（show added 的命令原文）、ports、rich 里，桩出的 ufw / firewall-cmd 照真的加删，加删记在 stderr（被测函数会丢掉 stdout）。打印改动、提示与 CODE 的输出
@@ -8341,6 +8369,12 @@ assert_equals "ufw delete allow from 203.0.113.9 to any port 5000 proto tcp|rc=0
 assert_equals "ufw delete allow 443/tcp|rc=0|1" "$(run_rp inactive '' 'revokePort 443 tcp; echo rc=$?')|$(grep -cx 'ufw allow 8443/tcp' "${RP_DIR}/ufw")" \
     "ufw 关着也删存着的那一条；删 443 不连带 8443"
 assert_equals "ufw delete allow 8443/tcp|rc=1" "$(RP_UFW_FAIL=1 run_rp active '' 'revokePort 8443 tcp; echo rc=$?')" "ufw 删失败：返回 1，调用方照没删到处理"
+# ufw 0.36.2 实测把 IPv6 来源记成小写压缩的写法；存下的来源是用户输入的原文（大写、带前导零）时也要认得出
+rp_reset 'ufw allow from 2001:db8::1 to any port 5000 proto tcp\nufw allow from 2001:db8::2 to any port 5000 proto tcp\nufw allow from 2001:db8::1 to any port 5001 proto tcp\n' '' ''
+assert_equals "ufw delete allow from 2001:db8::1 to any port 5000 proto tcp|rc=0|ufw allow from 2001:db8::2 to any port 5000 proto tcp|ufw allow from 2001:db8::1 to any port 5001 proto tcp" \
+    "$(run_rp active '' 'revokePort 5000 tcp 2001:0DB8:0::0001; echo rc=$?')|$(paste -sd'|' "${RP_DIR}/ufw")" \
+    "ufw：IPv6 来源写法和 ufw 记的不一样也收得掉，别的来源、别的端口留着"
+assert_equals "rc=1|2" "$(run_rp active '' 'revokePort 5000 tcp 2001:db8::9; echo rc=$?')|$(wc -l <"${RP_DIR}/ufw" | tr -d ' ')" "ufw：没有这个 IPv6 来源的规则时算没找到，什么都不删"
 rp_reset 'ufw allow 2222/tcp\n' '' ''
 assert_equals "yellow: ---> UNINSTALL_KEEP_SSH_RULE|rc=0|ufw allow 2222/tcp" "$(RP_SSH=2222 run_rp active '' 'revokePort 2222 tcp; echo rc=$?')|$(cat "${RP_DIR}/ufw")" \
     "sshd 在用的端口：找到了也留着，说一声"
@@ -8892,6 +8926,55 @@ done
 assert_equals "" "$(run_se "")" "SELinux Enforcing：菜单照旧退出"
 assert_equals "" "$(run_se "--dry-run")" "SELinux Enforcing：别的入口照旧退出"
 rm -rf "${SE_STUB}"
+
+# --- doctor 的退出码：有一行 FAIL 就非零（脚本化调用靠它）；WARN 不算 ---
+DR_FN=$(sed -n '/^doctor() {/,/^}/p;/^_doctorRow() {/,/^}/p' install.sh)
+# run_dr STATUS → 九段检查各出一行 pass，系统那段改出 STATUS，打印 doctor 的退出码
+run_dr() {
+    env DR_FN="${DR_FN}" DR_STATUS="$1" V2RAY_LANG=en bash -c '
+        source lib/i18n.sh; source lib/constants.sh; source lib/utils.sh
+        eval "${DR_FN}"
+        for f in $(grep -oE "^    _doctorCheck[A-Za-z]+$" <<<"${DR_FN}"); do eval "${f}() { _doctorRow x pass; }"; done
+        _doctorCheckSystem() { _doctorRow x "${DR_STATUS}"; }
+        doctor >/dev/null; echo "rc=$?"' 2>&1
+}
+assert_equals "9" "$(grep -cE '^    _doctorCheck[A-Za-z]+$' <<<"${DR_FN}")" "doctor：九段检查都认到了"
+assert_equals "rc=1" "$(run_dr fail)" "doctor：有一行 FAIL 退出 1"
+assert_equals "rc=0|rc=0" "$(run_dr warn)|$(run_dr pass)" "doctor：只有 WARN 或全过退出 0"
+
+# --- 计划模式的六个入口：DRY_RUN=1 时打印一行计划就返回 0，后面的真实逻辑一步都不走（没定义的函数一调就有报错输出）---
+for _planFn in unInstall setupChainExit setupChainRelay setupMultiChainEntry selectCoreInstall selectRealityCoreInstall; do
+    _out=$(env PLAN_FN="$(sed -n "/^${_planFn}() {/,/^}/p" install.sh)" PLAN_NAME="${_planFn}" V2RAY_LANG=zh_CN DRY_RUN=1 bash -c '
+        source lib/i18n.sh; source lib/constants.sh; source lib/utils.sh
+        eval "${PLAN_FN}"
+        "${PLAN_NAME}" </dev/null; echo "rc=$?"' 2>&1 | sed 's/\x1b\[[0-9;]*m//g')
+    assert_equals "1|rc=0|2" "$(grep -c '^\[plan\] ' <<<"${_out}")|$(tail -n 1 <<<"${_out}")|$(grep -c . <<<"${_out}")" "计划模式：${_planFn} 只打印计划、返回 0"
+done
+assert_equals "6" "$(grep -c 'if planAction "$(t PLAN_[A-Z_]*)"; then return 0; fi' install.sh)" "计划模式：install.sh 里就这六个入口（多了少了要同步上面的名单与横幅）"
+
+# --- 入口参数：不认识的报用法并退出 2（落进菜单的话 cron 里写错的入口名什么都不做也不报错）；认识的往下走 ---
+ARG_BLOCK=$(awk '/^# 不认识的参数报用法/{f=1} f{print} f && /^esac$/{exit}' install.sh)
+# run_arg ARGS... → 用 install.sh 的那段判断处理 ARGS，打印它的输出与「passed」或退出码
+run_arg() {
+    env ARG_BLOCK="${ARG_BLOCK}" V2RAY_LANG=zh_CN bash -c '
+        source lib/i18n.sh; source lib/constants.sh; source lib/utils.sh
+        (eval "${ARG_BLOCK}"; echo passed)
+        rc=$?; [[ ${rc} -eq 0 ]] || echo "rc=${rc}"' _ "$@" 2>&1 | sed 's/\x1b\[[0-9;]*m//g'
+}
+for _argEntry in "" doctor topo RenewTLS UpdateGeo CarpoolTick CarpoolApply CarpoolCollect --dry-run -n; do
+    assert_equals "passed" "$(run_arg ${_argEntry:+"${_argEntry}"})" "入口参数：「${_argEntry}」认识，往下走"
+done
+assert_equals "passed" "$(run_arg topo --out /root/t.html)" "入口参数：topo 自己的选项不归这里管"
+_out=$(run_arg CarpoolTik)
+assert_contains "${_out}" "rc=2" "入口参数：写错的入口名退出 2，不进菜单"
+assert_contains "${_out}" "不认识的参数：CarpoolTik" "入口参数：报出写错的是哪个，并列出可用的"
+assert_contains "$(run_arg --dry-run doctor)" "rc=2" "入口参数：--dry-run 后面接别的也报用法（以前静默进菜单、不跑 doctor）"
+_entryTop=$(sed -n '/^# 顶层入口分发/,$p' install.sh)
+_entryNames=$(grep -oE '"\$\{cronName\}" == "[A-Za-z]+"' install.sh | grep -oE '"[A-Za-z]+"$' | tr -d '"' | sort -u | paste -sd' ' -)
+assert_equals "CarpoolApply CarpoolTick RenewTLS UpdateGeo" "${_entryNames}" "入口参数：cronFunction 认的入口名都在放行名单里（加了新入口要同步）"
+for _argEntry in ${_entryNames} $(grep -oE '^    (doctor|topo|CarpoolCollect)\)' <<<"${_entryTop}" | tr -d ' )'); do
+    assert_equals "passed" "$(run_arg "${_argEntry}")" "入口参数：分发里有的「${_argEntry}」不被挡"
+done
 
 # doctor 的 SELinux 一行：Enforcing 下核心二进制都是 bin_t 就算通过（代理与定时任务照常跑），没登记上的才警告并点名
 DSE_FN=$(sed -n '/^_doctorCheckSystem() {/,/^}/p' install.sh)

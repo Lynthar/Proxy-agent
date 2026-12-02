@@ -1513,12 +1513,21 @@ firewalldRichRule() {
 # revokePort PORT TYPE [SOURCE_IP] → 删掉 allowPort 同样参数在 ufw / firewalld 上加的那一条，同端口的别的规则不碰；没找到返回 1。
 # 用户事先手加过一模一样的也会被删，只拿它收脚本自己独占的端口。ufw 关着也删（规则存着，一开又生效）；sshd 在用的端口留着
 revokePort() {
-    local ufwRule=() fwdRemove=() rich revoked=1
+    local ufwRule=() fwdRemove=() rich revoked=1 added src=${3:-} want line
     if command -v ufw >/dev/null 2>&1; then
+        added=$(ufw show added 2>/dev/null)
+        # ufw 把 IPv6 来源记成规范写法（小写、压缩），照存下的原文比认不出、收不掉：按 ipv6Hex 找到它记的那个写法
+        if [[ "${src}" == *:* ]] && want=$(ipv6Hex "${src}"); then
+            while read -r line; do
+                [[ "${line}" == "ufw allow from "*" to any port $1 proto $2" ]] || continue
+                line=${line#ufw allow from }
+                [[ "$(ipv6Hex "${line%% *}")" == "${want}" ]] && src=${line%% *} && break
+            done <<<"${added}"
+        fi
         ufwRule=(allow "$1/$2")
-        [[ -n "${3:-}" ]] && ufwRule=(allow from "$3" to any port "$1" proto "$2")
-        # show added 列的是加规则时的命令原文；ufw 删不存在的规则也返回 0，不先查就分不清删没删到
-        ufw show added 2>/dev/null | grep -xF "ufw ${ufwRule[*]}" >/dev/null || ufwRule=()
+        [[ -n "${src}" ]] && ufwRule=(allow from "${src}" to any port "$1" proto "$2")
+        # show added 列的是 ufw 记下的命令；ufw 删不存在的规则也返回 0，不先查就分不清删没删到
+        grep -xF "ufw ${ufwRule[*]}" <<<"${added}" >/dev/null || ufwRule=()
     fi
     if systemctl is-active --quiet firewalld 2>/dev/null; then
         if [[ -n "${3:-}" ]]; then
@@ -13083,10 +13092,23 @@ setupMultiChainEntry() {
     else
         setupMultiChainBatch || rc=$?
     fi
-    # 旧出口表清了、新的一条都没配成：Xray 还接着那条已经不在的桥，拆掉；留着的话下次重启它所有人断线
-    if [[ ${rc} -ne 0 && ! -f "${CHAIN_MULTI_INFO}" && -f "${XRAY_CONF_DIR}/chain_outbound.json" ]]; then
-        rm -f "${XRAY_CONF_DIR}/chain_outbound.json"
-        echoContent yellow " ---> $(t CHAIN_REMOVE_XRAY_DONE)"
+    # 旧出口表清了、新的一条都没配成：Xray 还接着那条已经不在的桥，拆掉；留着的话下次重启它所有人断线。
+    # 出口机清表时把收链路流量的 chain_route.json 也删了，重新生成：没有它那一路少了 sniff、地址族策略和解析器
+    local settle=
+    if [[ ${rc} -ne 0 && ! -f "${CHAIN_MULTI_INFO}" ]]; then
+        if [[ -f "${XRAY_CONF_DIR}/chain_outbound.json" ]]; then
+            rm -f "${XRAY_CONF_DIR}/chain_outbound.json"
+            echoContent yellow " ---> $(t CHAIN_REMOVE_XRAY_DONE)"
+            settle=1
+        fi
+        if [[ -n "${reconfigure}" ]] && chainIsExitMachine; then
+            if ! generateMultiChainRouteConfig || ! singBoxMergeConfig; then
+                echoContent yellow " ---> $(t CHAIN_EXIT_ROUTE_REBUILD_WARN)"
+            fi
+            settle=1
+        fi
+    fi
+    if [[ -n "${settle}" ]]; then
         reloadCore
     fi
     return "${rc}"
@@ -18599,6 +18621,14 @@ _doctorCheckCore() {
     else
         _doctorRow "$(t DOCTOR_CHECK_PROCESS)" fail "not running"
     fi
+    # Xray 机上片段里还有入站的 sing-box 是旁挂（6 / 9、链式的桥与出口）：它停了这几样全断，上面几行却都是绿的
+    if [[ "${coreKind}" == "1" ]] && singBoxFragmentsHaveInbounds; then
+        if singBoxDaemonRunning; then
+            _doctorRow "$(t DOCTOR_CHECK_SIDECAR)" pass "sing-box running"
+        else
+            _doctorRow "$(t DOCTOR_CHECK_SIDECAR)" fail "sing-box not running"
+        fi
+    fi
 
     local stale
     stale=$(coresStartedByOtherVersion)
@@ -18633,12 +18663,23 @@ _doctorCheckConfig() {
             done
             shopt -u nullglob
         fi
+        # JSON 都读得懂之后再让内核整份校验一遍：字段写错、片段之间对不上，语法检查看不出来，Xray 却起不来
+        local testOut
         if [[ "${total}" -eq 0 ]]; then
             _doctorRow "$(t DOCTOR_CHECK_CONFIG)" warn "no JSON files in ${confDir}"
-        elif [[ "${bad}" -eq 0 ]]; then
+        elif [[ "${bad}" -gt 0 ]]; then
+            _doctorRow "$(t DOCTOR_CHECK_CONFIG)" fail "${bad}/${total} invalid: ${badList}"
+        elif testOut=$(xrayConfigTest); then
             _doctorRow "$(t DOCTOR_CHECK_CONFIG)" pass "${total} files OK"
         else
-            _doctorRow "$(t DOCTOR_CHECK_CONFIG)" fail "${bad}/${total} invalid: ${badList}"
+            _doctorRow "$(t DOCTOR_CHECK_CONFIG)" fail "xray run -test: $(grep -v '^$' <<<"${testOut}" | tail -n 1)"
+        fi
+        if singBoxFragmentsHaveInbounds; then
+            if [[ -f "${SINGBOX_MERGED_CONFIG}" ]] && "${SINGBOX_BIN}" check -c "${SINGBOX_MERGED_CONFIG}" >/dev/null 2>&1; then
+                _doctorRow "$(t DOCTOR_CHECK_SIDECAR_CONFIG)" pass "sing-box check OK"
+            else
+                _doctorRow "$(t DOCTOR_CHECK_SIDECAR_CONFIG)" fail "sing-box check failed: ${SINGBOX_MERGED_CONFIG}"
+            fi
         fi
     else
         local mergedConfig="${SINGBOX_MERGED_CONFIG}"
@@ -19642,6 +19683,21 @@ topoCommand() {
 
 # source 提供函数和布局常量；调用方在独立 Bash 子进程里显式 initVar 并设置生成参数。
 [[ "${BASH_SOURCE[0]}" == "$0" ]] || return 0
+
+# 不认识的参数报用法、退出 2：落进菜单的话，cron 里写错的入口名什么都不做也不报错。--dry-run 后面不接别的
+case "${1:-}" in
+    "" | doctor | topo | RenewTLS | UpdateGeo | CarpoolTick | CarpoolApply | CarpoolCollect) ;;
+    --dry-run | -n)
+        if [[ $# -gt 1 ]]; then
+            echoContent red " ---> $(t USAGE_UNKNOWN_COMMAND "$*")"
+            exit 2
+        fi
+        ;;
+    *)
+        echoContent red " ---> $(t USAGE_UNKNOWN_COMMAND "$1")"
+        exit 2
+        ;;
+esac
 
 _load_version
 initVar "${1:-}"
