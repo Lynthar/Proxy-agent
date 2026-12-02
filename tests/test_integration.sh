@@ -3594,7 +3594,20 @@ mkdir -p "${CP_ROOT}/subscribe_remote" && echo 'b.example:443:hk' >"${CP_ROOT}/s
 run_cp "${SUBSCRIBE_FN}; ${CP_SUB_STUBS}; ${CP_WGET_OK}"'; updateRemoteSubscribe() { echo "  - {name: $2_hk}" >>"${SUBSCRIBE_DIR}/clashMeta/$1"; }; subscribe false true' >/dev/null 2>&1
 assert_equals "proxies:|  - {name: zed}|  - {name: zed_hk}" "$(paste -sd'|' "${CP_ROOT}/subscribe/clashMeta/${CP_ZED_MD5}")" \
     "subscribe（聚合了其他机器）：Clash 节点文件里本机与远端的节点都在"
+# cp_sub_remote INPUT ARGS → 喂 INPUT 跑 subscribe ARGS，打印「说没说这次不更新|每个人交给 updateRemoteSubscribe 的模式」
+cp_sub_remote() {
+    local out
+    rm -f "${CP_ROOT}/remote.calls"
+    out=$(printf '%b' "$1" | run_cp "${SUBSCRIBE_FN}; ${CP_SUB_STUBS}; ${CP_WGET_OK}"'; updateRemoteSubscribe() { echo "$2:$3" >>"${PROXY_AGENT_DIR}/remote.calls"; }; subscribe '"$2" 2>&1)
+    echo "$(grep -c '这次不更新' <<<"${out}")|$(sort -u "${CP_ROOT}/remote.calls" 2>/dev/null | paste -sd, -)"
+}
+assert_equals "0|alice:fetch,zed:fetch" "$(cp_sub_remote '\ny\n' '"" true')" "subscribe 手动重建：对「是否更新」答 y，去拉其他机器的"
+assert_equals "1|alice:cached,zed:cached" "$(cp_sub_remote '\nn\n' '"" true')" "subscribe 手动重建：答 n 不去拉，只用上次拉到的，并说一声"
+assert_equals "1|alice:cached,zed:cached" "$(cp_sub_remote '\n\n' '"" true')" "subscribe 手动重建：直接回车同答 n"
+assert_equals "0|alice:fetch,zed:fetch" "$(cp_sub_remote '' 'false true')" "subscribe 静默：不问，照常去拉其他机器的"
 rm -rf "${CP_ROOT}/subscribe_remote"
+assert_equals "0|" "$(cp_sub_remote '\n' '"" true')" "subscribe 手动重建：没并其他机器时不问也不调"
+unset -f cp_sub_remote
 
 # 只装 16：通用订阅不收它，Clash 与 sing-box 订阅照常生成；入站里没有域名，链接用订阅自己的 server_name
 DEFAULT_B64_FN=$(sed -n '/^defaultBase64Code() {/,/^}/p' install.sh)
@@ -5540,12 +5553,13 @@ rs_reset() {
     echo '[{"tag": "alice-out", "type": "vless"}]' >"${RS_ROOT}/subscribe_local/sing-box/alice"
     echo 'b.example:443:hk' >"${RS_ROOT}/subscribe_remote/remoteSubscribeUrl"
 }
-# rs_run MODE [CMD] → 原文执行 updateRemoteSubscribe（alice），curl 是桩：MODE 是 HTTP 状态码（200 回三种格式的真内容），html 是 200 回网页，
-# down 是没连上；按格式顺序打印每行提示的「颜色:种类」，逗号隔开
+# rs_run MODE [CMD] [ARG] → 原文执行 updateRemoteSubscribe（alice，ARG 是它的第三个参数），curl 是桩：MODE 是 HTTP 状态码（200 回三种格式的真内容），
+# html 是 200 回网页，down 是没连上；按格式顺序打印每行提示的「颜色:种类」，逗号隔开
 rs_run() {
-    env PROXY_AGENT_DIR="${RS_ROOT}" RS_FN="${RS_FN}" RS_MODE="$1" RS_MD5="${RS_MD5}" V2RAY_LANG=zh_CN bash -c '
+    env PROXY_AGENT_DIR="${RS_ROOT}" RS_FN="${RS_FN}" RS_MODE="$1" RS_MD5="${RS_MD5}" RS_ARG="${3:-}" V2RAY_LANG=zh_CN bash -c '
         source lib/i18n.sh; source lib/constants.sh; source lib/utils.sh; source lib/json-utils.sh
         eval "${RS_FN}"
+        : >"${PROXY_AGENT_DIR}/out"
         echoContent() { echo "$1 $2" >>"${PROXY_AGENT_DIR}/out"; }
         curl() {
             local out= url=
@@ -5564,7 +5578,7 @@ rs_run() {
             [[ "${RS_MODE}" == html ]] && printf 200 || printf "%s" "${RS_MODE}"
         }
         '"${2:-}"'
-        updateRemoteSubscribe "${RS_MD5}" alice' >/dev/null 2>&1
+        updateRemoteSubscribe "${RS_MD5}" alice "${RS_ARG}"' >/dev/null 2>&1
     sed -E 's/^([a-z]+) .*(已并入|上没有|沿用|以前也没拉到过).*/\1:\2/; s/已并入/merged/; s/上没有/missing/; s/沿用/cached/; s/以前也没拉到过/unreachable/' "${RS_ROOT}/out" | paste -sd, -
     rm -f "${RS_ROOT}/out"
 }
@@ -5590,6 +5604,12 @@ assert_equals "yellow:missing,yellow:missing,yellow:missing|${RS_LOCAL}|none" "$
     "其他机器订阅：对方答 404（那台上没有这个人）不并、删掉存的"
 rs_reset
 assert_equals "yellow:unreachable,yellow:unreachable,yellow:unreachable|${RS_LOCAL}" "$(rs_run down)|$(rs_nodes)" "其他机器订阅：没连上、以前也没拉到过，这次不含那台的节点"
+rs_reset
+assert_equals "|${RS_LOCAL}" "$(rs_run 200 '' cached)|$(rs_nodes)" "其他机器订阅：说了不更新就不去拉（那台这时拉得到也不拉），以前没拉到过的不含"
+rs_run 200 >/dev/null
+rs_reset
+assert_equals "|${RS_MERGED}|3" "$(rs_run 404 '' cached)|$(rs_nodes)|$(find "${RS_ROOT}/subscribe_remote/cache" -type f | grep -c .)" \
+    "其他机器订阅：说了不更新，三种格式都用上次拉到的，不逐条提示；那台这时答 404 也不删存的"
 rs_reset
 rs_run 200 >/dev/null
 rs_reset

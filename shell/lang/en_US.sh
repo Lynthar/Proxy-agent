@@ -924,6 +924,7 @@ MSG_REMOTE_SUBSCRIBE_MERGED="Merged the nodes from %s into the subscription of %
 MSG_REMOTE_SUBSCRIBE_MISSING="%s has no nodes for the subscription of %s (%s)"
 MSG_REMOTE_SUBSCRIBE_CACHED="Could not reach %s this time; the subscription of %s (%s) keeps the nodes fetched from it last time"
 MSG_REMOTE_SUBSCRIBE_UNREACHABLE="Could not reach %s this time and nothing was fetched from it before; the subscription of %s (%s) leaves its nodes out for now"
+MSG_REMOTE_SUBSCRIBE_NOT_UPDATED="Not updating the nodes from other machines: subscriptions keep what was fetched last time, and leave out any machine never fetched from"
 MSG_SINGBOX_DOMAIN_STRATEGY_MIGRATED="Migrated legacy outbound domain_strategy to domain_resolver (field removed since sing-box 1.14)"
 MSG_SINGBOX_MERGE_FAILED_KEPT="sing-box could not merge the new config (reason above), so this change is not in effect; it keeps running on the previous config"
 MSG_SINGBOX_RULESET_HTTP_CLIENT_MIGRATED="Migrated rule_set download_detour to http_client (deprecated since sing-box 1.14, refused from 1.15)"

@@ -17383,11 +17383,16 @@ subscribe() {
         rm -rf ${SUBSCRIBE_DIR}/default/*
         rm -rf ${SUBSCRIBE_DIR}/clashMeta/*
         if [[ -n $(ls ${SUBSCRIBE_LOCAL_DIR}/default/) ]]; then
+            # remoteMode：空 = 没并其他机器；fetch = 去拉；cached = 答了不更新，只用上次拉到的
+            local remoteMode= updateOtherSubscribeStatus=
             if [[ -f "${SUBSCRIBE_REMOTE_DIR}/remoteSubscribeUrl" && -n $(cat "${SUBSCRIBE_REMOTE_DIR}/remoteSubscribeUrl") ]]; then
+                remoteMode=fetch
                 if [[ -z "${renewSalt}" ]]; then
                     read -r -p "读取到其他订阅，是否更新？[y/n]" updateOtherSubscribeStatus
-                else
-                    updateOtherSubscribeStatus=y
+                    if ! isYesInput "${updateOtherSubscribeStatus}"; then
+                        remoteMode=cached
+                        echoContent yellow " ---> $(t REMOTE_SUBSCRIBE_NOT_UPDATED)"
+                    fi
                 fi
             fi
             local subscribePortLocal="${subscribePort}"
@@ -17424,8 +17429,8 @@ subscribe() {
                 if [[ -f "${SUBSCRIBE_LOCAL_DIR}/clashMeta/${email}" ]]; then
                     { echo "proxies:"; cat "${SUBSCRIBE_LOCAL_DIR}/clashMeta/${email}"; } >"${SUBSCRIBE_DIR}/clashMeta/${emailMd5}"
                 fi
-                if isYesInput "${updateOtherSubscribeStatus}"; then
-                    updateRemoteSubscribe "${emailMd5}" "${email}"
+                if [[ -n "${remoteMode}" ]]; then
+                    updateRemoteSubscribe "${emailMd5}" "${email}" "${remoteMode}"
                 fi
                 local base64Result
                 base64Result=$(base64 < "${SUBSCRIBE_DIR}/default/${emailMd5}" | tr -d '\n')
@@ -17559,10 +17564,11 @@ remoteSubscribeTake() {
     printf '%s\n' "${nodes}"
 }
 
-# updateRemoteSubscribe MD5 NAME → 把列表里每台其他机器上这个人的节点并进本机订阅：clashMeta、default 追加到发布的文件，
-# sing-box 并进本地那份（随后由 subscribe 合成）。这次没连上的机器沿用上次拉到的，订阅里不掉它的节点
+# updateRemoteSubscribe MD5 NAME [MODE] → 把列表里每台其他机器上这个人的节点并进本机订阅：clashMeta、default 追加到发布的文件，
+# sing-box 并进本地那份（随后由 subscribe 合成）。这次没连上的机器沿用上次拉到的，订阅里不掉它的节点；
+# MODE 是 cached 时不去拉，每台都只用上次拉到的
 updateRemoteSubscribe() {
-    local emailMD5=$1 email=$2 line serverAlias remoteUrl subscribeType cacheDir format nodes rc
+    local emailMD5=$1 email=$2 mode=$3 line serverAlias remoteUrl subscribeType cacheDir format nodes rc
     local singBoxLocal="${SUBSCRIBE_LOCAL_DIR}/sing-box/${email}"
     while read -r line; do
         serverAlias=$(echo "${line}" | awk -F "[:]" '{print $3}')
@@ -17570,15 +17576,19 @@ updateRemoteSubscribe() {
         subscribeType=$(echo "${line}" | awk -F "[:]" '{print $4}')
         cacheDir=$(remoteSubscribeCacheDir "${line}")
         for format in clashMeta default sing-box; do
-            rc=0
-            nodes=$(remoteSubscribeTake "${format}" "${subscribeType:-https}://${remoteUrl}" "${emailMD5}" "${email}" "${serverAlias}" \
-                "${cacheDir}/${format}/${email}") || rc=$?
-            case ${rc} in
-                0) echoContent green " ---> $(t REMOTE_SUBSCRIBE_MERGED "${remoteUrl}" "${email}" "${format}")" ;;
-                1) echoContent yellow " ---> $(t REMOTE_SUBSCRIBE_MISSING "${remoteUrl}" "${email}" "${format}")" ;;
-                2) echoContent yellow " ---> $(t REMOTE_SUBSCRIBE_CACHED "${remoteUrl}" "${email}" "${format}")" ;;
-                *) echoContent yellow " ---> $(t REMOTE_SUBSCRIBE_UNREACHABLE "${remoteUrl}" "${email}" "${format}")" ;;
-            esac
+            if [[ "${mode}" == cached ]]; then
+                nodes=$(cat "${cacheDir}/${format}/${email}" 2>/dev/null) || nodes=
+            else
+                rc=0
+                nodes=$(remoteSubscribeTake "${format}" "${subscribeType:-https}://${remoteUrl}" "${emailMD5}" "${email}" "${serverAlias}" \
+                    "${cacheDir}/${format}/${email}") || rc=$?
+                case ${rc} in
+                    0) echoContent green " ---> $(t REMOTE_SUBSCRIBE_MERGED "${remoteUrl}" "${email}" "${format}")" ;;
+                    1) echoContent yellow " ---> $(t REMOTE_SUBSCRIBE_MISSING "${remoteUrl}" "${email}" "${format}")" ;;
+                    2) echoContent yellow " ---> $(t REMOTE_SUBSCRIBE_CACHED "${remoteUrl}" "${email}" "${format}")" ;;
+                    *) echoContent yellow " ---> $(t REMOTE_SUBSCRIBE_UNREACHABLE "${remoteUrl}" "${email}" "${format}")" ;;
+                esac
+            fi
             [[ -n "${nodes}" ]] || continue
             case "${format}" in
                 clashMeta) printf '%s\n' "${nodes}" >>"${SUBSCRIBE_DIR}/clashMeta/${emailMD5}" ;;
