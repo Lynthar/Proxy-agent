@@ -3748,6 +3748,56 @@ assert_equals "handleXray stop|start 26.11.9| ---> 更新失败，已恢复更�
     "$(run_ux_fail fail | paste -sd' ' -)" "updateXray（换回去的旧内核也起不来）：照常退出，盘上留的是旧二进制"
 rm -rf "${UX_ROOT}"
 
+# sing-box 升级（菜单 16 → 2 → 1 与安装流程里的「是否更新」）：新版本起过一次才删备份，起不来换回旧版（原文执行，下载、解包、起停是桩）。
+# run_su [MODE] → 打印起停与提示、返回码，再打印盘上版本、备份在不在、进程在不在。MODE：merge 新版合并不过（旧进程没停）、
+# start 新版起不来、oldfail 新旧都起不来、dl 下载失败
+SU_ROOT="${MOCK_ROOT}/update-singbox.root"
+SU_FN=$(sed -n '/^readInstallType() {/,/^}/p;/^singBoxFragmentsHaveInbounds() {/,/^}/p;/^singBoxWanted() {/,/^}/p;/^singBoxInstalledVersion() {/,/^}/p;/^installSingBox() {/,/^}/p' install.sh)
+run_su() {
+    rm -rf "${SU_ROOT}" && mkdir -p "${SU_ROOT}/sing-box/conf/config"
+    echo '{}' >"${SU_ROOT}/sing-box/conf/config.json"
+    echo '{"inbounds":[{"type":"vless"}]}' >"${SU_ROOT}/sing-box/conf/config/07_VLESS_vision_reality_inbounds.json"
+    printf '#!/bin/sh\necho "sing-box version 1.13.0"\n' >"${SU_ROOT}/sing-box/sing-box"
+    chmod +x "${SU_ROOT}/sing-box/sing-box"
+    : >"${SU_ROOT}/daemon"
+    env PROXY_AGENT_DIR="${SU_ROOT}" SU_FN="${SU_FN}" SU_MODE="${1:-}" V2RAY_LANG=zh_CN bash -c '
+        source lib/i18n.sh; source lib/constants.sh; source lib/utils.sh; source lib/json-utils.sh
+        eval "${SU_FN}"
+        log() { echo "$*" >>"${PROXY_AGENT_DIR}/calls"; }
+        curl() { echo "[{\"tag_name\":\"v1.14.6\",\"prerelease\":false}]"; }
+        wget() { local a; [[ "${SU_MODE}" != dl ]] || return 1; for a in "$@"; do [[ "${a}" != https://* ]] || echo x >"${SINGBOX_DIR}/${a##*/}"; done; }
+        releaseAssetSHA256() { echo deadbeef; }
+        verifySHA256() { return 0; }
+        tar() { mkdir -p "${SINGBOX_DIR}/sing-box-1.14.6-linux-amd64" && printf "#!/bin/sh\necho \"sing-box version 1.14.6\"\n" >"${SINGBOX_DIR}/sing-box-1.14.6-linux-amd64/sing-box"; }
+        singBoxDaemonRunning() { [[ -f "${PROXY_AGENT_DIR}/daemon" ]]; }
+        handleSingBox() {
+            local v; v=$(singBoxInstalledVersion)
+            log "start ${v} coreKind=${coreKind}"
+            case "${SU_MODE}:${v}" in
+                merge:1.14.6) exit 1 ;;
+                start:1.14.6 | oldfail:*) rm -f "${PROXY_AGENT_DIR}/daemon"; exit 1 ;;
+            esac
+            : >"${PROXY_AGENT_DIR}/daemon"
+        }
+        echoContent() { log "$2"; }
+        singBoxCoreCPUVendor=-linux-amd64 release=debian prereleaseStatus=false
+        installSingBox 1 <<<y; log "rc=$?"' >/dev/null 2>&1
+    grep -E '^(start|rc=)| ---> 更新失败' "${SU_ROOT}/calls" | paste -sd'|' -
+    echo "|$(singBoxVersionAt "${SU_ROOT}")|$([[ -e "${SU_ROOT}/sing-box/sing-box.update-bak" ]] && echo bak || echo nobak)|$([[ -e "${SU_ROOT}/daemon" ]] && echo running || echo stopped)"
+}
+singBoxVersionAt() { "$1/sing-box/sing-box" version | awk '{print $3}'; }
+assert_equals "start 1.14.6 coreKind=2|rc=0 |1.14.6|nobak|running" "$(run_su | paste -sd' ' -)" \
+    "sing-box 升级：重读安装态后在新版本上起一次，起来了才删备份"
+assert_equals "start 1.14.6 coreKind=2| ---> 更新失败，已恢复更新前的二进制|rc=1 |1.13.0|nobak|running" "$(run_su merge | paste -sd' ' -)" \
+    "sing-box 升级（新版合并不过）：换回旧二进制，旧进程照跑、不再重起，返回 1"
+assert_equals "start 1.14.6 coreKind=2| ---> 更新失败，已恢复更新前的二进制|start 1.13.0 coreKind=2|rc=1 |1.13.0|nobak|running" \
+    "$(run_su start | paste -sd' ' -)" "sing-box 升级（新版起不来）：换回旧二进制再起，返回 1"
+assert_equals "start 1.14.6 coreKind=2| ---> 更新失败，已恢复更新前的二进制|start 1.13.0 coreKind=2|rc=1 |1.13.0|nobak|stopped" \
+    "$(run_su oldfail | paste -sd' ' -)" "sing-box 升级（换回去的旧版也起不来）：返回 1，盘上留的是旧二进制"
+assert_equals " ---> 更新失败，已恢复更新前的二进制|rc=1 |1.13.0|nobak|running" "$(run_su dl | paste -sd' ' -)" \
+    "sing-box 升级（下载失败）：不起不停，换回旧二进制"
+rm -rf "${SU_ROOT}"
+
 # --- 用量头：成员的用量写进 subscribe.conf include 的 map；用量变化每小时至多重载一次，成员、配额、到期变了立刻生效 ---
 cp_reset_tree
 printf '%s\n' '# proxy-agent subscribe.conf r3' 'map $uri $paSubUserinfo {' '}' 'server {' '    listen 12345 ssl;' '}' >"${CP_ROOT}/nginx/subscribe.conf"

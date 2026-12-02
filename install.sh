@@ -3896,13 +3896,22 @@ installSingBox() {
                 # 先挪走而不是删掉：下载/校验失败时恢复原二进制，避免服务下次重启后拉不起来
                 local singBoxUpgradeBakBin="${SINGBOX_DIR}/sing-box.update-bak"
                 mv -f ${SINGBOX_BIN} "${singBoxUpgradeBakBin}"
-                if installSingBox "$1"; then
-                    rm -f "${singBoxUpgradeBakBin}"
-                    return 0
+                if ! installSingBox "$1"; then
+                    mv -f "${singBoxUpgradeBakBin}" ${SINGBOX_BIN}
+                    echoContent red " ---> $(t UPDATE_CORE_FAIL_RESTORED)"
+                    return 1
                 fi
-                mv -f "${singBoxUpgradeBakBin}" ${SINGBOX_BIN}
-                echoContent red " ---> $(t UPDATE_CORE_FAIL_RESTORED)"
-                return 1
+                # 新版本可能不认现在的配置，备份留到它起来之后才删；内层开头读不到挪走的二进制，安装态要重读
+                readInstallType
+                if singBoxWanted && ! (handleSingBox start); then
+                    mv -f "${singBoxUpgradeBakBin}" ${SINGBOX_BIN}
+                    echoContent red " ---> $(t UPDATE_CORE_FAIL_RESTORED)"
+                    # 合并没过时旧进程没停，仍按原配置在跑；停了才用旧版再起
+                    singBoxDaemonRunning || (handleSingBox start)
+                    return 1
+                fi
+                rm -f "${singBoxUpgradeBakBin}"
+                return 0
             fi
         fi
     fi
@@ -18237,8 +18246,8 @@ singBoxVersionManageMenu() {
         touch "${singBoxConfigPath}../box.log" >/dev/null 2>&1
     fi
     if [[ "${selectSingBoxType}" == "1" ]]; then
+        # 升级了的话 installSingBox 已在新版本上起过，没升级就不动
         installSingBox 1 || { echoContent red "\n ---> sing-box 安装失败"; exit 1; }
-        handleSingBox start
     elif [[ "${selectSingBoxType}" == "2" ]]; then
         handleSingBox stop
     elif [[ "${selectSingBoxType}" == "3" ]]; then
