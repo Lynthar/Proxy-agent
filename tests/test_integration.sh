@@ -3551,9 +3551,9 @@ assert_equals "2|MERGE" "$(grep -c '^3\.' <<<"${_out}")|$(grep -x MERGE <<<"${_o
 HANDLE_XRAY_FN=$(sed -n '/^handleXray() {/,/^}/p' install.sh)
 assert_equals "1" "$(grep -c 'ensureCarpoolXray' <<<"${HANDLE_XRAY_FN}")" "handleXray start 里挂了 ensureCarpoolXray"
 assert_equals "1" "$(grep -c 'carpoolCollectBeforeStop' <<<"${HANDLE_XRAY_FN}")" "handleXray stop 里挂了采集钩子"
-assert_equals "CarpoolCollect) carpoolCollectBeforeStop checkForUpdates" \
-    "$(sed -n '/^# 顶层入口分发/,$p' install.sh | grep -oE 'CarpoolCollect\)|carpoolCollectBeforeStop|checkForUpdates' | paste -sd' ' -)" \
-    "入口：服务停止钩子 CarpoolCollect 在更新检查之前分发（关机途中网络可能已断）"
+assert_equals "CarpoolCollect) carpoolCollectBeforeStop cronFunction checkForUpdates" \
+    "$(sed -n '/^# 顶层入口分发/,$p' install.sh | grep -oE 'CarpoolCollect\)|carpoolCollectBeforeStop|cronFunction|checkForUpdates' | paste -sd' ' -)" \
+    "入口：服务停止钩子 CarpoolCollect 与定时任务（在 cronFunction 里退出）都在更新检查之前分发：关机途中网络可能已断，GitHub 不通时 tick 不必等"
 assert_equals "ensureCarpoolXray migrateChainEntryState legacyRoutingClear handleSingBox writeXrayChainConfig writeXrayRouting" \
     "$(sed 's/legacyRoutingCleared//g' <<<"${HANDLE_XRAY_FN}" | grep -oE 'ensureCarpoolXray|migrateChainEntryState|legacyRoutingClear|handleSingBox|writeXrayChainConfig|writeXrayRouting' | paste -sd' ' -)" \
     "handleXray start：拼车之后先转旧入口状态、清旧分流工具的文件（改了连 sing-box 一起重启），再整份生成路由（接了链式的连桥的出站一起）"
@@ -6463,6 +6463,40 @@ run_upg ssl >/dev/null
 assert_contains "$(head -1 "${UPG_CONF}")" "server {" "订阅升级：https 订阅的证书不在了就不动（重写会降成 http）"
 run_upg ssl 0 cert >/dev/null
 assert_equals "server_name sub.example.org;|yes" "$(grep -m1 -o 'server_name [^ ]*' "${UPG_CONF}")|$(grep -m1 listen "${UPG_CONF}" | grep -q 'listen 50188 ssl' && echo yes)" "订阅升级：https 订阅重写后仍是 https、域名不变"
+
+echo ""
+
+echo -e "${YELLOW}=== 测试进菜单时的更新检查：一天最多查一次，查没查到都记进缓存 ===${NC}"
+
+CFU_ROOT="${MOCK_ROOT}/cfu.root"
+CFU_FN=$(sed -n '/^compareVersions() {/,/^}/p;/^checkForUpdates() {/,/^}/p' install.sh)
+# cfu [API] [ENV] → 原文执行 checkForUpdates，查 GitHub 是桩（API 为空即查不通），本版 v1.6.0；打印「返回码|查了几次|缓存内容|LATEST_VERSION」
+cfu() {
+    : >"${CFU_ROOT}.calls"
+    env PROXY_AGENT_DIR="${CFU_ROOT}" CFU_FN="${CFU_FN}" CFU_API="${1:-}" CFU_CALLS="${CFU_ROOT}.calls" ${2:-} bash -c '
+        source lib/i18n.sh; source lib/constants.sh; source lib/utils.sh
+        eval "${CFU_FN}"
+        getLatestReleaseVersion() { echo x >>"${CFU_CALLS}"; echo "${CFU_API}"; }
+        SCRIPT_VERSION=v1.6.0
+        checkForUpdates; rc=$?
+        echo "${rc}|$(grep -c . "${CFU_CALLS}")|$(cat "${PROXY_AGENT_DIR}/latest_version_cache" 2>/dev/null || echo none)|${LATEST_VERSION:-}"'
+}
+# cfu_age → 缓存改成 25 小时前写的
+cfu_age() { touch -d "@$(($(date +%s) - 90000))" "${CFU_ROOT}/latest_version_cache"; }
+rm -rf "${CFU_ROOT}" && mkdir -p "${CFU_ROOT}"
+assert_equals "1|1||" "$(cfu)" "更新检查：GitHub 不通，查一次，记下空缓存"
+assert_equals "1|0||" "$(cfu v1.7.0)" "更新检查：上次没查到，一天之内也不再查（GitHub 不通时不再每次进菜单都等超时）"
+cfu_age
+assert_equals "0|1|v1.7.0|v1.7.0" "$(cfu v1.7.0)" "更新检查：缓存过了一天重新查，查到新版本记下、导出给菜单头"
+assert_equals "0|0|v1.7.0|v1.7.0" "$(cfu v9.9.9)" "更新检查：一天之内用缓存里的版本，不查"
+cfu_age
+assert_equals "1|1|v1.6.0|" "$(cfu v1.6.0)" "更新检查：已是最新，记下、不提示"
+cfu_age
+assert_equals "1|1||" "$(cfu '<html>rate limited')" "更新检查：查回来的不是版本号，当没查到记空"
+rm -f "${CFU_ROOT}/latest_version_cache"
+assert_equals "0|1|none|v1.7.0" "$(cfu v1.7.0 DRY_RUN=1)" "更新检查：dry-run 照查，不写缓存"
+rm -rf "${CFU_ROOT}"
+assert_equals "0|1|none|v1.7.0" "$(cfu v1.7.0)" "更新检查：安装根不在时照查，不写缓存"
 
 echo ""
 

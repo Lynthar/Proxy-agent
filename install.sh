@@ -368,39 +368,28 @@ compareVersions() {
     fi
 }
 
-# 检查更新并显示提示
-# 启动路径的更新检查带 24h 本地缓存——GitHub 不通时不必每次打开菜单都等满 curl 超时；
-# 手动更新入口（updateV2RayAgent）直接调 getLatestReleaseVersion，不走缓存
+# checkForUpdates → 0 = 有新版本（LATEST_VERSION 导出给菜单头）。一天最多查一次，查到的版本与没查到（空文件）都进缓存：
+# GitHub 不通时不必每次打开菜单都等满 curl 超时。手动更新入口（updateV2RayAgent）直接调 getLatestReleaseVersion，不走缓存
 checkForUpdates() {
-    local latestVersion=
+    local latestVersion= cacheMtime
     local cacheFile="${PROXY_AGENT_DIR}/latest_version_cache"
 
-    if [[ -f "${cacheFile}" ]]; then
-        local cacheMtime cacheAge
-        cacheMtime=$(stat -c %Y "${cacheFile}" 2>/dev/null || echo 0)
-        cacheAge=$(($(date +%s) - cacheMtime))
-        if [[ ${cacheAge} -lt 86400 ]]; then
-            latestVersion=$(cat "${cacheFile}")
-            if ! [[ "${latestVersion}" =~ ^v[0-9][0-9.]*$ ]]; then
-                latestVersion=
-            fi
-        fi
-    fi
-
-    if [[ -z "${latestVersion}" ]]; then
+    cacheMtime=$(stat -c %Y "${cacheFile}" 2>/dev/null) || cacheMtime=
+    if [[ -n "${cacheMtime}" ]] && (($(date +%s) - cacheMtime < 86400)); then
+        latestVersion=$(cat "${cacheFile}")
+    else
         latestVersion=$(getLatestReleaseVersion)
-        if [[ "${latestVersion}" =~ ^v[0-9][0-9.]*$ ]] && [[ -d ${PROXY_AGENT_DIR} ]] && ! isDryRun; then
-            echo "${latestVersion}" >"${cacheFile}"
+        [[ "${latestVersion}" =~ ^v[0-9][0-9.]*$ ]] || latestVersion=
+        if [[ -d ${PROXY_AGENT_DIR} ]] && ! isDryRun; then
+            printf '%s\n' "${latestVersion}" >"${cacheFile}"
         fi
     fi
 
-    if [[ -n "${latestVersion}" ]]; then
-        if compareVersions "${SCRIPT_VERSION}" "${latestVersion}"; then
-            export LATEST_VERSION="${latestVersion}"
-            return 0  # 有新版本
-        fi
+    if [[ "${latestVersion}" =~ ^v[0-9][0-9.]*$ ]] && compareVersions "${SCRIPT_VERSION}" "${latestVersion}"; then
+        export LATEST_VERSION="${latestVersion}"
+        return 0
     fi
-    return 1  # 无新版本或检查失败
+    return 1
 }
 
 # ============================================================================
@@ -19614,12 +19603,11 @@ esac
 # 都会落到这里。脚本随后大量写 /etc、systemd、防火墙，非 root 必然中途失败，这里统一拦截。
 checkRoot
 
-# 启动时检查更新（使用短超时，避免阻塞太久）
-checkForUpdates 2>/dev/null
-
 # 旧版放在伪装站目录里的标记文件挪进安装根（定时任务进来也挪，升级后不用等人进菜单）
 isDryRun || blogSiteTemplate >/dev/null 2>&1
 cronFunction
+# 定时任务在上一步已经退出：更新检查只给菜单头用，GitHub 不通时每 5 分钟的 tick 不必等它
+checkForUpdates 2>/dev/null
 chainEntryMigrated=false
 legacyRoutingCleared=false
 if ! isDryRun && migrateChainEntryState && legacyRoutingClear && [[ "${chainEntryMigrated}" == "true" || "${legacyRoutingCleared}" == "true" ]]; then
