@@ -3557,7 +3557,7 @@ assert_equals "CarpoolCollect) carpoolCollectBeforeStop cronFunction checkForUpd
 assert_equals "ensureCarpoolXray migrateChainEntryState legacyRoutingClear handleSingBox writeXrayChainConfig writeXrayRouting" \
     "$(sed 's/legacyRoutingCleared//g' <<<"${HANDLE_XRAY_FN}" | grep -oE 'ensureCarpoolXray|migrateChainEntryState|legacyRoutingClear|handleSingBox|writeXrayChainConfig|writeXrayRouting' | paste -sd' ' -)" \
     "handleXray start：拼车之后先转旧入口状态、清旧分流工具的文件（改了连 sing-box 一起重启），再整份生成路由（接了链式的连桥的出站一起）"
-SUBSCRIBE_FN=$(sed -n '/^subscribeLocalHasEmptyHost() {/,/^}/p;/^subscribe() {/,/^}/p' install.sh)
+SUBSCRIBE_FN=$(sed -n '/^subscribeLocalHasEmptyHost() {/,/^}/p;/^remoteSubscribeCacheDir() {/,/^}/p;/^remoteSubscribeCachePrune() {/,/^}/p;/^subscribe() {/,/^}/p' install.sh)
 assert_equals "1" "$(grep -c 'carpoolWritePlaceholders' <<<"${SUBSCRIBE_FN}")" "subscribe 末尾给停用成员补占位"
 assert_equals "2" "$(grep -c 'wget -O "${_singboxTpl}" -q --timeout=15' <<<"${SUBSCRIBE_FN}")" "subscribe：sing-box 模板的两处 wget 带超时（cron 下不能挂死）"
 
@@ -3651,6 +3651,20 @@ assert_equals "none" "$(cp_built)" "版本标记：sing-box 模板拉不到不�
 rm -f "${CP_BUILT}"
 run_cp "${SUBSCRIBE_FN}; ${CP_SUB_STUBS}; ${CP_SUB_EMPTY}; ${CP_WGET_OK}; SCRIPT_VERSION=v9.9.9; subscribe false true" >/dev/null 2>&1
 assert_equals "none" "$(cp_built)" "版本标记：节点地址为空、这次没发布不记"
+cp_reset_tree
+mkdir -p "${CP_ROOT}/subscribe/clashMetaProfiles"
+echo good-old >"${CP_ROOT}/subscribe/sing-box/${CP_ALICE_MD5}"
+CP_SUB_BADSB='showAccounts() {
+        local n
+        mkdir -p "${SUBSCRIBE_LOCAL_DIR}/default" "${SUBSCRIBE_LOCAL_DIR}/sing-box"
+        for n in alice zed; do echo "vless://${n}" >"${SUBSCRIBE_LOCAL_DIR}/default/${n}"; done
+        echo "[{\"tag\": \"zed-out\"}]" >"${SUBSCRIBE_LOCAL_DIR}/sing-box/zed"
+        echo "{" >"${SUBSCRIBE_LOCAL_DIR}/sing-box/alice"
+    }'
+_out=$(run_cp "${SUBSCRIBE_FN}; ${CP_SUB_STUBS}; ${CP_SUB_BADSB}; ${CP_WGET_OK}; SCRIPT_VERSION=v9.9.9; subscribe false true" 2>&1)
+assert_equals "none|good-old|zed-out" "$(cp_built)|$(cat "${CP_ROOT}/subscribe/sing-box/${CP_ALICE_MD5}")|$(jq -r '.outbounds[-1].tag' "${CP_ROOT}/subscribe/sing-box/${CP_ZED_MD5}" 2>/dev/null)" \
+    "版本标记：个别人的 sing-box 订阅没合成也不记（他的留着上次的，别人照常建），下次再建"
+assert_contains "${_out}" "alice 的 sing-box 订阅没生成成功" "subscribe：哪个人的 sing-box 订阅没合成，点名说出来"
 
 # subscribeRebuildAfterUpgrade：标记不是本版才静默重建一次；没 salt、订阅没装、nginx 没跑、dry-run 跳过；没建完不记、下次再试
 UPG_REBUILD_FN=$(sed -n '/^subscribeRebuildAfterUpgrade() {/,/^}/p' install.sh)
@@ -3670,7 +3684,7 @@ assert_equals "|" "$(paste -sd'|' "${CP_CALLS}")|${_out}" "升级重建：标记
 rm -f "${CP_BUILT}"
 cp_rb "${CP_RB_OK}" >/dev/null
 assert_equals "subscribe false true" "$(paste -sd'|' "${CP_CALLS}")" "升级重建：没有标记（这一版之前装的）也重建"
-for _case in "salt|rm -f \"\${SUBSCRIBE_LOCAL_DIR}/subscribeSalt\"" "nginx|pgrep() { return 1; }" "dryrun|DRY_RUN=1"; do
+for _case in "salt|rm -f \"\${SUBSCRIBE_LOCAL_DIR}/subscribeSalt\"" "nginx|pgrep() { return 1; }" "dryrun|DRY_RUN=1" "nocore|coreKind="; do
     rm -f "${CP_BUILT}"
     cp_reset_tree
     _out=$(cp_rb "${CP_RB_OK}; ${_case#*|}")
@@ -3683,9 +3697,13 @@ cp_reset_tree
 echo v1.0.0 >"${CP_BUILT}"
 _out=$(cp_rb 'subscribe() { echo "subscribe $*" >>"${CP_CALLS}"; }')
 assert_equals "subscribe false true|v1.0.0" "$(paste -sd'|' "${CP_CALLS}")|$(cp_built)" "升级重建：没建完不改标记"
-assert_contains "${_out}" "下次进菜单会再试" "升级重建：没建完说明下次再试"
+assert_contains "${_out}" "下次运行 pasly 会再试" "升级重建：没建完说明下次运行再试"
 cp_rb "${CP_RB_OK}" >/dev/null
 assert_equals "subscribe false true|v9.9.9" "$(paste -sd'|' "${CP_CALLS}")|$(cp_built)" "升级重建：上次没建完，下次进来再建"
+cp_reset_tree
+echo v1.0.0 >"${CP_BUILT}"
+cp_rb 'subscribe() { echo "subscribe $*" >>"${CP_CALLS}"; }; subscribeRebuildAfterUpgrade >/dev/null' >/dev/null
+assert_equals "subscribe false true|v1.0.0" "$(paste -sd'|' "${CP_CALLS}")|$(cp_built)" "升级重建：同一次运行里没建完也只试一次，回主菜单不再整套重跑"
 _menuFn=$(sed -n '/^menu() {/,/^}/p' install.sh)
 assert_equals "mkdirTools aliasInstall subscribeRebuildAfterUpgrade" \
     "$(sed -n '/if ! isDryRun; then/,/fi/p' <<<"${_menuFn}" | grep -oE 'mkdirTools|aliasInstall|subscribeRebuildAfterUpgrade' | paste -sd' ' -)" \
@@ -5498,17 +5516,96 @@ rm -rf "${CRON_FAKE_ROOT}" "${MOCK_ROOT}/cron.calls"
 echo ""
 
 # ============================================================================
-# updateRemoteSubscribe 的三次远程拉取都要带超时：它被 cron 里的订阅重建调到，无超时的 curl 会把任务挂死
+# 拉其他机器订阅的 curl 要带超时：它被 cron 里的订阅重建调到，无超时的 curl 会把任务挂死
 # ============================================================================
 
-echo -e "${YELLOW}=== 测试 updateRemoteSubscribe 的 curl 超时 ===${NC}"
+echo -e "${YELLOW}=== 测试其他机器订阅：curl 带超时，拉到就存，没连上沿用上次拉到的 ===${NC}"
 
-REMOTE_SUB_FN=$(sed -n '/^updateRemoteSubscribe() {/,/^}/p' install.sh)
-assert_not_empty "${REMOTE_SUB_FN}" "updateRemoteSubscribe：抽到函数原文"
+REMOTE_SUB_FN=$(sed -n '/^remoteSubscribeTake() {/,/^}/p' install.sh)
+assert_not_empty "${REMOTE_SUB_FN}" "remoteSubscribeTake：抽到函数原文"
 REMOTE_SUB_CURLS=$(grep -c 'curl ' <<<"${REMOTE_SUB_FN}")
-assert_equals "3" "${REMOTE_SUB_CURLS}" "updateRemoteSubscribe：三种订阅格式各拉一次"
-assert_equals "${REMOTE_SUB_CURLS}" "$(grep 'curl ' <<<"${REMOTE_SUB_FN}" | grep -c -e '--connect-timeout [0-9]' )" "updateRemoteSubscribe：每次 curl 都带 --connect-timeout"
-assert_equals "${REMOTE_SUB_CURLS}" "$(grep 'curl ' <<<"${REMOTE_SUB_FN}" | grep -c -E -e '(-m|--max-time) [0-9]+')" "updateRemoteSubscribe：每次 curl 都带总超时 -m"
+assert_equals "1" "${REMOTE_SUB_CURLS}" "remoteSubscribeTake：一种格式拉一次（三种格式由 updateRemoteSubscribe 各调一次）"
+assert_equals "${REMOTE_SUB_CURLS}" "$(grep 'curl ' <<<"${REMOTE_SUB_FN}" | grep -c -e '--connect-timeout [0-9]' )" "remoteSubscribeTake：curl 带 --connect-timeout"
+assert_equals "${REMOTE_SUB_CURLS}" "$(grep 'curl ' <<<"${REMOTE_SUB_FN}" | grep -c -E -e '(-m|--max-time) [0-9]+')" "remoteSubscribeTake：curl 带总超时 -m"
+
+RS_ROOT="${MOCK_ROOT}/remote-sub.root"
+RS_MD5=0123456789abcdef0123456789abcdef
+RS_FN=$(sed -n '/^remoteSubscribeCacheDir() {/,/^}/p;/^remoteSubscribeCachePrune() {/,/^}/p;/^remoteSubscribeTake() {/,/^}/p;/^updateRemoteSubscribe() {/,/^}/p' install.sh)
+# rs_reset → alice 本机的三种订阅已写好（发布的 clashMeta、default 还没转 base64，本地 sing-box 那份），列表里一台 b.example:443:hk；缓存不动
+rs_reset() {
+    rm -rf "${RS_ROOT}/subscribe" "${RS_ROOT}/subscribe_local"
+    mkdir -p "${RS_ROOT}/subscribe/clashMeta" "${RS_ROOT}/subscribe/default" "${RS_ROOT}/subscribe_local/sing-box" "${RS_ROOT}/subscribe_remote"
+    printf 'proxies:\n  - {name: alice}\n' >"${RS_ROOT}/subscribe/clashMeta/${RS_MD5}"
+    echo 'vless://alice' >"${RS_ROOT}/subscribe/default/${RS_MD5}"
+    echo '[{"tag": "alice-out", "type": "vless"}]' >"${RS_ROOT}/subscribe_local/sing-box/alice"
+    echo 'b.example:443:hk' >"${RS_ROOT}/subscribe_remote/remoteSubscribeUrl"
+}
+# rs_run MODE [CMD] → 原文执行 updateRemoteSubscribe（alice），curl 是桩：MODE 是 HTTP 状态码（200 回三种格式的真内容），html 是 200 回网页，
+# down 是没连上；按格式顺序打印每行提示的「颜色:种类」，逗号隔开
+rs_run() {
+    env PROXY_AGENT_DIR="${RS_ROOT}" RS_FN="${RS_FN}" RS_MODE="$1" RS_MD5="${RS_MD5}" V2RAY_LANG=zh_CN bash -c '
+        source lib/i18n.sh; source lib/constants.sh; source lib/utils.sh; source lib/json-utils.sh
+        eval "${RS_FN}"
+        echoContent() { echo "$1 $2" >>"${PROXY_AGENT_DIR}/out"; }
+        curl() {
+            local out= url=
+            while [[ $# -gt 0 ]]; do
+                case "$1" in -o) out=$2; shift ;; -w | --connect-timeout | -m) shift ;; -*) ;; *) url=$1 ;; esac
+                shift
+            done
+            [[ "${RS_MODE}" != down ]] || return 7
+            : >"${out}"
+            case "${RS_MODE}:${url}" in
+                200:*/s/clashMeta/*) printf "proxies:\n  - {name: \"alice-reality\"}\n" >"${out}" ;;
+                200:*/s/default/*) printf "vless://x@b.example:443#alice-reality\n" | base64 >"${out}" ;;
+                200:*/s/sing-box_profiles/*) printf "[{\"tag\": \"alice-reality\", \"type\": \"vless\"}]\n" >"${out}" ;;
+                html:*) echo "<html><center>nginx</center></html>" >"${out}" ;;
+            esac
+            [[ "${RS_MODE}" == html ]] && printf 200 || printf "%s" "${RS_MODE}"
+        }
+        '"${2:-}"'
+        updateRemoteSubscribe "${RS_MD5}" alice' >/dev/null 2>&1
+    sed -E 's/^([a-z]+) .*(已并入|上没有|沿用|以前也没拉到过).*/\1:\2/; s/已并入/merged/; s/上没有/missing/; s/沿用/cached/; s/以前也没拉到过/unreachable/' "${RS_ROOT}/out" | paste -sd, -
+    rm -f "${RS_ROOT}/out"
+}
+# rs_nodes → 发布的 clashMeta 与 default、本地 sing-box 的标签，竖线隔开
+rs_nodes() {
+    echo "$(paste -sd, "${RS_ROOT}/subscribe/clashMeta/${RS_MD5}")|$(paste -sd, "${RS_ROOT}/subscribe/default/${RS_MD5}")|$(jq -c '[.[].tag]' "${RS_ROOT}/subscribe_local/sing-box/alice")"
+}
+RS_MERGED='proxies:,  - {name: alice},  - {name: "alice_hk-reality"}|vless://alice,vless://x@b.example:443#alice_hk-reality|["alice-out","alice_hk-reality"]'
+RS_LOCAL='proxies:,  - {name: alice}|vless://alice|["alice-out"]'
+rm -rf "${RS_ROOT}"
+rs_reset
+assert_equals "green:merged,green:merged,green:merged|${RS_MERGED}" "$(rs_run 200)|$(rs_nodes)" "其他机器订阅：拉到了，三种格式改好别名并进来"
+RS_CACHE=$(find "${RS_ROOT}/subscribe_remote/cache" -type f | sort | sed "s|${RS_ROOT}/subscribe_remote/cache/[0-9a-f]*/||" | paste -sd, -)
+assert_equals "clashMeta/alice,default/alice,sing-box/alice|700|600|644" \
+    "${RS_CACHE}|$(stat -c %a "${RS_ROOT}/subscribe_remote/cache")|$(stat -c %a "${RS_ROOT}/subscribe_remote/cache/"*/default/alice)|$(stat -c %a "${RS_ROOT}/subscribe_local/sing-box/alice")" \
+    "其他机器订阅：每种格式存一份（目录 700、文件 600，存的是别人机器上的凭据）；本地 sing-box 那份照旧能被 nginx 读到的 644"
+rs_reset
+assert_equals "yellow:cached,yellow:cached,yellow:cached|${RS_MERGED}" "$(rs_run down)|$(rs_nodes)" "其他机器订阅：这次没连上，三种格式都沿用上次拉到的，订阅里不掉节点"
+rs_reset
+assert_equals "yellow:cached,yellow:cached,yellow:cached|${RS_MERGED}" "$(rs_run 502)|$(rs_nodes)" "其他机器订阅：对方出错（5xx，CDN 连不上源站）也沿用上次的"
+rs_reset
+assert_equals "yellow:missing,yellow:missing,yellow:missing|${RS_LOCAL}|none" "$(rs_run 404)|$(rs_nodes)|$(find "${RS_ROOT}/subscribe_remote/cache" -type f | grep -c . | sed 's/^0$/none/')" \
+    "其他机器订阅：对方答 404（那台上没有这个人）不并、删掉存的"
+rs_reset
+assert_equals "yellow:unreachable,yellow:unreachable,yellow:unreachable|${RS_LOCAL}" "$(rs_run down)|$(rs_nodes)" "其他机器订阅：没连上、以前也没拉到过，这次不含那台的节点"
+rs_reset
+rs_run 200 >/dev/null
+rs_reset
+assert_equals "yellow:missing,yellow:missing,yellow:missing|${RS_LOCAL}|none" "$(rs_run html)|$(rs_nodes)|$(find "${RS_ROOT}/subscribe_remote/cache" -type f | grep -c . | sed 's/^0$/none/')" \
+    "其他机器订阅：回来的是网页不是订阅，当没有、删掉存的"
+rs_reset
+rm -f "${RS_ROOT}/subscribe_local/sing-box/alice"
+rs_run 200 >/dev/null
+assert_equals '["alice_hk-reality"]|644' "$(jq -c '[.[].tag]' "${RS_ROOT}/subscribe_local/sing-box/alice")|$(stat -c %a "${RS_ROOT}/subscribe_local/sing-box/alice")" \
+    "其他机器订阅：本机这个人没有 sing-box 节点时，那台的节点单独成一份"
+mkdir -p "${RS_ROOT}/subscribe_remote/cache/ffffffffffffffffffffffffffffffff/default"
+echo stale >"${RS_ROOT}/subscribe_remote/cache/ffffffffffffffffffffffffffffffff/default/alice"
+rs_run 200 'echo "c.example:443:jp" >"${SUBSCRIBE_REMOTE_DIR}/remoteSubscribeUrl"; remoteSubscribeCachePrune' >/dev/null
+assert_equals "0" "$(find "${RS_ROOT}/subscribe_remote/cache" -path '*ffffffff*' | grep -c .)" "其他机器订阅：列表里没有的机器，存的那份清掉"
+assert_equals "1" "$(find "${RS_ROOT}/subscribe_remote/cache" -mindepth 1 -maxdepth 1 -type d | grep -c .)" "其他机器订阅：清理只留列表里还有的那台"
+rm -rf "${RS_ROOT}"
 
 echo ""
 

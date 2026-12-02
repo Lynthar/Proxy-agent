@@ -887,6 +887,9 @@ initVar() {
 
     subscribeType=
 
+    # 这次运行试过升级后的订阅重建：没建完也不在回主菜单时重跑，下次运行再试
+    subscribeRebuildTried=
+
     # sing-box reality serverName publicKey
     singBoxVLESSRealityGRPCServerName=
     singBoxVLESSRealityVisionServerName=
@@ -16764,13 +16767,15 @@ ensureSubscribeConfCurrent() {
     fi
 }
 
-# subscribeRebuildAfterUpgrade → 订阅文件不是本版脚本建的，就沿用 salt 静默重建一次（其他机器的订阅照拉），没建完下次再试。
-# 没有 salt、订阅没装或域名对不上时 subscribe 会提问，nginx 没跑它会替机主起，所以这几种和 dry-run 一样跳过
+# subscribeRebuildAfterUpgrade → 订阅文件不是本版脚本建的，就沿用 salt 静默重建（其他机器的订阅照拉），一次运行只试一次，没建完下次运行再试。
+# 没有 salt、订阅没装或域名对不上时 subscribe 会提问，nginx 没跑它会替机主起，所以这几种和 dry-run 一样跳过；没装内核它什么都不建
 subscribeRebuildAfterUpgrade() {
+    [[ -z "${subscribeRebuildTried}" && -n "${coreKind}" ]] || return 0
     [[ "$(cat "${SUBSCRIBE_BUILT_VERSION_FILE}" 2>/dev/null)" != "${SCRIPT_VERSION}" ]] || return 0
     [[ -s "${SUBSCRIBE_LOCAL_DIR}/subscribeSalt" && -n $(nginxPids) ]] && ! isDryRun || return 0
     readNginxSubscribe
     [[ -n "${subscribePort}" ]] || return 0
+    subscribeRebuildTried=1
     echoContent skyBlue " ---> $(t SUBSCRIBE_UPGRADE_REBUILDING)"
     subscribe false true >/dev/null 2>&1
     if [[ "$(cat "${SUBSCRIBE_BUILT_VERSION_FILE}" 2>/dev/null)" == "${SCRIPT_VERSION}" ]]; then
@@ -17335,7 +17340,7 @@ subscribe() {
     readNginxSubscribe
     local renewSalt=$1
     local showStatus=$2
-    local singBoxSkipped=
+    local singBoxSkipped= singBoxFailed= email
     if [[ "${coreKind}" == "1" || "${coreKind}" == "2" ]]; then
 
         echoContent skyBlue "-------------------------备注---------------------------------"
@@ -17406,7 +17411,9 @@ subscribe() {
             if [[ -z "${_singboxTpl}" && -n $(ls "${SUBSCRIBE_LOCAL_DIR}/sing-box/" 2>/dev/null) ]]; then
                 singBoxSkipped=1
             fi
-            find ${SUBSCRIBE_LOCAL_DIR}/default/* | while read -r email; do
+            remoteSubscribeCachePrune
+            # 循环在当前 shell 里跑（不接管道）：哪个人的 sing-box 没合成，要带到下面判断记不记版本
+            while read -r email; do
                 email=$(echo "${email}" | awk -F "[d][e][f][a][u][l][t][/]" '{print $2}')
 
                 local emailMd5=
@@ -17459,13 +17466,16 @@ subscribe() {
                         shareQrCode "" "${subscribeType}://${currentDomain}/s/clashMetaProfiles/${emailMd5}"
                     fi
                 fi
-                # sing-box
+                # sing-box：模板拉到了才合成；这个人哪一步没成，这一轮就不算建完
                 if [[ -f "${SUBSCRIBE_LOCAL_DIR}/sing-box/${email}" ]]; then
-                    cp "${SUBSCRIBE_LOCAL_DIR}/sing-box/${email}" "${SUBSCRIBE_DIR}/sing-box_profiles/${emailMd5}"
                     local _singboxFile="${SUBSCRIBE_DIR}/sing-box/${emailMd5}"
-                    if [[ -n "${_singboxTpl}" ]] && jq --slurpfile p "${SUBSCRIBE_LOCAL_DIR}/sing-box/${email}" \
-                        '($p[0] | map(select(.type != "shadowtls") | .tag)) as $tags | .outbounds |= map(if has("outbounds") then .outbounds += $tags else . end) | .outbounds += $p[0]' \
-                        "${_singboxTpl}" >"${_singboxFile}.tmp" && mv "${_singboxFile}.tmp" "${_singboxFile}" && [[ -z "${showStatus}" ]]; then
+                    if ! cp "${SUBSCRIBE_LOCAL_DIR}/sing-box/${email}" "${SUBSCRIBE_DIR}/sing-box_profiles/${emailMd5}" ||
+                        { [[ -n "${_singboxTpl}" ]] && ! { jq --slurpfile p "${SUBSCRIBE_LOCAL_DIR}/sing-box/${email}" \
+                            '($p[0] | map(select(.type != "shadowtls") | .tag)) as $tags | .outbounds |= map(if has("outbounds") then .outbounds += $tags else . end) | .outbounds += $p[0]' \
+                            "${_singboxTpl}" >"${_singboxFile}.tmp" && mv "${_singboxFile}.tmp" "${_singboxFile}"; }; }; then
+                        singBoxFailed=1
+                        echoContent red " ---> $(t SUBSCRIBE_SINGBOX_ACCOUNT_FAILED "${email}")"
+                    elif [[ -n "${_singboxTpl}" && -z "${showStatus}" ]]; then
                         echoContent skyBlue "\n----------sing-box订阅----------\n"
                         echoContent yellow "url:${subscribeType}://${currentDomain}/s/sing-box/${emailMd5}\n"
                         shareQrCode "" "${subscribeType}://${currentDomain}/s/sing-box/${emailMd5}"
@@ -17479,7 +17489,8 @@ subscribe() {
                     echoContent green " ---> email:${email}，订阅已更新，请使用客户端重新拉取"
                 fi
 
-            done
+            done < <(find ${SUBSCRIBE_LOCAL_DIR}/default/*)
+            [[ -z "${singBoxFailed}" ]] || singBoxSkipped=1
             if [[ -n "${_singboxTpl}" ]]; then
                 rm -f "${_singboxTpl}"
             fi
@@ -17488,7 +17499,7 @@ subscribe() {
         if [[ -f "${CARPOOL_STATE_FILE}" ]]; then
             carpoolWritePlaceholders "$(carpoolReadState)"
         fi
-        # sing-box 那份没重建就不记版本：留着的旧文件可能是新内核不认的写法，下次进菜单还要再建
+        # sing-box 那份没全建成（模板没拉到、哪个人没合成）就不记版本：留着的旧文件可能是新内核不认的写法，下次还要再建
         if [[ -z "${singBoxSkipped}" ]]; then
             echo "${SCRIPT_VERSION}" >"${SUBSCRIBE_BUILT_VERSION_FILE}"
         fi
@@ -17497,65 +17508,90 @@ subscribe() {
     fi
 }
 
-# 更新远程订阅
-updateRemoteSubscribe() {
+# remoteSubscribeCacheDir LINE → 其他机器列表里这一行（域名:端口:别名[:http]）的节点缓存目录，按整行的 md5 区分
+remoteSubscribeCacheDir() {
+    printf '%s/cache/%s\n' "${SUBSCRIBE_REMOTE_DIR}" "$(printf '%s' "$1" | md5sum | awk '{print $1}')"
+}
 
-    local emailMD5=$1
-    local email=$2
+# remoteSubscribeCachePrune → 节点缓存只留列表里还有的机器：移除的那台存着的是别人机器上的凭据
+remoteSubscribeCachePrune() {
+    local dir line keep=
     while read -r line; do
-        local subscribeType=
-        subscribeType="https"
+        keep+="$(remoteSubscribeCacheDir "${line}")"$'\n'
+    done < <(grep -v '^$' "${SUBSCRIBE_REMOTE_DIR}/remoteSubscribeUrl" 2>/dev/null)
+    for dir in "${SUBSCRIBE_REMOTE_DIR}"/cache/*; do
+        [[ -d "${dir}" ]] || continue
+        grep -qxF "${dir}" <<<"${keep}" || rm -rf "${dir}"
+    done
+}
 
-        local serverAlias=
+# remoteSubscribeTake FORMAT BASEURL MD5 NAME ALIAS CACHE → 打印其他机器上这个人该并进来的节点（FORMAT 是 clashMeta / default / sing-box，已按别名改名）。
+# 返回 0：拉到了，存进 CACHE；1：对方答了但没有可用的（4xx、空、不是订阅），删掉 CACHE、不打印；
+# 2：没连上或对方出错（5xx），打印 CACHE 里上次拉到的；3：同 2，但没有 CACHE
+remoteSubscribeTake() {
+    local format=$1 baseUrl=$2 emailMD5=$3 email=$4 alias=$5 cache=$6 path=$1 body code nodes=
+    [[ "${format}" != "sing-box" ]] || path=sing-box_profiles
+    body=$(mktemp) || return 3
+    code=$(curl -s --connect-timeout 5 -m 20 -o "${body}" -w '%{http_code}' "${baseUrl}/s/${path}/${emailMD5}") || code=
+    if [[ "${code}" != [1-4]?? ]]; then
+        rm -f "${body}"
+        [[ -f "${cache}" ]] || return 3
+        cat "${cache}"
+        return 2
+    fi
+    if [[ "${code}" == 2?? && -s "${body}" ]] && ! grep -q nginx "${body}"; then
+        case "${format}" in
+            clashMeta) nodes=$(sed -e '/proxies:/d' -e "s/\"${email}/\"${email}_${alias}/g" "${body}") ;;
+            default) nodes=$(base64 -d <"${body}" | sed "s/#${email}/#${email}_${alias}/g") || nodes= ;;
+            sing-box)
+                nodes=$(<"${body}")
+                nodes=${nodes//tag\": \"${email}/tag\": \"${email}_${alias}}
+                jq -e 'type == "array"' <<<"${nodes}" >/dev/null 2>&1 || nodes=
+                ;;
+        esac
+    fi
+    rm -f "${body}"
+    if [[ -z "${nodes}" ]]; then
+        rm -f "${cache}"
+        return 1
+    fi
+    (umask 077 && mkdir -p "${cache%/*}" && printf '%s\n' "${nodes}" >"${cache}")
+    printf '%s\n' "${nodes}"
+}
+
+# updateRemoteSubscribe MD5 NAME → 把列表里每台其他机器上这个人的节点并进本机订阅：clashMeta、default 追加到发布的文件，
+# sing-box 并进本地那份（随后由 subscribe 合成）。这次没连上的机器沿用上次拉到的，订阅里不掉它的节点
+updateRemoteSubscribe() {
+    local emailMD5=$1 email=$2 line serverAlias remoteUrl subscribeType cacheDir format nodes rc
+    local singBoxLocal="${SUBSCRIBE_LOCAL_DIR}/sing-box/${email}"
+    while read -r line; do
         serverAlias=$(echo "${line}" | awk -F "[:]" '{print $3}')
-
-        local remoteUrl=
         remoteUrl=$(echo "${line}" | awk -F "[:]" '{print $1":"$2}')
-
-        local subscribeTypeRemote=
-        subscribeTypeRemote=$(echo "${line}" | awk -F "[:]" '{print $4}')
-
-        if [[ -n "${subscribeTypeRemote}" ]]; then
-            subscribeType="${subscribeTypeRemote}"
-        fi
-        local clashMetaProxies=
-
-        clashMetaProxies=$(curl -s --connect-timeout 5 -m 20 "${subscribeType}://${remoteUrl}/s/clashMeta/${emailMD5}" | sed '/proxies:/d' | sed "s/\"${email}/\"${email}_${serverAlias}/g")
-
-        if ! echo "${clashMetaProxies}" | grep -q "nginx" && [[ -n "${clashMetaProxies}" ]]; then
-            echo "${clashMetaProxies}" >>"${SUBSCRIBE_DIR}/clashMeta/${emailMD5}"
-            echoContent green " ---> clashMeta订阅 ${remoteUrl}:${email} 更新成功"
-        else
-            echoContent red " ---> clashMeta订阅 ${remoteUrl}:${email}不存在"
-        fi
-
-        local default=
-        default=$(curl -s --connect-timeout 5 -m 20 "${subscribeType}://${remoteUrl}/s/default/${emailMD5}")
-
-        if ! echo "${default}" | grep -q "nginx" && [[ -n "${default}" ]]; then
-            default=$(echo "${default}" | base64 -d | sed "s/#${email}/#${email}_${serverAlias}/g")
-            echo "${default}" >>"${SUBSCRIBE_DIR}/default/${emailMD5}"
-
-            echoContent green " ---> 通用订阅 ${remoteUrl}:${email} 更新成功"
-        else
-            echoContent red " ---> 通用订阅 ${remoteUrl}:${email} 不存在"
-        fi
-
-        local singBoxSubscribe=
-        singBoxSubscribe=$(curl -s --connect-timeout 5 -m 20 "${subscribeType}://${remoteUrl}/s/sing-box_profiles/${emailMD5}")
-
-        # 远程订阅是半可信内容：先做标签重命名，再 jq -e 预校验为合法 JSON，最后用
-        # --argjson 传入（jq 自动 escape），避免把远程响应直接拼进 jq 过滤器。
-        singBoxSubscribe=${singBoxSubscribe//tag\": \"${email}/tag\": \"${email}_${serverAlias}}
-        if ! echo "${singBoxSubscribe}" | grep -q "nginx" && [[ -n "${singBoxSubscribe}" ]] && echo "${singBoxSubscribe}" | jq -e . >/dev/null 2>&1; then
-            singBoxSubscribe=$(jq --argjson remote "${singBoxSubscribe}" '. += $remote' "${SUBSCRIBE_LOCAL_DIR}/sing-box/${email}")
-            echo "${singBoxSubscribe}" | jq . >"${SUBSCRIBE_LOCAL_DIR}/sing-box/${email}"
-
-            echoContent green " ---> 通用订阅 ${remoteUrl}:${email} 更新成功"
-        else
-            echoContent red " ---> 通用订阅 ${remoteUrl}:${email} 不存在"
-        fi
-
+        subscribeType=$(echo "${line}" | awk -F "[:]" '{print $4}')
+        cacheDir=$(remoteSubscribeCacheDir "${line}")
+        for format in clashMeta default sing-box; do
+            rc=0
+            nodes=$(remoteSubscribeTake "${format}" "${subscribeType:-https}://${remoteUrl}" "${emailMD5}" "${email}" "${serverAlias}" \
+                "${cacheDir}/${format}/${email}") || rc=$?
+            case ${rc} in
+                0) echoContent green " ---> $(t REMOTE_SUBSCRIBE_MERGED "${remoteUrl}" "${email}" "${format}")" ;;
+                1) echoContent yellow " ---> $(t REMOTE_SUBSCRIBE_MISSING "${remoteUrl}" "${email}" "${format}")" ;;
+                2) echoContent yellow " ---> $(t REMOTE_SUBSCRIBE_CACHED "${remoteUrl}" "${email}" "${format}")" ;;
+                *) echoContent yellow " ---> $(t REMOTE_SUBSCRIBE_UNREACHABLE "${remoteUrl}" "${email}" "${format}")" ;;
+            esac
+            [[ -n "${nodes}" ]] || continue
+            case "${format}" in
+                clashMeta) printf '%s\n' "${nodes}" >>"${SUBSCRIBE_DIR}/clashMeta/${emailMD5}" ;;
+                default) printf '%s\n' "${nodes}" >>"${SUBSCRIBE_DIR}/default/${emailMD5}" ;;
+                sing-box)
+                    if [[ -f "${singBoxLocal}" ]]; then
+                        nodes=$(jq --argjson remote "${nodes}" '. + $remote' "${singBoxLocal}") || continue
+                    fi
+                    # 这份随后原样 cp 进 nginx 发布的目录：jsonWriteFile 落成 600，新建的发布文件 nginx 就读不了
+                    jsonWriteFile "${singBoxLocal}" "${nodes}" false && chmod 644 "${singBoxLocal}"
+                    ;;
+            esac
+        done
     done < <(grep -v '^$' <"${SUBSCRIBE_REMOTE_DIR}/remoteSubscribeUrl")
 }
 
