@@ -16395,8 +16395,10 @@ installSubscribe() {
         fi
         if subscribeTryMerge; then
             bootStartup nginx
-            handleNginx stop
-            handleNginx start
+            if ! subscribeMergeRestart; then
+                echoContent red " ---> $(t SUBSCRIBE_MERGE_FAILED)"
+                exit 1
+            fi
             return 0
         fi
         rm -f "${nginxConfigPath}subscribe_locations.inc"
@@ -16577,17 +16579,37 @@ subscribeSettleMerged() {
     fi
 }
 
-# subscribeTryMerge → 有能带订阅的站点就写成并口并返回 0；没有、或写完 nginx -t 不过，就把动过的文件还原并返回 1。
-# 只在订阅还没装（或并口的宿主没了）时调：不问端口、不装伪装站，宿主那边都有了
-subscribeTryMerge() {
-    local host conf bak=() hadPage= f inc="${nginxConfigPath}subscribe_locations.inc"
-    host=$(subscribeMergedHost any) || return 1
-    subscribePortIsRealityTarget "$(subscribeConfPort)" && return 1
+# subscribeMergeBackups save|drop|restore → 并口要动的四个文件的 .merge.bak。save：清掉旧的再逐个复制，有一个复制不成就
+# 全删并返回 1；drop：删掉；restore：删掉并口写出的两个文件，把备份放回原名
+subscribeMergeBackups() {
+    local mode=$1 f conf
+    if [[ "${mode}" == "save" ]]; then
+        subscribeMergeBackups drop
+    elif [[ "${mode}" == "restore" ]]; then
+        rm -f "${nginxConfigPath}subscribe.conf" "${nginxConfigPath}subscribe_locations.inc"
+    fi
     for f in subscribe.conf subscribe_locations.inc alone.conf reality_dest.conf; do
         conf="${nginxConfigPath}${f}"
-        rm -f "${conf}.merge.bak"
-        [[ -f "${conf}" ]] && cp -f "${conf}" "${conf}.merge.bak" && bak+=("${conf}")
+        if [[ "${mode}" == "drop" ]]; then
+            rm -f "${conf}.merge.bak"
+        elif [[ "${mode}" == "restore" && -f "${conf}.merge.bak" ]]; then
+            mv -f "${conf}.merge.bak" "${conf}"
+        elif [[ "${mode}" == "save" && -f "${conf}" ]] && ! cp -f "${conf}" "${conf}.merge.bak"; then
+            subscribeMergeBackups drop
+            return 1
+        fi
     done
+    return 0
+}
+
+# subscribeTryMerge → 有能带订阅的站点就写成并口并返回 0；没有、备份不齐、或写完 nginx -t 不过，就把动过的文件还原并返回 1。
+# 只在订阅还没装（或并口的宿主没了）时调：不问端口、不装伪装站，宿主那边都有了。
+# 返回 0 时备份还留着，调用方接着调 subscribeMergeRestart：nginx 带着新配置起来了才算数
+subscribeTryMerge() {
+    local host hadPage= inc="${nginxConfigPath}subscribe_locations.inc"
+    host=$(subscribeMergedHost any) || return 1
+    subscribePortIsRealityTarget "$(subscribeConfPort)" && return 1
+    subscribeMergeBackups save || return 1
     grep -qs '# carpool-page-begin' "$(subscribeLocationsFile)" && hadPage=1
     subscribeEnsureIncludes
     renderSubscribeMerged "${host#* }"
@@ -16596,12 +16618,23 @@ subscribeTryMerge() {
     fi
     rm -f "${inc}.new"
     if subscribeMergedHost >/dev/null && nginx -t >/dev/null 2>&1; then
-        for conf in "${bak[@]}"; do rm -f "${conf}.merge.bak"; done
         echoContent green " ---> $(t SUBSCRIBE_MERGED "${host%% *}")"
         return 0
     fi
-    rm -f "${nginxConfigPath}subscribe.conf" "${nginxConfigPath}subscribe_locations.inc"
-    for conf in "${bak[@]}"; do mv -f "${conf}.merge.bak" "${conf}"; done
+    subscribeMergeBackups restore
+    return 1
+}
+
+# subscribeMergeRestart → subscribeTryMerge 成功后重起 nginx：起来了删备份并返回 0；起不来就把并口前的文件放回去、
+# 照原配置再起一次并返回 1（nginx -t 过了不等于起得来，备份要留到这一步）
+subscribeMergeRestart() {
+    handleNginx stop
+    if (handleNginx start force); then
+        subscribeMergeBackups drop
+        return 0
+    fi
+    subscribeMergeBackups restore
+    (handleNginx start force)
     return 1
 }
 
@@ -16632,12 +16665,10 @@ subscribeMergeExisting() {
     fi
     read -r -p "$(t SUBSCRIBE_MERGE_CONFIRM "${host%% *}")" answer
     isYesInput "${answer}" || return 0
-    if ! subscribeTryMerge; then
+    if ! subscribeTryMerge || ! subscribeMergeRestart; then
         echoContent red " ---> $(t SUBSCRIBE_MERGE_FAILED)"
         return 1
     fi
-    handleNginx stop
-    handleNginx start force
     carpoolRefreshSubscribe
     if carpoolEnabled; then
         carpoolRenderPages

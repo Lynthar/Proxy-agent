@@ -6545,6 +6545,14 @@ _mgBefore=$(cat "${MG_NGX}/alone.conf")
 assert_equals "rc=1" "$(MG_T_RC=1 mg_run 'subscribeTryMerge; echo "rc=$?"')" "并入（nginx -t 不过）：返回 1"
 assert_equals "${_mgBefore}|no|no|0" "$(cat "${MG_NGX}/alone.conf")|$([[ -e "${MG_NGX}/subscribe.conf" ]] && echo yes || echo no)|$([[ -e "${MG_NGX}/subscribe_locations.inc" ]] && echo yes || echo no)|$(find "${MG_NGX}" -name '*.bak' | wc -l | tr -d ' ')" \
     "并入（nginx -t 不过）：alone.conf 逐字还原，不留并口文件与备份"
+# 备份复制不成：什么都不改；并成之后备份留到 nginx 起来才删
+mg_reset alone
+assert_equals "rc=1|${_mgBefore}|no|0" "$(mg_run 'cp() { return 1; }; subscribeTryMerge; echo "rc=$?"')|$(cat "${MG_NGX}/alone.conf")|$([[ -e "${MG_NGX}/subscribe.conf" ]] && echo yes || echo no)|$(find "${MG_NGX}" -name '*.bak' | wc -l | tr -d ' ')" \
+    "并入（备份复制不成）：返回 1，alone.conf 没动、不写并口文件"
+mg_run 'subscribeTryMerge' >/dev/null
+assert_equals "${_mgBefore}" "$(cat "${MG_NGX}/alone.conf.merge.bak")" "并入成功：备份还留着（nginx -t 过了不等于起得来）"
+mg_run 'handleNginx() { :; }; subscribeMergeRestart; echo "rc=$?"' >/dev/null
+assert_equals "0|2" "$(find "${MG_NGX}" -name '*.bak' | wc -l | tr -d ' ')|$(grep -c 'subscribe_locations' "${MG_NGX}/alone.conf")" "并入后 nginx 起来了：备份删掉，并口留着"
 # 已有独立端口的订阅不自动并：装机收尾按原端口重写；账号管理里的入口确认后才并
 MG_OLD_SUB='server {\n    listen 50188 so_keepalive=on;\n    root /var/www/html;\n    # sing-box\n    location / {\n    }\n}\n'
 mg_reset alone
@@ -6557,6 +6565,24 @@ _mgOut=$(mg_run 'handleNginx() { echo "handleNginx $*"; }; carpoolRefreshSubscri
 assert_equals "# merged a.example.org" "$(sed -n 2p "${MG_NGX}/subscribe.conf")" "并到节点端口：答 y 后改成并口"
 assert_contains "$(paste -sd'|' - <<<"${_mgOut}")" "handleNginx stop|handleNginx start force|refreshed" "并到节点端口：nginx 重起、订阅文件按新地址重建"
 assert_contains "$(mg_run 'subscribeMergeExisting <<<"y"')" "现在并不了" "并到节点端口：已经并口的机器给出说明，不重复并"
+# nginx -t 过了、带着并口配置却起不来：独立端口的订阅与 alone.conf 逐字放回去，照原配置再起一次
+mg_reset alone
+printf "${MG_OLD_SUB}" >"${MG_NGX}/subscribe.conf"
+_mgBefore="$(cat "${MG_NGX}/subscribe.conf")|$(cat "${MG_NGX}/alone.conf")"
+MG_NGINX_DOWN='handleNginx() { echo "handleNginx $1 $(grep -c "^# merged" "${nginxConfigPath}subscribe.conf")"; [[ "$1" != "start" ]] || ! grep -q "^# merged" "${nginxConfigPath}subscribe.conf" || exit 1; }
+    carpoolRefreshSubscribe() { echo refreshed; }; carpoolEnabled() { return 1; }; settlePortRules() { echo settled; }'
+_mgOut=$(mg_run "${MG_NGINX_DOWN}; subscribeMergeExisting <<<\"y\"; echo \"rc=\$?\"")
+assert_equals "${_mgBefore}|no|0" "$(cat "${MG_NGX}/subscribe.conf")|$(cat "${MG_NGX}/alone.conf")|$([[ -e "${MG_NGX}/subscribe_locations.inc" ]] && echo yes || echo no)|$(find "${MG_NGX}" -name '*.bak' | wc -l | tr -d ' ')" \
+    "并到节点端口（nginx 起不来）：订阅与 alone.conf 逐字还原，不留片段与备份"
+assert_equals "handleNginx stop 1|handleNginx start 1|handleNginx start 0|rc=1|0" "$(grep -E '^handleNginx|^rc=' <<<"${_mgOut}" | paste -sd'|' -)|$(grep -cE 'refreshed|settled' <<<"${_mgOut}")" \
+    "并到节点端口（nginx 起不来）：还原后照原配置再起一次，返回 1，不重建订阅、不收端口"
+assert_contains "${_mgOut}" "并入失败，订阅保持原样" "并到节点端口（nginx 起不来）：说明订阅没变"
+# 订阅还没装、能并口的机器（菜单里第一次生成订阅）：同样等 nginx 起来才算，起不来就回到没装订阅的样子
+mg_reset alone
+_mgBefore=$(cat "${MG_NGX}/alone.conf")
+_mgOut=$(mg_run "${MG_NGINX_DOWN}; bootStartup() { :; }; (installSubscribe); echo \"rc=\$?\"")
+assert_equals "${_mgBefore}|no|no|0|rc=1" "$(cat "${MG_NGX}/alone.conf")|$([[ -e "${MG_NGX}/subscribe.conf" ]] && echo yes || echo no)|$([[ -e "${MG_NGX}/subscribe_locations.inc" ]] && echo yes || echo no)|$(find "${MG_NGX}" -name '*.bak' | wc -l | tr -d ' ')|$(grep -o 'rc=[0-9]*' <<<"${_mgOut}")" \
+    "首次生成订阅并口（nginx 起不来）：alone.conf 逐字还原、不留并口文件，退出 1"
 # 旧版脚本的自偷把 Reality 目标写成「域名:订阅端口」：这种机器订阅端口不能撤
 mg_reset alone
 printf "${MG_OLD_SUB}" >"${MG_NGX}/subscribe.conf"
