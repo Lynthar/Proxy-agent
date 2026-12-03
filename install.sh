@@ -3362,9 +3362,144 @@ blogSiteTemplate() {
     sed -n 2p "${BLOG_SITE_MARK_FILE}"
 }
 
-# blogSiteMark TEMPLATE → 记下现在的伪装站目录铺的是哪个模板
+# blogSiteMark TEMPLATE [personalized] → 记下现在的伪装站目录铺的是哪个模板；第三行是 personalized 时表示已改成这台机器独有的样子
 blogSiteMark() {
-    printf '%s\n%s\n' "${nginxStaticPath}" "$1" >"${BLOG_SITE_MARK_FILE}"
+    printf '%s\n%s\n%s\n' "${nginxStaticPath}" "$1" "${2:-}" >"${BLOG_SITE_MARK_FILE}"
+}
+
+# blogPick WORDS → 从空格分隔的词表里随机取一个
+blogPick() {
+    local -a words=()
+    read -r -a words <<<"$1"
+    echo "${words[$(randomNum 0 $((${#words[@]} - 1)))]}"
+}
+
+# blogTintCss FILE DR DG DB → CSS 变量里的十六进制颜色各通道整体偏移，接近纯白纯黑的不动。
+# 配色是每台都不一样的实质差别：只加注释的话，去掉注释再比哈希还是对得上
+blogTintCss() {
+    local file=$1 line out= r g b
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+        if [[ "${line}" =~ ^([[:space:]]*--[a-zA-Z0-9-]+:[[:space:]]*#)([0-9a-fA-F]{2})([0-9a-fA-F]{2})([0-9a-fA-F]{2})(\;.*)$ ]]; then
+            r=$((16#${BASH_REMATCH[2]})) g=$((16#${BASH_REMATCH[3]})) b=$((16#${BASH_REMATCH[4]}))
+            if ((r + g + b > 48 && r + g + b < 717)); then
+                r=$((r + $2)) g=$((g + $3)) b=$((b + $4))
+                ((r < 0)) && r=0
+                ((g < 0)) && g=0
+                ((b < 0)) && b=0
+                ((r > 255)) && r=255
+                ((g > 255)) && g=255
+                ((b > 255)) && b=255
+                line=$(printf '%s%02x%02x%02x%s' "${BASH_REMATCH[1]}" "${r}" "${g}" "${b}" "${BASH_REMATCH[5]}")
+            fi
+        fi
+        out+="${line}"$'\n'
+    done <"${file}"
+    printf '%s' "${out}" >"${file}"
+}
+
+# blogSitePersonalize DIR → 把 DIR 里的模板改成这台机器独有的样子：站名、css / js 的文件名、pages 目录名、图标、robots.txt、配色。
+# 同一份模板原样铺在每台机器上，按页面哈希、图标哈希或固定路径一扫就能把这些机器全认出来。DIR 应当是还没上线的临时副本；
+# 返回 1 = 不是认得的模板结构，什么都没动
+blogSitePersonalize() {
+    local dir=${1%/} oldBrand oldSpaced brandHead brandTail brand cssName jsName pagesDir iconName f line disallow
+    local -a files=() html=() pool=()
+    [[ -f "${dir}/index.html" && -f "${dir}/css/style.css" && -f "${dir}/js/main.js" ]] || return 1
+    mapfile -t files < <(find "${dir}" -type f \( -name '*.html' -o -name '*.css' -o -name '*.js' \))
+    mapfile -t html < <(find "${dir}" -type f -name '*.html')
+
+    brandHead=$(blogPick "${BLOG_BRAND_HEADS}")
+    brandTail=$(blogPick "${BLOG_BRAND_TAILS}")
+    brand="${brandHead}${brandTail}"
+    oldBrand=$(sed -n 's/.*<title>\([A-Za-z][A-Za-z0-9]*\).*/\1/p' "${dir}/index.html" | head -n 1)
+    if [[ -n "${oldBrand}" ]]; then
+        oldSpaced=$(sed 's/\([a-z]\)\([A-Z]\)/\1 \2/g' <<<"${oldBrand}")
+        [[ "${oldSpaced}" == "${oldBrand}" ]] || sed -i "s/${oldSpaced}/${brandHead} ${brandTail}/g" "${files[@]}"
+        sed -i -e "s/${oldBrand}/${brand}/g" -e "s/${oldBrand,,}/${brand,,}/g" -e "s/${oldBrand^^}/${brand^^}/g" "${files[@]}"
+    fi
+
+    cssName="$(blogPick "${BLOG_ASSET_NAMES}").$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n').css"
+    jsName="$(blogPick "${BLOG_ASSET_NAMES}").$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n').js"
+    pagesDir=$(blogPick "${BLOG_PAGE_DIRS}")
+    iconName="$(blogPick "favicon icon logo mark").svg"
+    sed -i -e "s#css/style\\.css#css/${cssName}#g" -e "s#js/main\\.js#js/${jsName}#g" -e "s#favicon\\.ico#${iconName}#g" \
+        -e '/apple-touch-icon/d' "${html[@]}"
+    [[ -d "${dir}/pages" ]] && sed -i "s#pages/#${pagesDir}/#g" "${files[@]}"
+
+    blogTintCss "${dir}/css/style.css" "$(($(randomNum 0 24) - 12))" "$(($(randomNum 0 24) - 12))" "$(($(randomNum 0 24) - 12))"
+    for f in "${dir}/css/style.css" "${dir}/js/main.js"; do
+        sed -i "1i /*! ${brand} v$(randomNum 1 5).$(randomNum 0 14).$(randomNum 0 40) */" "${f}"
+    done
+
+    printf '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="%s" fill="#%02x%02x%02x"/><text x="32" y="45" font-family="Arial,Helvetica,sans-serif" font-size="38" font-weight="700" text-anchor="middle" fill="#fff">%s</text></svg>\n' \
+        "$(randomNum 6 24)" "$(randomNum 20 150)" "$(randomNum 40 170)" "$(randomNum 90 230)" "${brand:0:1}" >"${dir}/${iconName}"
+    rm -f "${dir}/favicon.ico" "${dir}/apple-touch-icon.png"
+
+    read -r -a pool <<<"/api/ /admin/ /private/ /account/ /search /tmp/ /cgi-bin/ /internal/ /checkout/ /login /assets/cache/ /user/"
+    disallow=$(printf '%s\n' "${pool[@]}" | awk -v seed="$(randomNum 1 99999)" 'BEGIN { srand(seed) } { print rand() "\t" $0 }' | sort | cut -f2 | head -n "$(randomNum 1 4)")
+    {
+        echo "User-agent: *"
+        while IFS= read -r line; do echo "Disallow: ${line}"; done <<<"${disallow}"
+    } >"${dir}/robots.txt"
+
+    mv "${dir}/css/style.css" "${dir}/css/${cssName}"
+    mv "${dir}/js/main.js" "${dir}/js/${jsName}"
+    [[ -d "${dir}/pages" && "${pagesDir}" != "pages" ]] && mv "${dir}/pages" "${dir}/${pagesDir}"
+    return 0
+}
+
+# blogSiteLay TEMPLATE [LANG] → 下载模板仓库，把 TEMPLATE 个性化之后铺进伪装站目录并记下标记。LANG 是 en（默认）或 zh：
+# 英文版在仓库的 en/ 下，仓库里没有就用中文那份。下载、解压、目录都对才动现有的站点；返回 1 = 没铺成，现有内容不变
+blogSiteLay() {
+    local template=$1 lang=${2:-en} tempDir src name personalized= wgetExit=0
+    [[ -n "${nginxStaticPath}" ]] || return 1
+    if ! tempDir=$(mktemp -d /tmp/website-examples.XXXXXX); then
+        echoContent red " ---> $(t BLOG_DOWNLOAD_FAILED)"
+        return 1
+    fi
+    if [[ "${release}" == "alpine" ]]; then
+        wget -q -O "${tempDir}/repo.zip" "${BLOG_REPO_URL}" || wgetExit=$?
+    else
+        wget -q ${wgetShowProgressStatus} -O "${tempDir}/repo.zip" "${BLOG_REPO_URL}" || wgetExit=$?
+    fi
+    # wget -O 总会建出文件，下载失败时是空的或一页报错的 HTML：看退出码与大小，再看解不解得开
+    if [[ ${wgetExit} -ne 0 || ! -s "${tempDir}/repo.zip" ]] || ! unzip -q -o "${tempDir}/repo.zip" -d "${tempDir}"; then
+        rm -rf "${tempDir}"
+        echoContent red " ---> $(t BLOG_DOWNLOAD_FAILED)"
+        return 1
+    fi
+    name="${template}"
+    [[ "${lang}" == "en" && -d "${tempDir}/website-examples-main/en/${template}" ]] && name="en/${template}"
+    src="${tempDir}/website-examples-main/${name}"
+    if [[ ! -d "${src}" ]]; then
+        rm -rf "${tempDir}"
+        echoContent red " ---> $(t BLOG_TEMPLATE_MISSING "${name}")"
+        return 1
+    fi
+    blogSitePersonalize "${src}" && personalized=personalized
+    rm -rf "${nginxStaticPath}"*
+    mkdir -p "${nginxStaticPath}"
+    cp -rf "${src}/"* "${nginxStaticPath}"
+    blogSiteMark "${name}" "${personalized}"
+    rm -rf "${tempDir}"
+    return 0
+}
+
+# ensureBlogSitePersonalized → 旧版原样铺下的伪装站就地个性化一次（理由见 blogSitePersonalize）。只动标记是本脚本铺的、
+# 还没改过、首页和模板一字不差的：机主改过首页的不碰。先在临时副本上改，改成了再换进去
+ensureBlogSitePersonalized() {
+    local template sum tempDir
+    template=$(blogSiteTemplate 2>/dev/null) || return 0
+    [[ "$(sed -n 3p "${BLOG_SITE_MARK_FILE}" 2>/dev/null)" == "personalized" ]] && return 0
+    sum=$(sha256sum "${nginxStaticPath%/}/index.html" 2>/dev/null | awk '{print $1}')
+    [[ -n "${sum}" && " ${BLOG_PRISTINE_INDEX_SHA256} " == *" ${sum} "* ]] || return 0
+    tempDir=$(mktemp -d /tmp/website-examples.XXXXXX) || return 0
+    if cp -rf "${nginxStaticPath%/}"/* "${tempDir}/" && blogSitePersonalize "${tempDir}"; then
+        rm -rf "${nginxStaticPath%/}"/*
+        cp -rf "${tempDir}"/* "${nginxStaticPath%/}/"
+        blogSiteMark "${template}" personalized
+        echoContent yellow " ---> $(t BLOG_PERSONALIZED)"
+    fi
+    rm -rf "${tempDir}"
 }
 
 # Nginx伪装博客
@@ -3375,12 +3510,6 @@ nginxBlog() {
         echoContent yellow "\n开始添加伪装站点"
     fi
 
-    # 伪装站模板列表 (来自 Lynthar/website-examples)
-    local templates=("cloud-drive" "game-zone" "net-disk" "play-hub" "stream-box" "video-portal" "music-flow" "podcast-hub" "ai-forge")
-    local templateCount=${#templates[@]}
-    local repoUrl="https://github.com/Lynthar/website-examples/archive/refs/heads/main.zip"
-    local tempDir="/tmp/website-examples-$$"
-
     if [[ -d "${nginxStaticPath}" ]] && blogSiteTemplate >/dev/null; then
         echo
         if [[ -z "${lastInstallationConfig}" ]]; then
@@ -3388,99 +3517,17 @@ nginxBlog() {
         else
             nginxBlogInstallStatus="n"
         fi
-
-        if isYesInput "${nginxBlogInstallStatus}"; then
-            # 随机选择模板
-            randomNum=$(randomNum 0 $((templateCount - 1)))
-            local selectedTemplate="${templates[$randomNum]}"
-
-            # 下载并解压仓库（必须先全部成功才动 nginxStaticPath，
-            # 否则下载失败会清空伪装站留空目录）
-            mkdir -p "${tempDir}"
-            local _wgetExit=0
-            if [[ "${release}" == "alpine" ]]; then
-                wget -q -O "${tempDir}/repo.zip" "${repoUrl}" || _wgetExit=$?
-            else
-                wget -q ${wgetShowProgressStatus} -O "${tempDir}/repo.zip" "${repoUrl}" || _wgetExit=$?
-            fi
-            if [[ ${_wgetExit} -ne 0 ]] || [[ ! -s "${tempDir}/repo.zip" ]]; then
-                echoContent red " ---> 下载伪装站模板失败，保留现有内容不变"
-                rm -rf "${tempDir}"
-                return 1
-            fi
-            if ! unzip -q -o "${tempDir}/repo.zip" -d "${tempDir}"; then
-                echoContent red " ---> 解压伪装站模板失败，保留现有内容不变"
-                rm -rf "${tempDir}"
-                return 1
-            fi
-            local _srcDir="${tempDir}/website-examples-main/${selectedTemplate}"
-            if [[ ! -d "${_srcDir}" ]]; then
-                echoContent red " ---> 模板目录缺失 ${_srcDir}，保留现有内容不变"
-                rm -rf "${tempDir}"
-                return 1
-            fi
-
-            # 至此下载+解压都已通过，可以安全替换静态目录
-            rm -rf "${nginxStaticPath}"*
-            mkdir -p "${nginxStaticPath}"
-            cp -rf "${_srcDir}/"* "${nginxStaticPath}"
-
-            blogSiteMark "${selectedTemplate}"
-
-            # 清理临时文件
-            rm -rf "${tempDir}"
-            echoContent green " ---> 添加伪装站点成功 [${selectedTemplate}]"
+        isYesInput "${nginxBlogInstallStatus}" || return 0
+    elif nginxStaticHasForeignContent; then
+        read -r -p "$(t NGINX_BLOG_FOREIGN_CONFIRM "${nginxStaticPath}")" nginxBlogInstallStatus
+        if ! isYesInput "${nginxBlogInstallStatus}"; then
+            echoContent yellow " ---> $(t NGINX_BLOG_FOREIGN_KEPT "${nginxStaticPath}")"
+            return 0
         fi
-    else
-        if nginxStaticHasForeignContent; then
-            read -r -p "$(t NGINX_BLOG_FOREIGN_CONFIRM "${nginxStaticPath}")" nginxBlogInstallStatus
-            if ! isYesInput "${nginxBlogInstallStatus}"; then
-                echoContent yellow " ---> $(t NGINX_BLOG_FOREIGN_KEPT "${nginxStaticPath}")"
-                return 0
-            fi
-        fi
-        # 随机选择模板
-        randomNum=$(randomNum 0 $((templateCount - 1)))
-        local selectedTemplate="${templates[$randomNum]}"
-
-        mkdir -p "${tempDir}"
-
-        # 下载并解压仓库（与上方同款：必须先全部成功才动 nginxStaticPath）
-        local _wgetExit=0
-        if [[ "${release}" == "alpine" ]]; then
-            wget -q -O "${tempDir}/repo.zip" "${repoUrl}" || _wgetExit=$?
-        else
-            wget -q ${wgetShowProgressStatus} -O "${tempDir}/repo.zip" "${repoUrl}" || _wgetExit=$?
-        fi
-        if [[ ${_wgetExit} -ne 0 ]] || [[ ! -s "${tempDir}/repo.zip" ]]; then
-            echoContent red " ---> 下载伪装站模板失败，保留现有内容不变"
-            rm -rf "${tempDir}"
-            return 1
-        fi
-        if ! unzip -q -o "${tempDir}/repo.zip" -d "${tempDir}"; then
-            echoContent red " ---> 解压伪装站模板失败，保留现有内容不变"
-            rm -rf "${tempDir}"
-            return 1
-        fi
-        local _srcDir="${tempDir}/website-examples-main/${selectedTemplate}"
-        if [[ ! -d "${_srcDir}" ]]; then
-            echoContent red " ---> 模板目录缺失 ${_srcDir}，保留现有内容不变"
-            rm -rf "${tempDir}"
-            return 1
-        fi
-
-        # 至此下载+解压都已通过，可以安全替换静态目录
-        rm -rf "${nginxStaticPath}"*
-        mkdir -p "${nginxStaticPath}"
-        cp -rf "${_srcDir}/"* "${nginxStaticPath}"
-
-        blogSiteMark "${selectedTemplate}"
-
-        # 清理临时文件
-        rm -rf "${tempDir}"
-        echoContent green " ---> 添加伪装站点成功 [${selectedTemplate}]"
     fi
-
+    # 模板随机选，默认铺英文版：机器都在境外，中文页面挂在那里本身就显眼
+    blogSiteLay "$(blogPick "${BLOG_TEMPLATES}")" || return 1
+    echoContent green " ---> 添加伪装站点成功 [$(blogSiteTemplate)]"
 }
 
 # 修改http_port_t端口
@@ -8224,12 +8271,10 @@ updateNginxBlog() {
         exit 1
     fi
 
-    # 伪装站模板列表 (来自 Lynthar/website-examples)
-    local templates=("cloud-drive" "game-zone" "net-disk" "play-hub" "stream-box" "video-portal" "music-flow" "podcast-hub" "ai-forge")
+    # 顺序与 BLOG_TEMPLATES 一一对应
+    local templates=()
+    read -r -a templates <<<"${BLOG_TEMPLATES}"
     local templateNames=("云存储网站" "游戏平台" "网盘系统" "游戏中心" "流媒体平台" "视频门户" "音乐平台" "播客平台" "AI平台")
-    local templateCount=${#templates[@]}
-    local repoUrl="https://github.com/Lynthar/website-examples/archive/refs/heads/main.zip"
-    local tempDir="/tmp/website-examples-$$"
 
     # 显示当前模板
     local currentTemplate=""
@@ -8245,7 +8290,7 @@ updateNginxBlog() {
     local i=1
     for name in "${templateNames[@]}"; do
         local marker=""
-        if [[ "${templates[$((i-1))]}" == "${currentTemplate}" ]]; then
+        if [[ "${templates[$((i-1))]}" == "${currentTemplate#en/}" ]]; then
             marker=" [当前]"
         fi
         echoContent yellow "${i}.${name}${marker}"
@@ -8302,44 +8347,11 @@ updateNginxBlog() {
         local selectedTemplate="${templates[$((selectInstallNginxBlogType - 1))]}"
         local selectedName="${templateNames[$((selectInstallNginxBlogType - 1))]}"
 
+        local blogLang=en
+        read -r -p "$(t BLOG_LANG_PROMPT)" selectBlogLang
+        [[ "${selectBlogLang}" == "2" ]] && blogLang=zh
         echoContent yellow " ---> 正在下载模板 [${selectedName}]..."
-
-        mkdir -p "${tempDir}"
-
-        # 下载并解压仓库（必须先全部成功才动 nginxStaticPath，否则下载失败会清空已有伪装站留空目录）
-        # 旧实现的 [[ ! -f file ]] 检查无效——wget -O 总会创建文件（即使内容为空 / HTML 错误页）
-        local _wgetExit=0
-        if [[ "${release}" == "alpine" ]]; then
-            wget -q -O "${tempDir}/repo.zip" "${repoUrl}" || _wgetExit=$?
-        else
-            wget -q ${wgetShowProgressStatus} -O "${tempDir}/repo.zip" "${repoUrl}" || _wgetExit=$?
-        fi
-        if [[ ${_wgetExit} -ne 0 ]] || [[ ! -s "${tempDir}/repo.zip" ]]; then
-            echoContent red " ---> 下载伪装站模板失败，保留现有内容不变"
-            rm -rf "${tempDir}"
-            exit 1
-        fi
-        if ! unzip -q -o "${tempDir}/repo.zip" -d "${tempDir}"; then
-            echoContent red " ---> 解压伪装站模板失败，保留现有内容不变"
-            rm -rf "${tempDir}"
-            exit 1
-        fi
-        local _srcDir="${tempDir}/website-examples-main/${selectedTemplate}"
-        if [[ ! -d "${_srcDir}" ]]; then
-            echoContent red " ---> 模板目录缺失 ${_srcDir}，保留现有内容不变"
-            rm -rf "${tempDir}"
-            exit 1
-        fi
-
-        # 至此下载+解压都已通过，可以安全替换静态目录
-        rm -rf "${nginxStaticPath}"*
-        mkdir -p "${nginxStaticPath}"
-        cp -rf "${_srcDir}/"* "${nginxStaticPath}"
-
-        blogSiteMark "${selectedTemplate}"
-
-        # 清理临时文件
-        rm -rf "${tempDir}"
+        blogSiteLay "${selectedTemplate}" "${blogLang}" || exit 1
         echoContent green " ---> 更换伪站成功 [${selectedName}]"
     elif [[ "${selectInstallNginxBlogType}" != "7" ]]; then
         echoContent red " ---> 选择错误，请重新选择"
@@ -19292,6 +19304,7 @@ menu() {
         echoContent yellow "\n$(t DRY_RUN_BANNER)"
     else
         ensureSubscribeConfCurrent
+        ensureBlogSitePersonalized
     fi
     echoContent red "\n=============================================================="
     echoContent green "$(t MENU_AUTHOR): Lynthar"

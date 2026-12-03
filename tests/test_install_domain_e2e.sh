@@ -434,6 +434,13 @@ for _proto in --http1.1 --http2; do
 done
 assert_contains "$(curl -s -D- -o /dev/null --max-time 10 "https://${DOMAIN_A}/s/$(subKey)" | tr -d '\r' | tr 'A-Z' 'a-z')" "profile-update-interval: 12" "真订阅照常带更新间隔"
 assert_not_empty "$(sed -n 2p "${INSTALL_ROOT}/blog_site" 2>/dev/null)" "伪装站用的模板记在安装根，不在站点目录里"
+# 伪装站铺下去时已经改成这台机器独有的样子：模板原样的文件名与图标都不在，首页引的 css 取得到
+assert_equals "personalized" "$(sed -n 3p "${INSTALL_ROOT}/blog_site" 2>/dev/null)" "伪装站铺下去时个性化过，标记里记着"
+assert_equals "0 0" "$(ls /usr/share/nginx/html/css 2>/dev/null | grep -c '^style.css$') $(ls /usr/share/nginx/html | grep -c '^favicon.ico$\|^apple-touch-icon.png$')" \
+    "伪装站：css 不是模板里的固定文件名，模板原样的图标文件不在"
+siteCss=$(curl -s --max-time 10 "https://${DOMAIN_A}/" | grep -o 'href="css/[^"]*"' | head -n 1 | sed 's/^href="//; s/"$//')
+assert_equals "200 404" "$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "https://${DOMAIN_A}/${siteCss}") $(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "https://${DOMAIN_A}/css/style.css")" \
+    "伪装站：首页引的 css（${siteCss}）取得到，模板原来的 css/style.css 是 404"
 subKeyA=$(subKey)
 assert_not_empty "${subKeyA}" "订阅目录里有本账号的订阅文件"
 assert_equals "200" "$(fetchSub "${DOMAIN_A}" 'sing-box 1.14.4' "${WORK}/sub-sb.json")" "sing-box 的 UA 取订阅 200"

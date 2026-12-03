@@ -1847,7 +1847,7 @@ assert_equals "rc=0" "$(sb_with "${SB_ALIVE_DIR}/other/sing-box" 'handleSingBox 
 rm -rf "${SB_ALIVE_DIR}"
 
 # nginxBlog：目录里有用户自己的东西时先问、默认保留；nginx 包自带的页面不算
-NGINX_BLOG_FN=$(sed -n '/^nginxStaticHasForeignContent() {/,/^}/p;/^nginxBlog() {/,/^}/p' install.sh)
+NGINX_BLOG_FN=$(sed -n '/^nginxStaticHasForeignContent() {/,/^}/p;/^blogSiteTemplate() {/,/^}/p;/^blogSiteMark() {/,/^}/p;/^blogPick() {/,/^}/p;/^blogSiteLay() {/,/^}/p;/^nginxBlog() {/,/^}/p' install.sh)
 BLOG_DIR=$(mktemp -d)
 run_blog() { # 在子 shell 里跑 nginxBlog，wget 桩成下载失败并记一笔；打印输出
     (
@@ -8837,6 +8837,107 @@ assert_equals "cloud-drive|rc=0|no" "$(run_bs 'blogSiteTemplate; echo rc=$?' | p
 assert_equals "blog|rc=0|no" "$(run_bs 'blogSiteMark blog; blogSiteTemplate; echo rc=$?' | paste -sd'|' -)|$([[ -e "${BS_DIR}/html/check" ]] && echo yes || echo no)" \
     "伪装站标记：新铺的站点只记在安装根，站点目录里不再有 check"
 assert_equals "rc=1" "$(run_bs 'nginxStaticPath=/www/other/; blogSiteTemplate; echo rc=$?')" "伪装站标记：换了站点目录（面板接管的站点）不算本脚本铺的，卸载时不会去删它"
+# --- 伪装站个性化：同一份模板原样铺在每台机器上，按页面哈希或固定路径就能认出来（原文执行，模板是这里现造的最小结构）---
+BP_ROOT="${MOCK_ROOT}/blogperson"
+BP_FN=$(sed -n '/^blogSiteTemplate() {/,/^}/p;/^blogSiteMark() {/,/^}/p;/^blogPick() {/,/^}/p;/^blogTintCss() {/,/^}/p;/^blogSitePersonalize() {/,/^}/p;/^blogSiteLay() {/,/^}/p;/^ensureBlogSitePersonalized() {/,/^}/p' install.sh)
+assert_equals "7" "$(grep -cE '^(blogSiteTemplate|blogSiteMark|blogPick|blogTintCss|blogSitePersonalize|blogSiteLay|ensureBlogSitePersonalized)\(\) \{$' <<<"${BP_FN}")" "伪装站个性化：抽到七个函数原文"
+# bp_fixture DIR → 最小的模板：站名有连写、分开写、全小写、全大写四种写法，首页与内页互相引用
+bp_fixture() {
+    rm -rf "$1" && mkdir -p "$1/css" "$1/js" "$1/pages"
+    printf '%s\n' '<html><head>' '<link rel="icon" href="favicon.ico">' '<link rel="apple-touch-icon" href="apple-touch-icon.png">' '<title>VideoPortal - demo</title>' \
+        '<link rel="stylesheet" href="css/style.css">' '</head><body><a href="pages/about.html">About VideoPortal</a> Video Portal support@videoportal.example VIDEOPORTAL' \
+        '<script src="js/main.js"></script></body></html>' >"$1/index.html"
+    printf '%s\n' '<html><head><link rel="icon" href="../favicon.ico">' '<link rel="apple-touch-icon" href="../apple-touch-icon.png">' '<title>About - VideoPortal</title>' \
+        '<link rel="stylesheet" href="../css/style.css"></head><body><a href="../index.html">home</a><script src="../js/main.js"></script></body></html>' >"$1/pages/about.html"
+    printf '%s\n' '/* VideoPortal theme */' ':root {' '    --primary: #667eea;' '    --white: #ffffff;' '    --dark: #000000;' '}' 'body { color: var(--primary); }' >"$1/css/style.css"
+    printf '%s\n' "var inPages = location.pathname.indexOf('/pages/') !== -1;" "var P = inPages ? '' : 'pages/'; // VideoPortal" >"$1/js/main.js"
+    printf 'ico' >"$1/favicon.ico"; printf 'png' >"$1/apple-touch-icon.png"; printf 'User-agent: *\nAllow: /\n' >"$1/robots.txt"
+}
+# run_bp CODE → 在 BP_ROOT 当安装根、站点目录是 BP_ROOT/html/ 的环境里跑 CODE。词表与模板首页的哈希由 BP_SUMS 等给，不读 constants.sh
+run_bp() {
+    env BP_FN="${BP_FN}" BP_ROOT="${BP_ROOT}" BP_SUMS="${BP_SUMS:-}" BP_WGET="${BP_WGET:-ok}" BP_UNZIP="${BP_UNZIP:-ok}" bash -c '
+        source lib/utils.sh
+        BLOG_BRAND_HEADS="Nova Lumen Orbit" BLOG_BRAND_TAILS="Hub Deck Vault" BLOG_PAGE_DIRS="site web view" BLOG_ASSET_NAMES="app core"
+        BLOG_REPO_URL=https://templates.invalid/main.zip BLOG_PRISTINE_INDEX_SHA256="${BP_SUMS}"
+        BLOG_SITE_MARK_FILE="${BP_ROOT}/blog_site" nginxStaticPath="${BP_ROOT}/html/" release=debian wgetShowProgressStatus=
+        t() { printf "%s" "$1"; [[ $# -gt 1 ]] && printf " %s" "${@:2}"; return 0; }
+        echoContent() { echo "$2"; }
+        wget() { local out=; while [[ $# -gt 0 ]]; do [[ "$1" == -O ]] && out=$2; shift; done; [[ "${BP_WGET}" == ok ]] || return 4; echo zip >"${out}"; }
+        unzip() { [[ "${BP_UNZIP}" == ok ]] || return 9; cp -r "${BP_ROOT}/repo/website-examples-main" "$5/"; }
+        eval "${BP_FN}"
+        eval "$1"' _ "$1" 2>&1
+}
+# bp_links DIR → 每个 html 里相对的 href / src 指向的文件都在就输出 ok，不在的逐个列出
+bp_links() {
+    local f u bad=
+    while IFS= read -r f; do
+        while IFS= read -r u; do
+            [[ -f "$(dirname "${f}")/${u}" ]] || bad+="${f#"$1"/}:${u} "
+        done < <(grep -oE '(href|src)="[^"#]+"' "${f}" | sed -E 's/^[a-z]+="//; s/"$//' | grep -vE '^(https?:|data:|mailto:)')
+    done < <(find "$1" -name '*.html')
+    echo "${bad:-ok}"
+}
+bp_fixture "${BP_ROOT}/a"; bp_fixture "${BP_ROOT}/b"
+assert_equals "rc=0" "$(run_bp 'blogSitePersonalize "${BP_ROOT}/a"; echo "rc=$?"')" "伪装站个性化：认得的模板结构返回 0"
+run_bp 'blogSitePersonalize "${BP_ROOT}/b"' >/dev/null
+_bpA="${BP_ROOT}/a"
+_bpBrand=$(sed -n 's/.*<title>\([A-Za-z]*\) - demo.*/\1/p' "${_bpA}/index.html")
+_bpPages=$(basename "$(dirname "$(find "${_bpA}" -name about.html)")")
+_bpCss=$(ls "${_bpA}/css"); _bpJs=$(ls "${_bpA}/js"); _bpIcon=$(cd "${_bpA}" && ls ./*.svg | sed 's|^\./||')
+assert_equals "0" "$(grep -rci 'videoportal\|video portal' "${_bpA}" | awk -F: '{n += $NF} END {print n + 0}')" "伪装站个性化：原来的站名四种写法（连写、分开、小写、大写）一处不剩"
+assert_equals "yes|yes" "$([[ "${_bpBrand}" =~ ^(Nova|Lumen|Orbit)(Hub|Deck|Vault)$ ]] && echo yes)|$(grep -c "support@${_bpBrand,,}.example ${_bpBrand^^}" "${_bpA}/index.html" | sed 's/^1$/yes/')" \
+    "伪装站个性化：新站名是词表里一个头加一个尾，小写与大写的写法跟着换"
+assert_equals "yes|yes|ok" "$([[ "${_bpCss}" =~ ^(app|core)\.[0-9a-f]{8}\.css$ ]] && echo yes)|$([[ "${_bpJs}" =~ ^(app|core)\.[0-9a-f]{8}\.js$ ]] && echo yes)|$(bp_links "${_bpA}")" \
+    "伪装站个性化：css / js 换成带随机串的文件名，首页与内页的引用都跟着改、没有断链"
+assert_equals "yes|1|1|1" "$([[ "${_bpPages}" =~ ^(site|web|view)$ ]] && echo yes)|$(grep -c "href=\"${_bpPages}/about.html\"" "${_bpA}/index.html")|$(grep -c "indexOf('/${_bpPages}/')" "${_bpA}/js/${_bpJs}")|$(grep -c "'' : '${_bpPages}/'" "${_bpA}/js/${_bpJs}")" \
+    "伪装站个性化：pages 目录换名，首页的链接与 js 里认路径的两处一起换（固定路径扫不到了）"
+assert_equals "0|0|2|${_bpBrand:0:1}" "$(ls "${_bpA}" | grep -c 'favicon.ico\|apple-touch-icon')|$(grep -rc 'apple-touch-icon\|favicon\.ico' "${_bpA}" | awk -F: '{n += $NF} END {print n + 0}')|$(grep -rl "href=\"\(\.\./\)\?${_bpIcon}\"" "${_bpA}" | wc -l | tr -d ' ')|$(sed -n 's/.*>\([A-Z]\)<\/text>.*/\1/p' "${_bpA}/${_bpIcon}")" \
+    "伪装站个性化：图标换成现生成的 svg（站名首字母），原来的 ico / png 删掉，两个页面都改引新图标"
+assert_equals "User-agent: *|yes" "$(head -n 1 "${_bpA}/robots.txt")|$([[ "$(grep -c '^Disallow: /' "${_bpA}/robots.txt")" =~ ^[1-4]$ && "$(wc -l <"${_bpA}/robots.txt" | tr -d ' ')" -le 5 ]] && echo yes)" \
+    "伪装站个性化：robots.txt 重新生成，一到四条随机的 Disallow"
+assert_equals "yes|    --white: #ffffff;|    --dark: #000000;|yes" \
+    "$(sed -n 1p "${_bpA}/css/${_bpCss}" | grep -cE "^/\*! ${_bpBrand} v[0-9]+\.[0-9]+\.[0-9]+ \*/$" | sed 's/^1$/yes/')|$(grep -- '--white' "${_bpA}/css/${_bpCss}")|$(grep -- '--dark' "${_bpA}/css/${_bpCss}")|$(grep -cE '^    --primary: #[0-9a-f]{6};$' "${_bpA}/css/${_bpCss}" | sed 's/^1$/yes/')" \
+    "伪装站个性化：css 开头加带站名的版本注释，变量里的颜色整体偏一点，纯白纯黑不动"
+assert_equals "0" "$( { cd "${BP_ROOT}/a" && find . -type f ! -name robots.txt -exec cat {} + | sha256sum; cd "${BP_ROOT}/b" && find . -type f ! -name robots.txt -exec cat {} + | sha256sum; } | sort | uniq -d | wc -l | tr -d ' ')" \
+    "伪装站个性化：同一份模板改两遍，结果不一样"
+bp_fixture "${BP_ROOT}/c"; rm -f "${BP_ROOT}/c/css/style.css"
+_bpSum=$(cd "${BP_ROOT}/c" && find . -type f | sort | xargs cat | sha256sum)
+assert_equals "rc=1|same" "$(run_bp 'blogSitePersonalize "${BP_ROOT}/c"; echo "rc=$?"')|$([[ "$(cd "${BP_ROOT}/c" && find . -type f | sort | xargs cat | sha256sum)" == "${_bpSum}" ]] && echo same)" \
+    "伪装站个性化：不是认得的模板结构（缺 css/style.css）返回 1，什么都不动"
+# 铺站：下载、解压、选语言、个性化、记标记。wget 与 unzip 是桩，仓库是 BP_ROOT/repo
+bp_repo() { rm -rf "${BP_ROOT}/repo" "${BP_ROOT}/html" "${BP_ROOT}/blog_site"; mkdir -p "${BP_ROOT}/html"; bp_fixture "${BP_ROOT}/repo/website-examples-main/cloud-drive"; [[ "$1" == zh-only ]] || bp_fixture "${BP_ROOT}/repo/website-examples-main/en/cloud-drive"; }
+bp_state() { printf '%s|%s|%s|%s' "$(sed -n 2p "${BP_ROOT}/blog_site" 2>/dev/null)" "$(sed -n 3p "${BP_ROOT}/blog_site" 2>/dev/null)" "$(ls "${BP_ROOT}/html" | grep -c 'index.html\|keep.txt')" "$(ls "${BP_ROOT}/html/css" 2>/dev/null | grep -c '^style.css$')"; }
+bp_repo both
+assert_equals "rc=0|en/cloud-drive|personalized|1|0|ok" "$(run_bp 'blogSiteLay cloud-drive; echo "rc=$?"')|$(bp_state)|$(bp_links "${BP_ROOT}/html")" "铺站：默认铺仓库 en/ 下的英文版，铺下去的已经个性化，标记记下模板与这一点"
+bp_repo both
+assert_equals "rc=0|cloud-drive|personalized|1|0" "$(run_bp 'blogSiteLay cloud-drive zh; echo "rc=$?"')|$(bp_state)" "铺站：选中文就铺顶层的那份"
+bp_repo zh-only
+assert_equals "rc=0|cloud-drive|personalized|1|0" "$(run_bp 'blogSiteLay cloud-drive en; echo "rc=$?"')|$(bp_state)" "铺站：仓库里没有英文版时退回中文那份，不报错"
+bp_repo both; echo mine >"${BP_ROOT}/html/keep.txt"
+assert_equals " ---> BLOG_TEMPLATE_MISSING no-such|rc=1|||1|0" "$(run_bp 'blogSiteLay no-such; echo "rc=$?"' | paste -sd'|' -)|$(bp_state)" "铺站：仓库里没有这个模板时返回 1，现有内容不动"
+assert_equals " ---> BLOG_DOWNLOAD_FAILED|rc=1|||1|0" "$(BP_WGET=fail run_bp 'blogSiteLay cloud-drive; echo "rc=$?"' | paste -sd'|' -)|$(bp_state)" "铺站：下载失败返回 1，现有内容不动"
+assert_equals " ---> BLOG_DOWNLOAD_FAILED|rc=1|||1|0" "$(BP_UNZIP=fail run_bp 'blogSiteLay cloud-drive; echo "rc=$?"' | paste -sd'|' -)|$(bp_state)" "铺站：解压失败返回 1，现有内容不动"
+assert_equals "rc=1|mine" "$(run_bp 'nginxStaticPath=; blogSiteLay cloud-drive; echo "rc=$?"')|$(cat "${BP_ROOT}/html/keep.txt")" "铺站：站点目录是空串时不动手（rm -rf 会落到当前目录上）"
+assert_equals "0" "$(find /tmp -maxdepth 1 -name 'website-examples.*' 2>/dev/null | wc -l | tr -d ' ')" "铺站：成功与失败都不在 /tmp 留临时目录"
+# 旧版原样铺下的站点就地个性化：只动首页和模板一字不差的
+bp_old() { rm -rf "${BP_ROOT}/html" "${BP_ROOT}/blog_site"; bp_fixture "${BP_ROOT}/html"; [[ -z "${1:-}" ]] || printf '%s\n%s\n%s\n' "${BP_ROOT}/html/" cloud-drive "${2:-}" >"${BP_ROOT}/blog_site"; }
+bp_old marked
+_bpPristine=$(sha256sum "${BP_ROOT}/html/index.html" | awk '{print $1}')
+assert_equals " ---> BLOG_PERSONALIZED|rc=0|cloud-drive|personalized|1|0|ok" "$(BP_SUMS="aaaa ${_bpPristine} bbbb" run_bp 'ensureBlogSitePersonalized; echo "rc=$?"' | paste -sd'|' -)|$(bp_state)|$(bp_links "${BP_ROOT}/html")" \
+    "旧版铺的伪装站：首页和模板一字不差时就地个性化一次，说一声，标记补上"
+assert_equals "rc=0" "$(BP_SUMS="${_bpPristine}" run_bp 'ensureBlogSitePersonalized; echo "rc=$?"')" "旧版铺的伪装站：个性化过的不再动、不再提示"
+bp_old marked; echo '<!-- mine -->' >>"${BP_ROOT}/html/index.html"
+assert_equals "rc=0|cloud-drive||1|1" "$(BP_SUMS="${_bpPristine}" run_bp 'ensureBlogSitePersonalized; echo "rc=$?"')|$(bp_state)" "旧版铺的伪装站：机主改过首页的认不出来，不碰"
+bp_old
+assert_equals "rc=0|||1|1" "$(BP_SUMS="${_bpPristine}" run_bp 'ensureBlogSitePersonalized; echo "rc=$?"')|$(bp_state)" "不是本脚本铺的站点（没有标记）：首页恰好一样也不碰"
+bp_old marked
+assert_equals "rc=0|cloud-drive||1|1" "$(BP_SUMS="${_bpPristine}" run_bp 'nginxStaticPath="${BP_ROOT}/elsewhere/"; ensureBlogSitePersonalized; echo "rc=$?"')|$(bp_state)" "站点目录换了地方（面板接管）：标记对不上，不碰"
+assert_equals "9|9|9" "$(wc -w <<<"$(sed -n 's/^readonly BLOG_TEMPLATES="\(.*\)"$/\1/p' lib/constants.sh)" | tr -d ' ')|$(sed -n 's/^readonly BLOG_PRISTINE_INDEX_SHA256="\(.*\)"$/\1/p' lib/constants.sh | tr ' ' '\n' | grep -cE '^[0-9a-f]{64}$')|$(sed -n '/^updateNginxBlog() {/,/^}/p' install.sh | sed -n 's/.*local templateNames=(\(.*\))$/\1/p' | grep -o '"[^"]*"' | wc -l | tr -d ' ')" \
+    "模板名单、原样首页的哈希、菜单里的中文名各九个，一一对应"
+assert_equals "1|1|1" "$(sed -n '/^menu() {/,/^}/p' install.sh | grep -c '^        ensureBlogSitePersonalized$')|$(sed -n '/^updateNginxBlog() {/,/^}/p' install.sh | grep -c 'blogSiteLay "${selectedTemplate}" "${blogLang}" || exit 1')|$(sed -n '/^nginxBlog() {/,/^}/p' install.sh | grep -c 'blogSiteLay "$(blogPick "${BLOG_TEMPLATES}")" || return 1')" \
+    "进菜单时就地个性化一次；装机与换模板都走 blogSiteLay"
+assert_equals "0" "$(grep -c 'website-examples-\$\$' install.sh)" "下载模板不再用 /tmp 下猜得到名字的目录"
+rm -rf "${BP_ROOT}"
 rm -rf "${BS_DIR}"
 # 卸掉的是本机最后一个协议才提示菜单 20：Xray 还在、或链式的入站让 sing-box 留着都不提示
 US_CORE= run_us "" >/dev/null

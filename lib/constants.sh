@@ -49,6 +49,17 @@ readonly XHTTP_TLS_ENCRYPTION_PREFIX="mlkem768x25519plus.native.0rtt."
 readonly SUBSCRIBE_BUILT_VERSION_FILE="${SUBSCRIBE_LOCAL_DIR}/built_version"
 # 伪装站目录是不是本脚本铺的、用的哪个模板。不放进站点目录：那里的文件对外取得到
 readonly BLOG_SITE_MARK_FILE="${PROXY_AGENT_DIR}/blog_site"
+# 伪装站模板的来源与名单（仓库里的目录名，英文版在 en/ 下同名），菜单里的序号按这个顺序
+readonly BLOG_REPO_URL="https://github.com/Lynthar/website-examples/archive/refs/heads/main.zip"
+readonly BLOG_TEMPLATES="cloud-drive game-zone net-disk play-hub stream-box video-portal music-flow podcast-hub ai-forge"
+# 个性化用的词表（blogSitePersonalize）：站名是一个头加一个尾，另有 pages 目录与 css / js 文件的备选名
+readonly BLOG_BRAND_HEADS="Nova Lumen Orbit Vertex Echo Pixel Astra Nimbus Quanta Helio Zenith Ember Cobalt Indigo Aero Solace Mira Tidal Arbor Onyx Flux Halo Juno Kite Lyra Maple Nexa Opal Pine Quill Raven Sable Terra Umbra Vela Wren Yarrow Zephyr Alto Brio Cinder Delta Fable Glint Harbor Ivory"
+readonly BLOG_BRAND_TAILS="Hub Box Flow Zone Drive Base Works Deck Nest Port Loop Dock Cast Stack Field Point Wave Path Gate Mint Forge Labs Space Stream Vault Sphere Line Beam Grid Yard"
+readonly BLOG_PAGE_DIRS="pages page site web view views content info portal sections main docs p s app"
+readonly BLOG_ASSET_NAMES="app main site core bundle index theme base common global ui"
+# 九个中文模板原样的首页的 SHA256，顺序同 BLOG_TEMPLATES。旧版铺下的伪装站首页还和其中一个一字不差时才就地个性化
+# （ensureBlogSitePersonalized），机主改过首页的认不出来，也就不碰
+readonly BLOG_PRISTINE_INDEX_SHA256="bc212e62002133b7e328811d19024c3a4fd9d63bac6ff1cf4f2c66541a12b68f fdcaf0419c5dedb57857a7898c0d72a3040feb21ab4f59772dafb37580f9498e bb28284451c4cf5d8ae040b4031f4aface8b05b17c2cb5d488bce0c73ba86a6c fb4ee43cde76fd4391ac7cf93b5672ce4612951aacc0dace383940f02998c636 5ebebe343672fda33381e465ced3d4c85f21605f87cd9cf84739acab1cce4a28 1f07b44192fb2e7dfd50129f1059d623d584ad6cb4fb9e08bf677780019cea1c 5ab2b3b905677e0f17f794af11a4dba6e5d76a142ced76a51a94a1bc22a7b443 abd53a4990604984c5d65ffd7e547e52937abf1d13d492f5136272ee6e0c05b4 32ed29eb65b2c8cfa6ef2068ed5712b928e4b6abb992e747c012cba6fc00b631"
 # subscribe.conf 第一行记的模板修订号：renderSubscribeConf 的输出一改就加一，旧号的机器进菜单时按原端口与域名重写
 readonly SUBSCRIBE_CONF_REVISION=5
 # 订阅响应的 subscription-userinfo 从这个 nginx map 来；文件名要与 renderSubscribeConf 里 include 的通配对得上
