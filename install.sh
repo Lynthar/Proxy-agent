@@ -6089,6 +6089,23 @@ migrateChainRouteResolve() {
     echoContent yellow " ---> $(t SINGBOX_CHAIN_ROUTE_MIGRATED)"
 }
 
+# migrateChainHopMultiplex DIR → 旧版给链式出站写的 multiplex 换成 udp_over_tcp（理由在 chainHopOutbounds）。只认和旧默认一字不差的，
+# 手改过的不动；写不回去的片段留着旧的，照样能用
+migrateChainHopMultiplex() {
+    local file changed=0
+    local isOld='(.type == "shadowsocks" and .multiplex == {enabled: true, protocol: "h2mux", max_connections: 4, min_streams: 4})'
+    for file in "$1"chain_outbound*.json; do
+        [[ -f "${file}" ]] || continue
+        jq -e "any(.outbounds[]?; ${isOld})" "${file}" >/dev/null 2>&1 || continue
+        if jsonModifyFile "${file}" ".outbounds |= map(if ${isOld} then del(.multiplex) | .udp_over_tcp = true else . end)" false; then
+            changed=1
+        fi
+    done
+    if [[ ${changed} -eq 1 ]]; then
+        echoContent yellow " ---> $(t SINGBOX_CHAIN_MUX_MIGRATED)"
+    fi
+}
+
 # addXrayOutbound TAG → 写一个 Xray 出站片段，文件名与 tag 相同：名字带 direct 是 freedom（UseIP），带 blackhole 是 blackhole
 addXrayOutbound() {
     local tag=$1 body
@@ -6229,6 +6246,7 @@ singBoxMergeConfig() {
     if ! migrateChainRouteResolve "${fragmentDir}"; then
         return 1
     fi
+    migrateChainHopMultiplex "${fragmentDir}"
     normalizeSingBoxRuleSetHttpClient "${fragmentDir}"
 
     # 建在 config.json 同目录：mv 才是同一文件系统里的原子替换，SELinux 下也不会带着 /tmp 的 user_tmp_t 标签过去。
@@ -12061,6 +12079,8 @@ parseChainCode() {
 # 前面的叫 HOP_PREFIX+i（默认 chain_hop_）；HOPS 为空时失败。不能用 direct 出站加 detour 当别名：
 # sing-box 1.12 起拒绝（`detour` is not supported in direct context），整份配置合并失败
 chainHopOutbounds() {
+    # 不开 multiplex：复用连接是这台入口上所有人共用的，下一跳是 sing-box 1.14.7 起每条连接有 16 条卡住的上传就占满它的窗口，
+    # 所有人的链路都不通。udp_over_tcp 不能省：出口的链式端口只放行 TCP，原生的 SS UDP 过不去
     jq -n --argjson hops "$1" --arg last "${2:-chain_outbound}" --arg prefix "${3:-chain_hop_}" '
         ($hops | length) as $n
         | if $n == 0 then error("no hops") else
@@ -12072,7 +12092,7 @@ chainHopOutbounds() {
                     server_port: $h.port,
                     method: $h.method,
                     password: $h.key,
-                    multiplex: {enabled: true, protocol: "h2mux", max_connections: 4, min_streams: 4}
+                    udp_over_tcp: true
                 } + (if $i > 0 then {detour: ($prefix + ($i | tostring))} else {} end)]}
         end'
 }

@@ -1350,6 +1350,8 @@ assert_equals "0" "$(jq '[.outbounds[] | select(.type == "direct")] | length' <<
 assert_equals "chain_outbound|-" "$(hops_json '[{"ip":"192.0.2.1","port":1001,"key":"k1","method":"m"}]' | jq -r '.outbounds[] | "\(.tag)|\(.detour // "-")"')" \
     "chainHopOutbounds：单跳直接就是 chain_outbound"
 assert_equals "1" "$(hops_json '[]' >/dev/null 2>&1; [[ $? -ne 0 ]] && echo 1 || echo 0)" "chainHopOutbounds：没有跳时失败"
+assert_equals '[[null,true],[null,true]]' "$(jq -c '[.outbounds[] | [.multiplex, .udp_over_tcp]]' <<<"${_hops2}")" \
+    "chainHopOutbounds：每一跳都不开 multiplex、带 udp_over_tcp（复用连接是所有人共用的；出口只放行 TCP）"
 
 # 加链路时设为默认：默认出口只记在 default_chain 一处，路由、列表与状态页都从它读
 ADD_CHAIN_DIR=$(mktemp -d)
@@ -4246,7 +4248,7 @@ echo ""
 
 echo -e "${YELLOW}=== 测试按账号选出口 ===${NC}"
 
-CA_FN_NAMES="singBoxProbeExitIP localBlockApiPort singBoxDaemonPid singBoxDaemonRunning localGlobalAddrs writeXrayRouting localBlockInject chainAccountReadState chainAccountBridges chainAccountAssignPorts writeXrayChainConfig chainAccountInject chainAccountApply xrayConfigTest chainAccountSave chainAccountForget accountAllNames chainAccountExitLabel chainAccountExitMenu writeChainInfoAtomic chainFileModify chainReadName chainReadFirstRule chainLinkBuild chainStoreExit chainFinishAdd addExternalNodeAsChain addChainToConfig chainPickExit chainRestartSingBox chainReadPublicIP writeChainInbound chainInboundAllowedIP chainExitCode chainRelayCode chainPrintHops chainInitEntryState validateChainName removeMultiChainOutbound xrayChainUnwire chainReadRule chainRuleLabel getPresetDisplayName validateIpCidrs updateChainKey showMultiChainSummary multiChainAddChain testMultiChainConnection testExternalNodeConnection selectSSMethod generateExternalOutboundConfig getExternalNodeById initExternalNodeFile getPresetRulesets multiChainRuleSetUrl multiChainRuleSetsAvailable multiChainRuleSetStatus legacyRoutingClear addXrayOutbound isValidIP isLocalBlockedIP ipv6Hex xrayChainUnwired multiChainEnsureXrayWired externalNodeUsers deleteExternalNode getExternalNodeCount removeExternalNodeFromFile finalizeMultiChainConfig chainRouteLazyResolve migrateChainRouteResolve chainExitDefs chainExitTarget chainExitIsSni chainWarpEnsureRegistered chainWarpFragment chainLocalExitFragment addLocalExitAsChain multiChainAddOne singBoxProbeEndpointIP migrateChainEntryState chainHopOutbounds chainReadManualExit addSingleChainOutbound chainIsExitMachine chainRefuseRemoteOnExit _linkCheckEndpoint _linkRefuse isValidDomain _chainTCPProbe chainCleanDomains chainRevertTable chainCommitTable chainDeleteRule"
+CA_FN_NAMES="singBoxProbeExitIP localBlockApiPort singBoxDaemonPid singBoxDaemonRunning localGlobalAddrs writeXrayRouting localBlockInject chainAccountReadState chainAccountBridges chainAccountAssignPorts writeXrayChainConfig chainAccountInject chainAccountApply xrayConfigTest chainAccountSave chainAccountForget accountAllNames chainAccountExitLabel chainAccountExitMenu writeChainInfoAtomic chainFileModify chainReadName chainReadFirstRule chainLinkBuild chainStoreExit chainFinishAdd addExternalNodeAsChain addChainToConfig chainPickExit chainRestartSingBox chainReadPublicIP writeChainInbound chainInboundAllowedIP chainExitCode chainRelayCode chainPrintHops chainInitEntryState validateChainName removeMultiChainOutbound xrayChainUnwire chainReadRule chainRuleLabel getPresetDisplayName validateIpCidrs updateChainKey showMultiChainSummary multiChainAddChain testMultiChainConnection testExternalNodeConnection selectSSMethod generateExternalOutboundConfig getExternalNodeById initExternalNodeFile getPresetRulesets multiChainRuleSetUrl multiChainRuleSetsAvailable multiChainRuleSetStatus legacyRoutingClear addXrayOutbound isValidIP isLocalBlockedIP ipv6Hex xrayChainUnwired multiChainEnsureXrayWired externalNodeUsers deleteExternalNode getExternalNodeCount removeExternalNodeFromFile finalizeMultiChainConfig chainRouteLazyResolve migrateChainRouteResolve migrateChainHopMultiplex chainExitDefs chainExitTarget chainExitIsSni chainWarpEnsureRegistered chainWarpFragment chainLocalExitFragment addLocalExitAsChain multiChainAddOne singBoxProbeEndpointIP migrateChainEntryState chainHopOutbounds chainReadManualExit addSingleChainOutbound chainIsExitMachine chainRefuseRemoteOnExit _linkCheckEndpoint _linkRefuse isValidDomain _chainTCPProbe chainCleanDomains chainRevertTable chainCommitTable chainDeleteRule"
 CA_FNS=$(sed -n "$(for _f in ${CA_FN_NAMES}; do printf '/^%s() {/,/^}/p\n' "${_f}"; done)" install.sh)
 assert_equals "$(wc -w <<<"${CA_FN_NAMES}" | tr -d ' ')" "$(grep -c '^[a-zA-Z0-9_]*() {$' <<<"${CA_FNS}")" "按账号选出口：每个函数都抽到了"
 CA_ROOT="${MOCK_ROOT}/chainacct.root"
@@ -4588,6 +4590,38 @@ printf '#!/bin/sh\nexit 1\n' >"${CA_ROOT}/sing-box/sing-box" && chmod +x "${CA_R
 printf '%s\n' "{\"route\":{\"rules\":[${CA_SNIFF},${CA_OLD_RESOLVE},{\"inbound\":[\"chain_bridge_in\"],\"outbound\":\"chain_outbound\"}],\"final\":\"chain_outbound\"}}" >"${CA_F}/chain_route.json"
 CA_MERGE_FNS="${_caMergeFns}" run_ca 'eval "${CA_MERGE_FNS}"; singBoxMergeConfig' >/dev/null 2>&1
 assert_equals "1|0" "$?|$(jq -c '[.route.rules[] | select(.action == "resolve")] | length' "${CA_F}/chain_route.json")" "迁移：接在合并路径上（merge 之前），合并失败照常返回 1"
+# --- 旧版链式出站的 multiplex 换成 udp_over_tcp：只认和旧默认一字不差的，只动 chain_outbound*.json ---
+CA_OLD_MUX='{"enabled":true,"protocol":"h2mux","max_connections":4,"min_streams":4}'
+# ca_hop TAG MULTIPLEX|null [DETOUR] → 一个链式那样的 SS 出站
+ca_hop() {
+    jq -cn --arg tag "$1" --argjson mux "$2" --arg detour "${3:-}" '{type: "shadowsocks", tag: $tag, server: "198.51.100.7", server_port: 5000, method: "m", password: "k"}
+        + (if $mux == null then {} else {multiplex: $mux} end) + (if $detour == "" then {} else {detour: $detour} end)'
+}
+ca_mux_files() {
+    printf '{"outbounds":[%s,%s]}\n' "$(ca_hop us-hop-1 "${CA_OLD_MUX}")" "$(ca_hop us "${CA_OLD_MUX}" us-hop-1)" >"${CA_F}/chain_outbound_us.json"
+    printf '{"outbounds":[%s]}\n' "$(ca_hop chain_outbound '{"min_streams":4,"max_connections":4,"protocol":"h2mux","enabled":true}')" >"${CA_F}/chain_outbound.json"
+    printf '{"outbounds":[%s]}\n' "$(ca_hop hand '{"enabled":true,"protocol":"h2mux","max_connections":8,"min_streams":4}')" >"${CA_F}/chain_outbound_hand.json"
+    printf '{"outbounds":[%s]}\n' "$(ca_hop ext null)" >"${CA_F}/chain_outbound_ext.json"
+    printf '{"outbounds":[%s]}\n' "$(ca_hop other "${CA_OLD_MUX}")" >"${CA_F}/06_other_outbounds.json"
+    printf 'not json\n' >"${CA_F}/chain_outbound_bad.json"
+}
+ca_mux_kept() { cat "${CA_F}/chain_outbound_hand.json" "${CA_F}/chain_outbound_ext.json" "${CA_F}/06_other_outbounds.json" "${CA_F}/chain_outbound_bad.json"; }
+ca_mux_files
+_caKept=$(ca_mux_kept)
+_out=$(run_ca "migrateChainHopMultiplex ${CA_F}/; echo rc=\$?" 2>&1)
+assert_equals "rc=0|1" "$(tail -n 1 <<<"${_out}")|$(grep -c '不再多路复用' <<<"${_out}")" "复用迁移：改了就提示一次，返回 0"
+assert_equals "{\"outbounds\":[$(ca_hop us-hop-1 null | jq -c '. + {udp_over_tcp: true}'),$(ca_hop us null us-hop-1 | jq -c '{type, tag, server, server_port, method, password, detour, udp_over_tcp: true}')]}" \
+    "$(jq -c . "${CA_F}/chain_outbound_us.json")" "复用迁移（入口的多跳出口）：每一跳去掉 multiplex、加 udp_over_tcp，别的字段与 detour 原样"
+assert_equals '[null,true]' "$(jq -c '.outbounds[0] | [.multiplex, .udp_over_tcp]' "${CA_F}/chain_outbound.json")" "复用迁移（中继的 chain_outbound.json）：键的顺序不同也认"
+assert_equals "${_caKept}" "$(ca_mux_kept)" "复用迁移：手改过参数的、本来就没开复用的外部节点、别的片段、读不懂的文件都逐字不动"
+_caAfter=$(cat "${CA_F}/chain_outbound_us.json" "${CA_F}/chain_outbound.json")
+_out=$(run_ca "migrateChainHopMultiplex ${CA_F}/; echo rc=\$?" 2>&1)
+assert_equals "rc=0|0|same" "$(tail -n 1 <<<"${_out}")|$(grep -c '不再多路复用' <<<"${_out}")|$([[ "${_caAfter}" == "$(cat "${CA_F}/chain_outbound_us.json" "${CA_F}/chain_outbound.json")" ]] && echo same || echo changed)" \
+    "复用迁移：再跑一次不提示、不改"
+ca_mux_files
+CA_MERGE_FNS="${_caMergeFns}" run_ca 'eval "${CA_MERGE_FNS}"; singBoxMergeConfig' >/dev/null 2>&1
+assert_equals "1|[null,true]" "$?|$(jq -c '.outbounds[1] | [.multiplex, .udp_over_tcp]' "${CA_F}/chain_outbound_us.json")" "复用迁移：接在合并路径上（merge 之前）"
+rm -f "${CA_F}"/chain_outbound_us.json "${CA_F}"/chain_outbound.json "${CA_F}"/chain_outbound_hand.json "${CA_F}"/chain_outbound_ext.json "${CA_F}"/06_other_outbounds.json "${CA_F}"/chain_outbound_bad.json
 rm -f "${CA_F}/chain_route.json" "${CA_ROOT}/sing-box/sing-box"
 
 # --- 四类本机出口（WARP、本机 IPv4 / IPv6、解锁 DNS、解锁 SNI）：片段、规则前按出口的解析器再解析、SNI 规则带目标地址 ---

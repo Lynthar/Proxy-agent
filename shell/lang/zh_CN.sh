@@ -952,6 +952,7 @@ MSG_SINGBOX_MERGE_FAILED_KEPT="sing-box 的新配置合并失败（原因见上�
 MSG_SINGBOX_RULESET_HTTP_CLIENT_MIGRATED="已把 rule_set 的 download_detour 迁移为 http_client（sing-box 1.14 起弃用，1.15 起拒绝启动）"
 MSG_SINGBOX_RULESET_RENAMED="规则集 %s 上游已撤（sing-box 下载不到远程规则集就起不来），已换成 %s"
 MSG_SINGBOX_CHAIN_ROUTE_MIGRATED="链式路由改成按规则顺序解析：域名规则命中的流量把域名交给出口解析，按 IP 的规则之前才在本机解析"
+MSG_SINGBOX_CHAIN_MUX_MIGRATED="链式出站不再多路复用：每条连接单独拨到下一跳，UDP 改走 udp_over_tcp"
 MSG_SNI_IP_LOCAL_BLOCKED="sing-box 上 SNI IP 不能是本机或内网地址：经代理连这些地址会被本机封锁拦下，请填公网地址"
 MSG_SINGBOX_RULESET_HTTP_CLIENT_STRIPPED="当前 sing-box 内核低于 1.14，已剥离 rule_set 的 http_client 字段（升级内核后自动恢复）"
 MSG_TLS_RENEW_ACME_FAILED="acme.sh 续期失败，保留现有证书并恢复服务"

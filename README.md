@@ -96,7 +96,7 @@ V2RAY_LANG=en pasly
 SOCKS5 只用作链式代理里第三方节点的出口，不作为入站安装。
 
 链式代理里，Xray 与 sing-box 可以混合出站，第三方节点也能接进来当出口。链式的每一跳是
-sing-box 的 shadowsocks 出站，还开了 sing-box 特有的 h2mux 多路复用；所以入站走 Xray 时，
+sing-box 的 shadowsocks 出站，UDP 用 sing-box 的 udp_over_tcp 装进 TCP 里走；所以入站走 Xray 时，
 流量会在本机转交给 sing-box 再出站。
 
 ## 配置

@@ -952,6 +952,7 @@ MSG_SINGBOX_MERGE_FAILED_KEPT="sing-box could not merge the new config (reason a
 MSG_SINGBOX_RULESET_HTTP_CLIENT_MIGRATED="Migrated rule_set download_detour to http_client (deprecated since sing-box 1.14, refused from 1.15)"
 MSG_SINGBOX_RULESET_RENAMED="Rule-set %s was removed upstream (sing-box cannot start without a remote rule-set it cannot download); switched to %s"
 MSG_SINGBOX_CHAIN_ROUTE_MIGRATED="Chain routing now resolves lazily: traffic matched by domain rules reaches the exit as a domain, and names are resolved here only before an IP-based rule"
+MSG_SINGBOX_CHAIN_MUX_MIGRATED="Chain outbounds no longer multiplex: every connection dials the next hop on its own, and UDP goes over udp_over_tcp"
 MSG_SNI_IP_LOCAL_BLOCKED="On sing-box the SNI IP can't be a local or private address: connections through the proxy to such addresses are blocked. Use a public address"
 MSG_SINGBOX_RULESET_HTTP_CLIENT_STRIPPED="Installed sing-box is older than 1.14; stripped rule_set http_client fields (restored automatically after a core upgrade)"
 MSG_TLS_RENEW_ACME_FAILED="acme.sh renewal failed; existing certificate kept and services restarted"

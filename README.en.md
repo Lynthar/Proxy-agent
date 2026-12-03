@@ -106,8 +106,8 @@ XHTTP+TLS, WS or HTTPUpgrade. SOCKS5 is only used as an exit for third-party nod
 chain, not installed as an inbound.
 
 In a chain, Xray and sing-box can mix on the way out, and third-party nodes can
-be attached as exits. Every hop is a sing-box shadowsocks outbound with
-sing-box's own h2mux multiplexing on top, so when the inbound is Xray, traffic
+be attached as exits. Every hop is a sing-box shadowsocks outbound, with UDP
+carried inside TCP by sing-box's udp_over_tcp, so when the inbound is Xray, traffic
 is handed to sing-box locally and leaves from there.
 
 ## Configuration
