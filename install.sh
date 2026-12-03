@@ -4202,7 +4202,13 @@ fetchGeoFiles() {
     rm -rf "${stagingDir}"
 }
 
-# 更新 geosite
+# xrayConfigUsesGeo → 配置片段里有没有引用 geo 文件的规则（geosite: / geoip: / ext:）。脚本生成的配置不引用，手写的规则才会
+xrayConfigUsesGeo() {
+    grep -lE '["!](geosite|geoip|ext|ext-ip|ext-domain):' "${configPath}"*.json >/dev/null 2>&1
+}
+
+# 更新 geosite、geoip。内核只在启动时读这两个文件：没有规则引用它们时不重启，重启换不来东西，却断掉所有人的连接
+# （开了每天自动更新的机器就是每天一次）
 updateGeoSite() {
     echoContent yellow "\n来源 https://github.com/Loyalsoldier/v2ray-rules-dat"
     if [[ -z "${configPath}" ]]; then
@@ -4211,7 +4217,11 @@ updateGeoSite() {
     fi
 
     fetchGeoFiles "${configPath}../" || return 1
-    reloadCore || return 1
+    if xrayConfigUsesGeo; then
+        reloadCore || return 1
+    else
+        echoContent yellow " ---> $(t GEO_NO_RELOAD)"
+    fi
     echoContent green " ---> 更新完毕"
 }
 

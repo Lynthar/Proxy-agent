@@ -1463,8 +1463,8 @@ apt-key del <fingerprint>
   - **4. 关闭 Xray-core**
   - **5. 打开 Xray-core**
   - **6. 重启 Xray-core**
-  - **7. 更新 geosite、geoip**
-  - **8. 设置自动更新 geo 文件**：每天凌晨更新
+  - **7. 更新 geosite、geoip**：脚本生成的配置用不到这两个文件，自己手写了 `geosite:`、`geoip:` 规则才需要。配置里有这类规则时更新完重启内核，没有就只换文件
+  - **8. 设置自动更新 geo 文件**：每天凌晨更新，重启与否同上
   - <details>
     <summary><b>9. 查看日志</b></summary>
 

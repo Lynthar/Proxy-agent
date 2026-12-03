@@ -970,6 +970,7 @@ MSG_GEO_INSTALL_SKIPPED="The geo files could not be downloaded. The default conf
 MSG_GEO_DOWNLOAD_FAILED="Failed to download %s; existing geo files untouched"
 MSG_GEO_VERIFY_FAILED="%s failed verification (upstream .sha256sum missing or mismatched); existing geo files untouched"
 MSG_GEO_PUBLISH_FAILED="Failed to move the new geo files into %s; some may already be replaced, core not reloaded"
+MSG_GEO_NO_RELOAD="No rule in the current config uses the geo files, so the core is not restarted"
 MSG_NGINX_302_ROLLED_BACK="Nginx failed to start; the configuration from before the 302 redirect was restored"
 MSG_NGINX_STARTED_DIRECTLY="The service manager could not start Nginx, so it was run directly and is not managed as a service. Check it again after a reboot"
 MSG_NGINX_INSTALL_FAILED="nginx could not be installed (package source or network problem); fix that and run the install again"

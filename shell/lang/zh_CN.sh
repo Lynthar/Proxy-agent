@@ -970,6 +970,7 @@ MSG_GEO_INSTALL_SKIPPED="这次没下到 geo 文件。默认配置用不到它�
 MSG_GEO_DOWNLOAD_FAILED="%s 下载失败，现有 geo 文件未改动"
 MSG_GEO_VERIFY_FAILED="%s 校验不过（上游的 .sha256sum 取不到或对不上），现有 geo 文件未改动"
 MSG_GEO_PUBLISH_FAILED="新 geo 文件写入 %s 失败，可能只替换了一部分，内核未重载"
+MSG_GEO_NO_RELOAD="当前配置里没有引用 geo 的规则，不重启内核"
 MSG_NGINX_302_ROLLED_BACK="Nginx 启动失败，已恢复添加 302 重定向之前的配置"
 MSG_NGINX_STARTED_DIRECTLY="服务管理器没能启动 Nginx，已改为直接运行，它不归服务管理器管；重启服务器后请再确认一次"
 MSG_NGINX_INSTALL_FAILED="nginx 没装上（软件源或网络有问题），先修好再重新安装"

@@ -5773,11 +5773,13 @@ echo ""
 
 echo -e "${YELLOW}=== 测试 updateGeoSite 失败语义 ===${NC}"
 
-GEO_FN=$(sed -n '/^verifySHA256() {/,/^}/p;/^fetchGeoFiles() {/,/^}/p;/^updateGeoSite() {/,/^}/p' install.sh)
+GEO_FN=$(sed -n '/^verifySHA256() {/,/^}/p;/^fetchGeoFiles() {/,/^}/p;/^xrayConfigUsesGeo() {/,/^}/p;/^updateGeoSite() {/,/^}/p' install.sh)
 GEO_NEW_SUM=$(printf new | { sha256sum 2>/dev/null || shasum -a 256; } | awk '{print $1}')
 assert_not_empty "${GEO_FN}" "updateGeoSite：抽到函数原文"
 GEO_DIR="${MOCK_ROOT}/geo/xray/"
 mkdir -p "${GEO_DIR}conf"
+# 配置里有一条引用 geo 的规则：下面「失败时不重载」的断言才有意义（没有引用时本来就不重载）
+printf '%s\n' '{"routing":{"rules":[{"type":"field","domain":["geosite:netflix"],"outboundTag":"x"}]}}' >"${GEO_DIR}conf/zz_custom.json"
 
 # 子 shell 里跑：桩掉 curl、wget 与内核重载。ok = 写 -O 目标（.sha256sum 写对的哈希），empty = 成功但文件是空的，
 # badsum / nosum = 文件照下、哈希对不上 / 取不到，别的 = 下载失败；记下 wget 取的地址与 curl 有没有被调
@@ -5836,10 +5838,23 @@ assert_equals "1" "$?" "updateGeoSite：只发布了一部分也返回 1"
 assert_equals "no" "$([[ -e "${GEO_DIR}reloaded" ]] && echo yes || echo no)" "updateGeoSite：发布失败不重载内核"
 rmdir "${GEO_DIR}geoip.dat"
 
+# 重载只在配置引用了 geo 文件时做：脚本生成的配置不引用，每天自动更新的机器不该为此每天断一次所有人的连接
+printf '%s\n' '{"routing":{"rules":[{"type":"field","domain":["domain:gstatic.com"],"ip":["10.0.0.0/8"],"outboundTag":"z_direct_outbound"}]}}' >"${GEO_DIR}conf/09_routing.json"
+printf '%s\n' '{"inbounds":[{"type":"vless"}],"route":{"rule_set":[{"tag":"geosite-netflix"}],"rules":[{"geosite":["cn"]}]}}' >"${GEO_DIR}conf/x.json"
+rm -f "${GEO_DIR}wget-urls" "${GEO_DIR}curl-called" "${GEO_DIR}conf/zz_custom.json" "${GEO_DIR}reloaded"
+run_update_geo ok
+assert_equals "0 no new new" "$? $([[ -e "${GEO_DIR}reloaded" ]] && echo yes || echo no) $(geo_files)" \
+    "updateGeoSite：配置里没有引用 geo 的规则时只换文件、不重载内核，返回 0"
+for _ref in '"geosite:netflix"' '"geoip:!cn"' '"!geoip:cn"' '"ext:custom.dat:ads"' '"ext-ip:custom.dat:cn"'; do
+    printf 'old' >"${GEO_DIR}geosite.dat"; printf 'old' >"${GEO_DIR}geoip.dat"; rm -f "${GEO_DIR}reloaded"
+    printf '{"routing":{"rules":[{"type":"field","domain":[%s],"outboundTag":"x"}]}}\n' "${_ref}" >"${GEO_DIR}conf/zz_custom.json"
+    run_update_geo ok
+    assert_equals "0 yes new new" "$? $([[ -e "${GEO_DIR}reloaded" ]] && echo yes || echo no) $(geo_files)" \
+        "updateGeoSite：配置里有 ${_ref} 这样的规则时换完文件重载内核"
+done
 rm -f "${GEO_DIR}wget-urls" "${GEO_DIR}curl-called"
 run_update_geo ok
 assert_equals "0" "$?" "updateGeoSite：两个文件都下到后返回 0"
-assert_equals "yes" "$([[ -e "${GEO_DIR}reloaded" ]] && echo yes || echo no)" "updateGeoSite：发布成功后重载内核"
 assert_equals "new new" "$(geo_files)" "updateGeoSite：两个文件都换成了新的"
 assert_equals "no" "$([[ -e "${GEO_DIR}curl-called" ]] && echo yes || echo no)" "updateGeoSite：不查 GitHub API（未认证额度按出口 IP 算，用完就取不到版本号）"
 _geoBase=https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download
