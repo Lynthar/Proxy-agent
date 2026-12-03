@@ -2607,13 +2607,16 @@ removeNginxDefaultConf() {
         fi
     fi
 }
-# xhttpTlsNginxLocation CUSTOM_PATH → 15 在 h2 块里的 location，路径与 initXrayConfig 写进入站的同源（/CUSTOM_PATHxhttp）。
-# 超时要长过 Xray 默认的 300 秒空闲：nginx 默认 60 秒，代理连接一空闲就被掐。一个包一条 POST，access_log 开着日志会暴涨
+# xhttpTlsNginxLocation CUSTOM_PATH → 15 在 h2 块里要的两样：server 级的 http2_body_preread_size 与 location（路径与入站同源，/CUSTOM_PATHxhttp）。
+# 超时要长过 Xray 默认的 300 秒空闲：nginx 默认 60 秒，代理连接一空闲就被掐。一个包一条 POST，access_log 开着日志会暴涨。
+# 两个 1m 是每条流的上传窗口（初始窗口取前者，之后取两者较大的）：不写只有 64 KB，上传约等于 64 KB ÷ 往返时间
 xhttpTlsNginxLocation() {
     cat <<EOF
-location /${1}xhttp/ {
+http2_body_preread_size 1m;
+	location /${1}xhttp/ {
 		access_log off;
 		client_max_body_size 0;
+		client_body_buffer_size 1m;
 		client_body_timeout 5m;
 		grpc_read_timeout 315s;
 		grpc_send_timeout 5m;
@@ -2703,10 +2706,10 @@ EOF
     writeHttpRedirectNginxConf
 }
 
-# writeHttpRedirectNginxConf → 80 上把域名 301 到 0 的 https 端口，和普通网站一样。nginx 须已停：80 是否空闲靠它判
+# writeHttpRedirectNginxConf → 80 上把域名 301 到 https（跳到哪见 httpRedirectTarget），和普通网站一样。nginx 须已停：80 是否空闲靠它判
 # 只给 Xray 的 0 用（443 背后有伪装站）；宝塔 / 1Panel 自己管 80，80 被别的程序占着也不写，免得 nginx 整个起不来
 writeHttpRedirectNginxConf() {
-    local conf="${nginxConfigPath}http_redirect.conf" listen="listen 80;" target="https://${domain}"
+    local conf="${nginxConfigPath}http_redirect.conf" listen="listen 80;" target
     rm -f "${conf}"
     if [[ -n "${btDomain}" || "${port}" == "80" ]]; then
         return 0
@@ -2718,9 +2721,7 @@ writeHttpRedirectNginxConf() {
     if [[ -f /proc/net/if_inet6 ]]; then
         listen="${listen} listen [::]:80;"
     fi
-    if [[ "${port}" != "443" ]]; then
-        target="${target}:${port}"
-    fi
+    target=$(httpRedirectTarget "${domain}" "${port}")
     # 只对带本域名 Host 的请求跳转：这个块常是 :80 唯一的 server，别的 Host 也落到这里，跳转就把域名交给了按 IP 扫的人。
     # 看 $http_host 不看 $host：请求不带 Host 时 $host 回落成 server_name，照样会跳
     cat <<EOF >"${conf}"
@@ -4305,6 +4306,14 @@ checkGFWStatue() {
     bbrInstallHint
 }
 
+# ensureOpenrcNofile SERVICE → 旧版写的 OpenRC 服务脚本没提描述符上限（理由见 OPENRC_NOFILE_LINE），没有 rc_ulimit 的补上那一行，写过的不动
+ensureOpenrcNofile() {
+    local script="/etc/init.d/$1"
+    [[ -f "${script}" ]] || return 0
+    grep -F 'rc_ulimit' "${script}" >/dev/null && return 0
+    printf '%s\n' "${OPENRC_NOFILE_LINE}" >>"${script}"
+}
+
 # 安装alpine开机启动
 installAlpineStartup() {
     local serviceName=$1
@@ -4317,6 +4326,7 @@ command="${SINGBOX_BIN}"
 command_args="run -c ${SINGBOX_MERGED_CONFIG}"
 command_background=true
 pidfile="/var/run/sing-box.pid"
+${OPENRC_NOFILE_LINE}
 EOF
     elif [[ "${serviceName}" == "xray" ]]; then
         cat <<EOF >"/etc/init.d/${serviceName}"
@@ -4327,6 +4337,7 @@ command="${XRAY_BIN}"
 command_args="run -confdir ${XRAY_CONF_DIR}"
 command_background=true
 pidfile="/var/run/xray.pid"
+${OPENRC_NOFILE_LINE}
 EOF
     fi
 
@@ -4408,6 +4419,7 @@ handleSingBox() {
     if [[ "$1" == "start" ]]; then
         ownCoreBinary "${SINGBOX_BIN}"
         labelCoreBinary "${SINGBOX_BIN}"
+        ensureOpenrcNofile sing-box
         # 先合并、后停旧进程：新配置合并不出来时，在跑的那个按原配置继续服务，不至于所有人断线
         if ! singBoxMergeConfig; then
             if singBoxDaemonRunning; then
@@ -4521,6 +4533,27 @@ ensureXrayLogPaths() {
     fi
 }
 
+# ensureXrayAccessLog → 00_log.json 有 log 段而没写 access 的补成 "none"：缺这一项时 Xray 把每条连接（来源、目标、用户）
+# 记到标准输出，systemd 下全进 journal。已经写了路径的是在「查看日志」里自己开的，不动
+ensureXrayAccessLog() {
+    local file="${XRAY_CONF_DIR}/00_log.json"
+    [[ -f "${file}" ]] || return 0
+    jq -e '(.log | type) == "object" and (.log | has("access") | not)' "${file}" >/dev/null 2>&1 || return 0
+    if jsonModifyFile "${file}" '.log.access = "none"' false; then
+        echoContent yellow " ---> $(t XRAY_ACCESS_LOG_OFF)"
+    fi
+}
+
+# ensureXrayOcspOff → 脚本以前给证书项写的 "ocspStapling": 3600 删掉：Let's Encrypt 的证书不再带 OCSP 地址，留着就每小时往
+# error.log 记一条 ignoring invalid OCSP。证书文件变了 Xray 照旧每小时重读一次。别的值是手改的，不动
+ensureXrayOcspOff() {
+    local file
+    while IFS= read -r file; do
+        jq -e '[.inbounds[]?.streamSettings.tlsSettings.certificates[]?.ocspStapling == 3600] | any' "${file}" >/dev/null 2>&1 || continue
+        jsonModifyFile "${file}" '(.inbounds[]?.streamSettings.tlsSettings.certificates[]? | select(.ocspStapling == 3600)) |= del(.ocspStapling)' false
+    done < <(grep -l '"ocspStapling"' "${XRAY_CONF_DIR}"/*.json 2>/dev/null)
+}
+
 # 老 Reality 配置缺 minClientVer 的补成 REALITY_MIN_CLIENT_VER，已有值不动（理由见该常量）
 ensureRealityMinClientVer() {
     local file
@@ -4576,18 +4609,80 @@ ensureXrayDirectFinalRules() {
     jsonModifyFile "${file}" "(.outbounds[] | select(.tag == \"z_direct_outbound\")).settings.finalRules = ${XRAY_DIRECT_FINAL_RULES}" false
 }
 
+# nginxConfSed FILE SCRIPT → 对一份 nginx 配置跑一条 sed 脚本；nginx -t 或 reload 不过就逐字还原，文件和在跑的配置不分叉。
+# nginx 没在跑就只改文件。返回 0 = 改成了
+nginxConfSed() {
+    local conf=$1
+    cp -f "${conf}" "${conf}.fix.bak" || return 1
+    if sed -i "$2" "${conf}" && nginx -t >/dev/null 2>&1 && { [[ -z $(nginxPids) ]] || nginx -s reload >/dev/null 2>&1; }; then
+        rm -f "${conf}.fix.bak"
+        return 0
+    fi
+    mv -f "${conf}.fix.bak" "${conf}"
+    return 1
+}
+
 # ensureXhttpNginxXff → 旧版给 15 的 location 发 $proxy_add_x_forwarded_for：客户端自带的 XFF 排在最前，会被 Xray 当成来源。
-# 换成 $remote_addr；nginx -t 或 reload 不过就逐字还原，文件和在跑的配置不分叉。nginx 没在跑就只改文件
+# 换成 $remote_addr，改不成就保持原样
 ensureXhttpNginxXff() {
     local conf="${nginxConfigPath}alone.conf"
     [[ -n "${nginxConfigPath}" && -f "${conf}" ]] || return 0
     grep -F 'grpc_set_header X-Forwarded-For $proxy_add_x_forwarded_for;' "${conf}" >/dev/null || return 0
-    cp -f "${conf}" "${conf}.xff.bak" || return 0
-    if sed -i 's/grpc_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;/grpc_set_header X-Forwarded-For $remote_addr;/' "${conf}" \
-        && nginx -t >/dev/null 2>&1 && { [[ -z $(nginxPids) ]] || nginx -s reload >/dev/null 2>&1; }; then
-        rm -f "${conf}.xff.bak"
+    nginxConfSed "${conf}" 's/grpc_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;/grpc_set_header X-Forwarded-For $remote_addr;/'
+    return 0
+}
+
+# ensureXhttpNginxUpload → 旧版给 15 写的 alone.conf 缺上传窗口的两项（理由见 xhttpTlsNginxLocation），缺哪项补哪项：
+# http2_body_preread_size 补在 15 的 location 前一行（server 级），client_body_buffer_size 补在它的 grpc_pass 前一行
+ensureXhttpNginxUpload() {
+    local conf="${nginxConfigPath}alone.conf" pass="grpc_pass grpc://127.0.0.1:${XHTTP_TLS_LOCAL_PORT};" script=
+    [[ -n "${nginxConfigPath}" && -f "${conf}" ]] || return 0
+    grep -F "${pass}" "${conf}" >/dev/null || return 0
+    grep -F 'http2_body_preread_size' "${conf}" >/dev/null || script+="s|^\\([[:space:]]*\\)location /[^ ]*xhttp/ {|\\1http2_body_preread_size 1m;\\n&|;"
+    grep -F 'client_body_buffer_size' "${conf}" >/dev/null || script+="s|^\\([[:space:]]*\\)${pass}|\\1client_body_buffer_size 1m;\\n&|;"
+    [[ -n "${script}" ]] || return 0
+    nginxConfSed "${conf}" "${script}"
+    return 0
+}
+
+# realityLocalOn443 DOMAIN → 0 = 443 上有 Reality 入站（7 或 12）把握手不对的连接转给本机的 reality_dest.conf，那里应答的正是 DOMAIN：
+# 浏览器开 https://DOMAIN 看到的就是这个域名的证书和伪装站
+realityLocalOn443() {
+    local conf="${nginxConfigPath}reality_dest.conf" file
+    [[ -n "${nginxConfigPath}" && -f "${conf}" ]] || return 1
+    [[ "$(awk '$1 == "server_name" { sub(/;$/, "", $2); print $2; exit }' "${conf}")" == "$1" ]] || return 1
+    for file in "${XRAY_CONF_DIR}/07_VLESS_vision_reality_inbounds.json" "${XRAY_CONF_DIR}/12_VLESS_XHTTP_inbounds.json"; do
+        [[ -f "${file}" ]] || continue
+        if jq -e --arg t "127.0.0.1:${REALITY_LOCAL_DEST_PORT}" '.inbounds[0].port == 443 and any(.inbounds[]; .streamSettings.realitySettings.target? == $t)' "${file}" >/dev/null 2>&1; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# httpRedirectTarget DOMAIN PORT → 80 上的 301 跳到哪，PORT 是 0 的端口。0 不在 443、443 上又是目标为本机域名的 Reality 时
+# 跳 https://DOMAIN（那里出的也是这个站，和普通网站一样），否则带上 0 的端口
+httpRedirectTarget() {
+    if [[ "$2" == "443" ]] || realityLocalOn443 "$1"; then
+        echo "https://$1"
     else
-        mv -f "${conf}.xff.bak" "${conf}"
+        echo "https://$1:$2"
+    fi
+}
+
+# ensureHttpRedirectTarget → http_redirect.conf 的跳转目标和现在的配置对不上就改过来：Reality 的目标或端口、0 的端口都会让它变，
+# 还指着 443 而 443 已经不出这个域名的站时，浏览器跟过去就是证书错误。改不成就保持原样，下次启动再试
+ensureHttpRedirectTarget() {
+    local conf="${nginxConfigPath}http_redirect.conf" name port0 want have
+    [[ -n "${nginxConfigPath}" && -f "${conf}" ]] || return 0
+    name=$(awk '$1 == "server_name" { sub(/;$/, "", $2); print $2; exit }' "${conf}")
+    port0=$(jq -r '.inbounds[0].port // empty' "${XRAY_CONF_DIR}/02_VLESS_TCP_inbounds.json" 2>/dev/null)
+    have=$(sed -n 's/^[[:space:]]*return 301 \(.*\)\$request_uri;$/\1/p' "${conf}")
+    [[ -n "${name}" && -n "${have}" && "${port0}" =~ ^[0-9]+$ ]] || return 0
+    want=$(httpRedirectTarget "${name}" "${port0}")
+    [[ "${have}" != "${want}" ]] || return 0
+    if nginxConfSed "${conf}" "s|^\\([[:space:]]*return 301 \\).*\\(\\\$request_uri;\\)\$|\\1${want}\\2|"; then
+        echoContent yellow " ---> $(t NGINX_HTTP_REDIRECT_TARGET "${want}")"
     fi
 }
 
@@ -4848,13 +4943,18 @@ handleXray() {
     if [[ "$1" == "start" ]]; then
         ownCoreBinary "${XRAY_BIN}"
         labelCoreBinary "${XRAY_BIN}"
+        ensureOpenrcNofile xray
         removeLegacyAllowInsecure
         ensureXrayLogPaths
+        ensureXrayAccessLog
+        ensureXrayOcspOff
         ensureRealityMinClientVer
         ensureXrayHandshakePolicy
         ensureXrayDirectStrategy
         ensureXrayDirectFinalRules
         ensureXrayTrustedXff
+        ensureXhttpNginxUpload
+        ensureHttpRedirectTarget
         ensureCorePortTargets || echoContent yellow " ---> $(t CORE_PORT_TARGET_FAILED)"
         ensureCarpoolXray
         # 旧入口状态先转成现在的形状、旧分流工具的文件删掉，改了就把 sing-box 一起重启：下面写的 Xray 路由要和它的路由成对生效
@@ -5824,6 +5924,17 @@ ensureSingBoxHttpClient() {
     jsonWriteFile "${1}02_http_client.json" '{"http_clients":[{"tag":"rule_set_http"}],"route":{"default_http_client":"rule_set_http"}}' false
 }
 
+# ensureSingBoxLogLevel FRAGMENT_DIR → 脚本以前给 00_log.json 写的 info 改成 warn：info 逐条记连接和 DNS 查询，systemd 下全进 journal。
+# 没有菜单能改这一项，info 只会是模板写的；别的值是手改的，不动
+ensureSingBoxLogLevel() {
+    local file="${1}00_log.json"
+    [[ -f "${file}" ]] || return 0
+    jq -e '.log.level == "info"' "${file}" >/dev/null 2>&1 || return 0
+    if jsonModifyFile "${file}" '.log.level = "warn"' false; then
+        echoContent yellow " ---> $(t SINGBOX_LOG_LEVEL_LOWERED)"
+    fi
+}
+
 # sing-box 1.14 起 remote rule_set 用 http_client 引用顶层 http_clients（download_detour 与隐式
 # 默认 client 同在 1.14 弃用、1.15 起启动 FATAL），1.14 以下又不识别这两个字段。写入端只写
 # 新形态，这里在合并前按运行中的内核把片段统一成它认得的那一种。
@@ -6056,6 +6167,7 @@ singBoxMergeConfig() {
         echoContent yellow " ---> $(t SINGBOX_DOMAIN_STRATEGY_MIGRATED)"
     fi
 
+    ensureSingBoxLogLevel "${fragmentDir}"
     migrateRetiredRuleSets "${fragmentDir}"
     if ! migrateChainRouteResolve "${fragmentDir}"; then
         return 1
@@ -6251,6 +6363,7 @@ initXrayConfig() {
         cat <<EOF >${XRAY_CONF_DIR}/00_log.json
 {
   "log": {
+    "access": "none",
     "error": "${XRAY_DIR}/error.log",
     "loglevel": "warning",
     "dnsLog": false
@@ -6511,8 +6624,7 @@ EOF
               "certificates": [
                 {
                   "certificateFile": "${TLS_DIR}/${domain}.crt",
-                  "keyFile": "${TLS_DIR}/${domain}.key",
-                  "ocspStapling": 3600
+                  "keyFile": "${TLS_DIR}/${domain}.key"
                 }
               ]
             }
@@ -10718,9 +10830,18 @@ updateV2RayAgent() {
     exit 0
 }
 
-# bbrInstall → 主菜单 18：开 BBR、TCP 缓冲区优化
+# bbrInstall → 主菜单 18：开 BBR、TCP 缓冲区优化。先报现状：拥塞控制、默认队列、缓冲区优化用没用过
 bbrInstall() {
+    local cc qdisc tuneFile="/etc/sysctl.d/99-proxy-agent-tcp.conf"
+    cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)
+    qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null)
     echoContent skyBlue "\n=============================================================="
+    echoContent yellow "# $(t BBR_MENU_STATUS "${cc:--}" "${qdisc:--}")"
+    if [[ -f "${tuneFile}" ]]; then
+        echoContent yellow "# $(t TCP_TUNE_STATUS_ON "$(grep -c '^net\.' "${tuneFile}")" "${tuneFile}")\n"
+    else
+        echoContent yellow "# $(t TCP_TUNE_STATUS_OFF)\n"
+    fi
     echoContent yellow "1.$(t BBR_MENU_ENABLE)"
     echoContent yellow "2.$(t BBR_MENU_BUFFERS)"
     echoContent yellow "3.$(t SCRIPT_VERSION_BACK)"
@@ -10733,6 +10854,16 @@ bbrInstall() {
     else
         menu
     fi
+}
+
+# sysctlOtherFiles SELF KEY... → 别的 sysctl 配置文件里也设了这些键的，空格分隔，SELF 不算。
+# 开机时按文件名顺序应用，排在后面的盖掉前面的
+sysctlOtherFiles() {
+    local self=$1 pattern
+    shift
+    pattern=$(printf '%s|' "$@")
+    pattern=${pattern%|}
+    grep -lE "^[[:space:]]*(${pattern//./\\.})[[:space:]]*=" /etc/sysctl.conf /etc/sysctl.d/*.conf 2>/dev/null | grep -vxF "${self}" | paste -sd' ' -
 }
 
 # enableBBR → 写 sysctl.d 开 BBR + fq 并立即应用；读回不是 bbr 就删掉文件、两项还原成原值，返回 1。
@@ -10759,9 +10890,8 @@ enableBBR() {
     fi
     echoContent green " ---> $(t BBR_ENABLED "${file}")"
     [[ -n "${oldQdisc}" ]] && echoContent yellow " ---> $(t BBR_FQ_LATER)"
-    # 开机时 sysctl 按文件名顺序应用，别的文件也写了这两项就可能盖掉这里
-    others=$(grep -lE '^[[:space:]]*net\.(ipv4\.tcp_congestion_control|core\.default_qdisc)[[:space:]]*=' /etc/sysctl.conf /etc/sysctl.d/*.conf 2>/dev/null | grep -vxF "${file}" | paste -sd' ' -)
-    [[ -n "${others}" ]] && echoContent yellow " ---> $(t BBR_OTHER_FILES "${others}")"
+    others=$(sysctlOtherFiles "${file}" net.ipv4.tcp_congestion_control net.core.default_qdisc)
+    [[ -n "${others}" ]] && echoContent yellow " ---> $(t SYSCTL_OTHER_FILES "${others}")"
     return 0
 }
 
@@ -10775,118 +10905,89 @@ bbrInstallHint() {
     return 0
 }
 
-# TCP缓冲区内存自适应优化
+# optimizeTCPBuffers → 主菜单 18 的 2：按内存取一组 TCP 参数，逐个键应用并读回，生效的才写进 sysctl.d 的文件。
+# 容器不在初始网络命名空间时有几个键归宿主机管，整份 sysctl -p 会因为它们报失败，开机时也一样，其实别的键已经生效。
+# 一个都没生效返回 1，原文件不动
 optimizeTCPBuffers() {
-    echoContent skyBlue "\n===== TCP 缓冲区内存自适应优化 ====="
-
-    # 检测当前 BBR 状态
-    local currentCC
-    currentCC=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)
-    if [[ "${currentCC}" != "bbr" ]]; then
-        echoContent yellow " ---> 当前拥塞控制算法: ${currentCC}"
-        echoContent yellow " ---> 建议先在本菜单选 1 开 BBR 再进行缓冲区优化"
-        read -r -p "是否继续优化? [y/n]:" confirmOptimize
+    local file="/etc/sysctl.d/99-proxy-agent-tcp.conf" cc memKB memMB capMB somaxconn backlog cap pages entry key value others
+    local -a wanted=() applied=() skipped=() got=()
+    cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)
+    if [[ "${cc}" != "bbr" ]]; then
+        echoContent yellow " ---> $(t TCP_TUNE_NO_BBR "${cc:--}")"
+        read -r -p "$(t TCP_TUNE_CONTINUE_PROMPT)" confirmOptimize
         if ! isYesInput "${confirmOptimize}"; then
-            return
+            return 0
         fi
-    else
-        echoContent green " ---> 检测到 BBR 已启用"
     fi
-
-    # 检测系统内存
-    local memMB
-    memMB=$(free -m 2>/dev/null | awk '/^Mem:/{print $2}')
-    if [[ -z "${memMB}" || "${memMB}" -le 0 ]]; then
-        echoContent red " ---> 无法检测系统内存，退出"
+    memKB=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null)
+    if [[ ! "${memKB}" =~ ^[1-9][0-9]*$ ]]; then
+        echoContent red " ---> $(t TCP_TUNE_NO_MEM)"
         return 1
     fi
-    echoContent green " ---> 检测到系统内存: ${memMB} MB"
-
-    # 根据内存计算缓冲区参数
-    # tcp_rmem 的中间值是新连接的初始接收缓冲，不低于内核 4.20 起的默认 131072，否则起步更慢
-    local rmemMax wmemMax tcpRmem tcpWmem somaxconn netdevMaxBacklog
-
+    memMB=$((memKB / 1024))
     if [[ ${memMB} -le 512 ]]; then
-        echoContent yellow " ---> 小内存模式 (≤512MB)"
-        rmemMax=8388608
-        wmemMax=8388608
-        tcpRmem="4096 131072 8388608"
-        tcpWmem="4096 65536 8388608"
-        somaxconn=32768
-        netdevMaxBacklog=16384
+        capMB=8 somaxconn=32768 backlog=16384
     elif [[ ${memMB} -le 1024 ]]; then
-        echoContent yellow " ---> 标准模式 (512MB-1GB)"
-        rmemMax=16777216
-        wmemMax=16777216
-        tcpRmem="4096 131072 16777216"
-        tcpWmem="4096 65536 16777216"
-        somaxconn=49152
-        netdevMaxBacklog=32768
+        capMB=16 somaxconn=49152 backlog=32768
     elif [[ ${memMB} -le 2048 ]]; then
-        echoContent yellow " ---> 高性能模式 (1GB-2GB)"
-        rmemMax=33554432
-        wmemMax=33554432
-        tcpRmem="4096 131072 33554432"
-        tcpWmem="4096 65536 33554432"
-        somaxconn=65535
-        netdevMaxBacklog=32768
+        capMB=32 somaxconn=65535 backlog=32768
     else
-        echoContent yellow " ---> 大内存模式 (>2GB)"
-        rmemMax=67108864
-        wmemMax=67108864
-        tcpRmem="4096 131072 67108864"
-        tcpWmem="4096 87380 67108864"
-        somaxconn=65535
-        netdevMaxBacklog=65536
+        capMB=64 somaxconn=65535 backlog=65536
     fi
-
-    # 备份现有配置
-    local configFile="/etc/sysctl.d/99-proxy-agent-tcp.conf"
-    if [[ -f "${configFile}" ]]; then
-        cp "${configFile}" "${configFile}.bak.$(date +%Y%m%d%H%M%S)"
-        echoContent green " ---> 已备份现有配置"
+    cap=$((capMB * 1048576))
+    # tcp_rmem 的中间值是新连接的初始接收缓冲，不低于内核 4.20 起的默认 131072，否则起步更慢；
+    # tcp_notsent_lowat 限住发送缓冲里还没发出去的数据，配 BBR 减少排队
+    wanted=(
+        "net.core.rmem_max = ${cap}"
+        "net.core.wmem_max = ${cap}"
+        "net.ipv4.tcp_rmem = 4096 131072 ${cap}"
+        "net.ipv4.tcp_wmem = 4096 65536 ${cap}"
+        "net.core.somaxconn = ${somaxconn}"
+        "net.ipv4.tcp_max_syn_backlog = ${somaxconn}"
+        "net.core.netdev_max_backlog = ${backlog}"
+        "net.ipv4.tcp_fin_timeout = 15"
+        "net.ipv4.tcp_slow_start_after_idle = 0"
+        "net.ipv4.tcp_mtu_probing = 1"
+        "net.ipv4.tcp_notsent_lowat = 16384"
+    )
+    # 单连接上限放到了内核默认的两倍，全机 TCP 内存的三道线（单位是页）跟着放到两倍：不放的话几条大流量连接就顶到压力线，
+    # 内核开始丢接收队列、重传变多。别处已经设得更高的不动
+    pages=$((memKB / ($(getconf PAGESIZE 2>/dev/null || echo 4096) / 1024)))
+    read -r -a got <<<"$(sysctl -n net.ipv4.tcp_mem 2>/dev/null)"
+    if [[ "${got[1]:-0}" -le $((pages / 8)) ]]; then
+        wanted+=("net.ipv4.tcp_mem = $((pages * 3 / 32)) $((pages / 8)) $((pages * 3 / 16))")
     fi
-
-    # 写入配置文件
-    cat > "${configFile}" << EOF
-# Proxy-agent TCP Buffer Optimization
-# Generated: $(date)
-# System Memory: ${memMB} MB
-
-# TCP Buffer Sizes (Memory Adaptive)
-net.core.rmem_max = ${rmemMax}
-net.core.wmem_max = ${wmemMax}
-net.ipv4.tcp_rmem = ${tcpRmem}
-net.ipv4.tcp_wmem = ${tcpWmem}
-
-# Connection Backlog
-net.core.somaxconn = ${somaxconn}
-net.ipv4.tcp_max_syn_backlog = ${somaxconn}
-net.core.netdev_max_backlog = ${netdevMaxBacklog}
-
-# TCP Optimization
-net.ipv4.tcp_fin_timeout = 15
-net.ipv4.tcp_slow_start_after_idle = 0
-net.ipv4.tcp_mtu_probing = 1
-# Unsent data kept in the socket send buffer; with BBR this cuts queueing delay
-net.ipv4.tcp_notsent_lowat = 16384
-EOF
-
-    # 应用配置
-    if sysctl -p "${configFile}" >/dev/null 2>&1; then
-        echoContent green " ---> TCP 缓冲区优化配置已应用"
-        echoContent green " ---> 配置文件: ${configFile}"
-
-        # 显示关键参数
-        echoContent skyBlue "\n===== 当前生效的关键参数 ====="
-        echoContent yellow " rmem_max: $(sysctl -n net.core.rmem_max) bytes"
-        echoContent yellow " wmem_max: $(sysctl -n net.core.wmem_max) bytes"
-        echoContent yellow " tcp_congestion_control: $(sysctl -n net.ipv4.tcp_congestion_control)"
-        echoContent yellow " somaxconn: $(sysctl -n net.core.somaxconn)"
-    else
-        echoContent red " ---> 配置应用失败，请检查系统权限"
+    # 只看 sysctl -w 的返回码不够：BusyBox 的写不进也可能返回 0，读回对得上才算生效
+    for entry in "${wanted[@]}"; do
+        key=${entry%% = *}
+        value=${entry#* = }
+        got=()
+        if sysctl -w "${key}=${value}" >/dev/null 2>&1; then
+            read -r -a got <<<"$(sysctl -n "${key}" 2>/dev/null)"
+        fi
+        if [[ "${got[*]}" == "${value}" ]]; then
+            applied+=("${entry}")
+        else
+            skipped+=("${key}")
+        fi
+    done
+    if [[ ${#applied[@]} -eq 0 ]]; then
+        echoContent red " ---> $(t TCP_TUNE_FAILED)"
         return 1
     fi
+    if ! printf '%s\n' "# Proxy-agent TCP tuning (${memMB} MB of memory)" "${applied[@]}" >"${file}"; then
+        echoContent red " ---> $(t TCP_TUNE_WRITE_FAILED "${file}")"
+        return 1
+    fi
+    # 旧版每跑一次留一个 .bak.<时间>
+    rm -f "${file}".bak.*
+    echoContent green " ---> $(t TCP_TUNE_APPLIED "${#applied[@]}" "${file}" "${memMB}" "${capMB}")"
+    if [[ ${#skipped[@]} -gt 0 ]]; then
+        echoContent yellow " ---> $(t TCP_TUNE_SKIPPED "${skipped[*]}")"
+    fi
+    others=$(sysctlOtherFiles "${file}" "${applied[@]%% = *}")
+    [[ -n "${others}" ]] && echoContent yellow " ---> $(t SYSCTL_OTHER_FILES "${others}")"
+    return 0
 }
 
 # 查看、检查日志
@@ -10921,30 +11022,21 @@ checkLog() {
     local accessLogPath=
     local errorLogPath=
     if [[ -f "${configPath}00_log.json" ]]; then
-        if grep -q "access" ${configPath}00_log.json; then
+        currentLogLevel=$(jq -r '.log.loglevel // "warning"' ${configPath}00_log.json)
+        # 开着 = access 是个文件路径；"none" 和没写都算关（没写的在 Xray 启动前由 ensureXrayAccessLog 补成 none）
+        accessLogPath=$(jq -r '.log.access // empty | select(. != "none")' ${configPath}00_log.json)
+        errorLogPath=$(jq -r '.log.error // empty' ${configPath}00_log.json)
+        if [[ -n "${accessLogPath}" ]]; then
             logStatus=true
         fi
-        currentLogLevel=$(jq -r '.log.loglevel // "warning"' ${configPath}00_log.json)
-        accessLogPath=$(jq -r '.log.access // empty' ${configPath}00_log.json)
-        errorLogPath=$(jq -r '.log.error // empty' ${configPath}00_log.json)
     fi
 
+    # writeLogConfig ACCESS_PATH ERROR_PATH LEVEL → ACCESS_PATH 空就是关，写成 "none"：不写这一项 Xray 会把访问日志打到标准输出
     writeLogConfig() {
-        local accessPath=$1
-        local errorPath=$2
-        local level=$3
-        {
-            echo "{"
-            echo "  \"log\": {"
-            if [[ -n "${accessPath}" ]]; then
-                echo "    \"access\": \"${accessPath}\"," 
-            fi
-            echo "    \"error\": \"${errorPath}\"," 
-            echo "    \"loglevel\": \"${level}\"," 
-            echo "    \"dnsLog\": false"
-            echo "  }"
-            echo "}"
-        } >${configPath}00_log.json
+        local content
+        content=$(jq -n --arg accessPath "${1:-none}" --arg errorPath "$2" --arg logLevel "$3" \
+            '{log: {access: $accessPath, error: $errorPath, loglevel: $logLevel, dnsLog: false}}') || return 1
+        jsonWriteFile "${configPath}00_log.json" "${content}" false
     }
 
     echoContent skyBlue "\n功能 $1/${totalProgress} : 查看日志"
@@ -11024,7 +11116,7 @@ checkLog() {
         4)
             # 不放 /tmp，理由见 ensureXrayLogPaths
             currentLogLevel="warning"
-            writeLogConfig "${XRAY_DIR}/access.log" "${XRAY_DIR}/error.log" "${currentLogLevel}"
+            writeLogConfig "" "${XRAY_DIR}/error.log" "${currentLogLevel}"
             setRealityLogShow "false"
             reloadCore
             echoContent green "\n ---> 已切换为最小日志模式"
@@ -11258,7 +11350,7 @@ ensureSingBoxInstalled() {
 {
     "log": {
         "disabled": false,
-        "level": "info",
+        "level": "warn",
         "timestamp": true
     }
 }
@@ -11381,6 +11473,7 @@ command="${SINGBOX_BIN}"
 command_args="run -c ${SINGBOX_MERGED_CONFIG}"
 command_background=true
 pidfile="/run/\${RC_SVCNAME}.pid"
+${OPENRC_NOFILE_LINE}
 
 depend() {
     need net
@@ -16729,7 +16822,8 @@ renderSubscribeConf() {
             if [[ -n "${listenIPv6}" ]]; then
                 rejectListen+="listen [::]:${port} ssl default_server;"
             fi
-            rejectUnknownSniBlock=$(printf 'server {\n    %s\n    ssl_reject_handshake on;\n}' "${rejectListen}")
+            # 明文 HTTP 打到这个端口、Host 又对不上时是这个块回的 400，不关 server_tokens 就把 nginx 版本号交出去了
+            rejectUnknownSniBlock=$(printf 'server {\n    %s\n    server_tokens off;\n    ssl_reject_handshake on;\n}' "${rejectListen}")
         fi
     fi
     if echo "${nginxVersion}" | grep -q "1.25" && [[ $(echo "${nginxVersion}" | awk -F "[.]" '{print $3}') -gt 0 ]] || [[ $(echo "${nginxVersion}" | awk -F "[.]" '{print $2}') -gt 25 ]]; then
@@ -18982,14 +19076,17 @@ _doctorCheckSecurity() {
 
     list=$(_doctorJqFiles '.log.loglevel? // .log.level? // empty' "${files[@]}" | sort -u | paste -sd, -)
     case ",${list}," in
-        *,debug,* | *,trace,*) _doctorRow "$(t DOCTOR_CHECK_LOG_LEVEL)" warn "$(t DOCTOR_DETAIL_LOG_LEVEL "${list}")" ;;
+        *,debug,* | *,trace,* | *,info,*) _doctorRow "$(t DOCTOR_CHECK_LOG_LEVEL)" warn "$(t DOCTOR_DETAIL_LOG_LEVEL "${list}")" ;;
         *) _doctorRow "$(t DOCTOR_CHECK_LOG_LEVEL)" pass "${list}" ;;
     esac
 
     if [[ "${coreKind}" == "1" ]]; then
         local accessLog
-        accessLog=$(_doctorJqFiles '.log.access? // empty' "${files[@]}" | grep -v -x -F none | head -n 1)
-        if [[ -n "${accessLog}" ]]; then
+        # 只有 "none" 算关：有 log 段而没写 access 时 Xray 把访问日志打到标准输出（记成 -），systemd 下进 journal
+        accessLog=$(_doctorJqFiles '.log? | objects | .access // "-"' "${XRAY_CONF_DIR}"/*.json | grep -v -x -F none | head -n 1)
+        if [[ "${accessLog}" == "-" ]]; then
+            _doctorRow "$(t DOCTOR_CHECK_ACCESS_LOG)" warn "$(t DOCTOR_DETAIL_ACCESS_LOG_STDOUT)"
+        elif [[ -n "${accessLog}" ]]; then
             _doctorRow "$(t DOCTOR_CHECK_ACCESS_LOG)" warn "$(t DOCTOR_DETAIL_ACCESS_LOG "${accessLog}" "$(wc -c <"${accessLog}" 2>/dev/null | tr -d ' ')")"
         else
             _doctorRow "$(t DOCTOR_CHECK_ACCESS_LOG)" pass
@@ -19131,10 +19228,11 @@ _doctorCheckFirewallPorts() {
     fi
 }
 
-# _doctorCheckNginxUpdate → nginx.org 源装的 nginx 不在系统自动安全更新的范围里：按本机现有的软件包索引比已装版本与可装的最新版
+# _doctorCheckNginxUpdate → nginx.org 源装的 nginx 不在系统自动安全更新的范围里：按本机现有的软件包索引比已装版本与可装的最新版。
+# 索引 7 天没刷新时「已是最新」不可信，改报索引旧了：这个源的 Release 文件每次 apt update 都换 ctime（内容没变也换）
 _doctorCheckNginxUpdate() {
     [[ -f /etc/apt/sources.list.d/nginx.list ]] && command -v apt-cache >/dev/null 2>&1 || return 0
-    local policy installed candidate
+    local policy installed candidate stamp ageDays=0
     policy=$(LC_ALL=C apt-cache policy nginx 2>/dev/null)
     installed=$(awk '$1 == "Installed:" {print $2}' <<<"${policy}")
     candidate=$(awk '$1 == "Candidate:" {print $2}' <<<"${policy}")
@@ -19143,7 +19241,15 @@ _doctorCheckNginxUpdate() {
     elif [[ -n "${candidate}" && "${candidate}" != "(none)" ]] && dpkg --compare-versions "${candidate}" gt "${installed}"; then
         _doctorRow "$(t DOCTOR_CHECK_NGINX_UPDATE)" warn "$(t DOCTOR_DETAIL_NGINX_OUTDATED "${installed}" "${candidate}")"
     else
-        _doctorRow "$(t DOCTOR_CHECK_NGINX_UPDATE)" pass "${installed}"
+        stamp=$(stat -c %Z /var/lib/apt/lists/nginx.org_*Release 2>/dev/null | sort -n | tail -n 1)
+        if [[ "${stamp}" =~ ^[0-9]+$ ]]; then
+            ageDays=$((($(date +%s) - stamp) / 86400))
+        fi
+        if [[ ${ageDays} -ge 7 ]]; then
+            _doctorRow "$(t DOCTOR_CHECK_NGINX_UPDATE)" warn "$(t DOCTOR_DETAIL_NGINX_INDEX_STALE "${installed}" "${ageDays}")"
+        else
+            _doctorRow "$(t DOCTOR_CHECK_NGINX_UPDATE)" pass "${installed}"
+        fi
     fi
 }
 

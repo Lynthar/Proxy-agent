@@ -651,27 +651,35 @@ _hsNew=$(sed -n '/12_policy.json" \]\]; then/,/^EOF/p' install.sh)
 assert_contains "${_hsNew}" '"connIdle"' "抽到新装写 12_policy.json 的那段"
 assert_equals "0" "$(grep -c handshake <<<"${_hsNew}")" "新装写的 12_policy.json 不带 handshake"
 
-# --- 菜单 18：用内核自带的模块开 BBR、TCP 缓冲区优化（sysctl 是桩，/etc 换到临时目录，原文执行）---
+# --- 菜单 18：用内核自带的模块开 BBR、TCP 缓冲区优化（sysctl 是桩，/etc 与 /proc/meminfo 换到临时目录，原文执行）---
 BB_ROOT="${MOCK_ROOT}/bbr.root"
-BB_FN=$(sed -n '/^enableBBR() {/,/^}/p;/^bbrInstallHint() {/,/^}/p;/^optimizeTCPBuffers() {/,/^}/p' install.sh \
-    | sed "s#/etc/sysctl.d#${BB_ROOT}/sysctl.d#g; s#/etc/sysctl.conf#${BB_ROOT}/sysctl.conf#g")
-assert_equals "3" "$(grep -cE '^(enableBBR|bbrInstallHint|optimizeTCPBuffers)\(\) \{$' <<<"${BB_FN}")" "菜单 18：抽到三个函数原文"
+BB_FN=$(sed -n '/^bbrInstall() {/,/^}/p;/^sysctlOtherFiles() {/,/^}/p;/^enableBBR() {/,/^}/p;/^bbrInstallHint() {/,/^}/p;/^optimizeTCPBuffers() {/,/^}/p' install.sh \
+    | sed "s#/etc/sysctl.d#${BB_ROOT}/sysctl.d#g; s#/etc/sysctl.conf#${BB_ROOT}/sysctl.conf#g; s#/proc/meminfo#${BB_ROOT}/meminfo#g")
+assert_equals "5" "$(grep -cE '^(bbrInstall|sysctlOtherFiles|enableBBR|bbrInstallHint|optimizeTCPBuffers)\(\) \{$' <<<"${BB_FN}")" "菜单 18：抽到五个函数原文"
 # run_bb CC QDISC AVAIL CALL... → 当前拥塞控制与默认队列是 CC / QDISC，内核只认 AVAIL 里的拥塞控制；跑 CALL，
-# 打印输出、rc、之后的 CC|QDISC、sysctl.d 里的文件名。BB_MEM 是 free -m 报的内存（MB）
+# 打印输出、rc、之后的 CC|QDISC、sysctl.d 里的文件名。BB_MEM 是内存（MB）。三类写不进的键（空格分隔）：
+# BB_MISSING 不存在，BB_RO 写入报错，BB_RO_SILENT 写入返回 0 但值没变（BusyBox 的 sysctl）。BB_KEEP 非空时不清上一轮的目录，
+# BB_TCPMEM 是跑之前内核里的 tcp_mem（三个数，页）
 run_bb() {
-    rm -rf "${BB_ROOT}" && mkdir -p "${BB_ROOT}/sysctl.d" "${BB_ROOT}/state"
+    [[ -n "${BB_KEEP:-}" ]] || rm -rf "${BB_ROOT}"
+    mkdir -p "${BB_ROOT}/sysctl.d" "${BB_ROOT}/state"
     printf '%s' "$1" >"${BB_ROOT}/state/net.ipv4.tcp_congestion_control"
     printf '%s' "$2" >"${BB_ROOT}/state/net.core.default_qdisc"
+    printf 'MemTotal:       %s kB\nMemFree:        1 kB\n' "$((${BB_MEM:-1500} * 1024))" >"${BB_ROOT}/meminfo"
     [[ -n "${BB_OTHER:-}" ]] && printf '%s\n' "${BB_OTHER}" >"${BB_ROOT}/sysctl.d/99-sysctl.conf"
-    env BB_ROOT="${BB_ROOT}" BB_FN="${BB_FN}" BB_AVAIL="$3" BB_MEM="${BB_MEM:-1500}" bash -c '
+    [[ -n "${BB_TCPMEM:-}" ]] && printf '%s' "${BB_TCPMEM}" >"${BB_ROOT}/state/net.ipv4.tcp_mem"
+    env BB_ROOT="${BB_ROOT}" BB_FN="${BB_FN}" BB_AVAIL="$3" BB_MISSING="${BB_MISSING:-}" BB_RO="${BB_RO:-}" BB_RO_SILENT="${BB_RO_SILENT:-}" bash -c '
         source lib/constants.sh; source lib/utils.sh
         t() { printf "%s" "$1"; [[ $# -gt 1 ]] && printf " %s" "${@:2}"; return 0; }
-        free() { printf "Mem: %s 0 0\n" "${BB_MEM}"; }
+        menu() { echo MENU; }
+        getconf() { echo 4096; }
         sysctl() {
             local k v line rc=0
             case "$1" in
-                -n) [[ -f "${BB_ROOT}/state/$2" ]] && cat "${BB_ROOT}/state/$2" && echo ;;
-                -w) k=${2%%=*}; v=${2#*=}; printf "%s" "${v}" >"${BB_ROOT}/state/${k}" ;;
+                -n) [[ " ${BB_MISSING} " != *" $2 "* && -f "${BB_ROOT}/state/$2" ]] && cat "${BB_ROOT}/state/$2" && echo ;;
+                -w) k=${2%%=*}; v=${2#*=}
+                    [[ " ${BB_MISSING} ${BB_RO} " != *" ${k} "* ]] || return 255
+                    [[ " ${BB_RO_SILENT} " == *" ${k} "* ]] || printf "%s" "${v// /	}" >"${BB_ROOT}/state/${k}" ;;
                 -p) while IFS= read -r line; do
                         [[ "${line}" =~ ^([a-z0-9_.]+)\ =\ (.*)$ ]] || continue
                         k=${BASH_REMATCH[1]}; v=${BASH_REMATCH[2]}
@@ -705,23 +713,73 @@ assert_contains "${_bb}" "BBR_ENABLE_FAILED" "开 BBR：内核不认 bbr（容�
 assert_equals $'rc=1\ncubic|fq_codel' "$(tail -n 2 <<<"${_bb}")" "开 BBR：失败时返回 1，已经改掉的默认队列也还原"
 assert_equals "" "$(ls "${BB_ROOT}/sysctl.d")" "开 BBR：失败时删掉自己写的文件"
 _bb=$(BB_OTHER="net.ipv4.tcp_congestion_control = cubic" run_bb cubic fq_codel "reno cubic bbr" enableBBR)
-assert_contains "${_bb}" "BBR_OTHER_FILES ${BB_ROOT}/sysctl.d/99-sysctl.conf" "开 BBR：别的文件也设了拥塞控制就列出来（开机时可能盖掉）"
+assert_contains "${_bb}" "SYSCTL_OTHER_FILES ${BB_ROOT}/sysctl.d/99-sysctl.conf" "开 BBR：别的文件也设了拥塞控制就列出来（开机时可能盖掉）"
 _bb=$(run_bb cubic fq_codel "reno cubic bbr" enableBBR)
-assert_equals "0" "$(grep -c BBR_OTHER_FILES <<<"${_bb}")" "开 BBR：只有自己的文件时不提示"
+assert_equals "0" "$(grep -c SYSCTL_OTHER_FILES <<<"${_bb}")" "开 BBR：只有自己的文件时不提示"
 assert_contains "$(run_bb cubic fq_codel "cubic bbr" bbrInstallHint)" "BBR_INSTALL_HINT cubic" "装完提示：拥塞控制不是 bbr 时提示去菜单 18"
 assert_equals "0" "$(run_bb bbr fq "cubic bbr" bbrInstallHint | grep -c BBR_INSTALL_HINT)" "装完提示：已经是 bbr 不提示"
 assert_contains "$(sed -n '/^checkGFWStatue() {/,/^}/p' install.sh)" "bbrInstallHint" "装完验证服务启动之后挂了 BBR 提示"
 assert_equals "0" "$(grep -cE 'ylx2016|tcpx' install.sh)" "菜单 18 不再下载执行第三方的 tcpx.sh"
-for _mem in 400 800 1500 4000; do
-    BB_MEM=${_mem} run_bb bbr fq "cubic bbr" optimizeTCPBuffers >/dev/null
-    _conf=$(cat "${BB_ROOT}/sysctl.d/99-proxy-agent-tcp.conf")
+BB_TUNE="${BB_ROOT}/sysctl.d/99-proxy-agent-tcp.conf"
+for _mc in 400:8388608:9600:12800:19200 800:16777216:19200:25600:38400 1500:33554432:36000:48000:72000 4000:67108864:96000:128000:192000; do
+    _mem=${_mc%%:*}
+    _mc=${_mc#*:}
+    _tm=${_mc#*:}
+    _mc="${_mem}:${_mc%%:*}"
+    _bb=$(BB_MEM=${_mem} run_bb bbr fq "cubic bbr" optimizeTCPBuffers)
+    _conf=$(cat "${BB_TUNE}")
     assert_equals "131072|16384|0" \
         "$(awk '/^net.ipv4.tcp_rmem/{print $4}' <<<"${_conf}")|$(awk '/^net.ipv4.tcp_notsent_lowat/{print $3}' <<<"${_conf}")|$(grep -cE '^(fs.file-max|vm.swappiness|net.ipv4.tcp_tw_reuse|net.ipv4.tcp_fastopen)' <<<"${_conf}")" \
         "缓冲区优化（${_mem} MB）：初始接收缓冲不低于内核默认，补 notsent_lowat，不写 file-max / swappiness / tw_reuse / fastopen"
+    assert_equals "${_mc#*:}|4096 65536 ${_mc#*:}|12" \
+        "$(awk '/^net.core.rmem_max/{print $3}' <<<"${_conf}")|$(sed -n 's/^net.ipv4.tcp_wmem = //p' <<<"${_conf}")|$(grep -c '^net\.' <<<"${_conf}")" \
+        "缓冲区优化（${_mem} MB）：单连接上限按内存分档，各档的发送缓冲初值一样，十二项都写进文件"
+    assert_equals "net.ipv4.tcp_mem = ${_tm//:/ }" "$(grep '^net.ipv4.tcp_mem' <<<"${_conf}")" \
+        "缓冲区优化（${_mem} MB）：全机 TCP 内存的三道线按内存放到内核默认的两倍（内存的 3/32、1/8、3/16，单位是页）"
+    assert_contains "${_bb}" "TCP_TUNE_APPLIED 12 ${BB_TUNE} ${_mem} $((${_mc#*:} / 1048576))" "缓冲区优化（${_mem} MB）：报应用了几项、写在哪、按多少内存取的上限"
 done
+assert_equals "0|rc=0" "$(grep -c 'TCP_TUNE_SKIPPED\|SYSCTL_OTHER_FILES\|TCP_TUNE_NO_BBR' <<<"${_bb}")|$(grep '^rc=' <<<"${_bb}")" "缓冲区优化：全写得进、已经是 bbr、别处没设同样的键时只有一行结果"
+# 容器不在初始网络命名空间：netdev_max_backlog 不存在，rmem_max / wmem_max 只读。以前整份 sysctl -p 报「配置应用失败」，其实别的已生效
+_bb=$(BB_MISSING="net.core.netdev_max_backlog net.ipv4.tcp_mem" BB_RO="net.core.rmem_max net.core.wmem_max" run_bb bbr "" "cubic bbr" optimizeTCPBuffers)
+assert_contains "${_bb}" "TCP_TUNE_APPLIED 8 ${BB_TUNE}" "缓冲区优化（容器）：写得进的八项照样应用，不报失败"
+assert_contains "${_bb}" "TCP_TUNE_SKIPPED net.core.rmem_max net.core.wmem_max net.core.netdev_max_backlog net.ipv4.tcp_mem" "缓冲区优化（容器）：写不进的四项列出来"
+assert_equals "rc=0|8|0|4096	131072	33554432" \
+    "$(grep '^rc=' <<<"${_bb}")|$(grep -c '^net\.' "${BB_TUNE}")|$(grep -cE '^net\.(core\.(rmem_max|wmem_max|netdev_max_backlog)|ipv4\.tcp_mem)' "${BB_TUNE}")|$(cat "${BB_ROOT}/state/net.ipv4.tcp_rmem")" \
+    "缓冲区优化（容器）：返回 0，文件里只有生效的八项（开机时 sysctl 不再为那四项报错），生效的值确实写进了内核"
+_bb=$(BB_RO_SILENT="net.core.somaxconn" run_bb bbr fq "cubic bbr" optimizeTCPBuffers)
+assert_equals "1|0" "$(grep -c 'TCP_TUNE_SKIPPED net.core.somaxconn' <<<"${_bb}")|$(grep -c '^net.core.somaxconn' "${BB_TUNE}")" \
+    "缓冲区优化：sysctl -w 返回 0 而值没变（BusyBox）也算没写进，读回对不上就不进文件"
+_bbAll="net.ipv4.tcp_mem net.core.rmem_max net.core.wmem_max net.ipv4.tcp_rmem net.ipv4.tcp_wmem net.core.somaxconn net.ipv4.tcp_max_syn_backlog net.core.netdev_max_backlog net.ipv4.tcp_fin_timeout net.ipv4.tcp_slow_start_after_idle net.ipv4.tcp_mtu_probing net.ipv4.tcp_notsent_lowat"
+_bb=$(BB_RO="${_bbAll}" run_bb bbr fq "cubic bbr" optimizeTCPBuffers)
+assert_equals "TCP_TUNE_FAILED|rc=1|" "$(grep -o 'TCP_TUNE_FAILED' <<<"${_bb}")|$(grep '^rc=' <<<"${_bb}")|$(ls "${BB_ROOT}/sysctl.d")" "缓冲区优化：一项都写不进时报失败、返回 1、不留文件"
+# 旧版每跑一次留一个 .bak.<时间>；别的文件也设了同样的键时提醒
+run_bb bbr fq "cubic bbr" optimizeTCPBuffers >/dev/null
+: >"${BB_TUNE}.bak.20261201010101"; : >"${BB_TUNE}.bak.20261202020202"
+_bb=$(BB_KEEP=1 BB_OTHER="net.core.rmem_max = 212992" run_bb bbr fq "cubic bbr" optimizeTCPBuffers)
+assert_equals "99-proxy-agent-tcp.conf,99-sysctl.conf" "$(tail -n 1 <<<"${_bb}")" "缓冲区优化：重跑不再留备份，旧版留下的 .bak.* 一并清掉"
+assert_contains "${_bb}" "SYSCTL_OTHER_FILES ${BB_ROOT}/sysctl.d/99-sysctl.conf" "缓冲区优化：别的文件也设了其中的键就列出来（开机时排在后面的生效）"
+_bb=$(run_bb cubic fq "cubic bbr" optimizeTCPBuffers <<<"n")
+assert_equals "1|rc=0|" "$(grep -c 'TCP_TUNE_NO_BBR cubic' <<<"${_bb}")|$(grep '^rc=' <<<"${_bb}")|$(ls "${BB_ROOT}/sysctl.d")" "缓冲区优化：不是 bbr 时先提示，答 n 就什么都不改"
+_bb=$(run_bb cubic fq "cubic bbr" optimizeTCPBuffers <<<"y")
+assert_contains "${_bb}" "TCP_TUNE_APPLIED 12" "缓冲区优化：不是 bbr 时答 y 照常应用"
+_bb=$(BB_TCPMEM="100000	200000	300000" run_bb bbr fq "cubic bbr" optimizeTCPBuffers)
+assert_equals "1|0|100000	200000	300000" "$(grep -c 'TCP_TUNE_APPLIED 11 ' <<<"${_bb}")|$(grep -c '^net.ipv4.tcp_mem' "${BB_TUNE}")|$(cat "${BB_ROOT}/state/net.ipv4.tcp_mem")" \
+    "缓冲区优化：tcp_mem 已经被别处设得更高时不碰它，也不写进文件"
+run_bb bbr fq "cubic bbr" optimizeTCPBuffers >/dev/null
+BB_KEEP=1 run_bb bbr fq "cubic bbr" optimizeTCPBuffers >/dev/null
+assert_equals "1" "$(grep -c '^net.ipv4.tcp_mem = 36000 48000 72000$' "${BB_TUNE}")" "缓冲区优化：重跑时 tcp_mem 那一行还在（当前值等于目标值不算「别处设得更高」，否则重启后就丢了）"
+_bb=$(BB_MEM=0 run_bb bbr fq "cubic bbr" optimizeTCPBuffers)
+assert_equals "TCP_TUNE_NO_MEM|rc=1" "$(grep -o 'TCP_TUNE_NO_MEM' <<<"${_bb}")|$(grep '^rc=' <<<"${_bb}")" "缓冲区优化：读不到内存就不改，返回 1"
+_bb=$(run_bb bbr fq "cubic bbr" bbrInstall <<<"3")
+assert_contains "${_bb}" "BBR_MENU_STATUS bbr fq" "菜单 18：先报当前的拥塞控制与默认队列"
+assert_contains "${_bb}" "TCP_TUNE_STATUS_OFF" "菜单 18：缓冲区优化没用过时照实说"
+assert_contains "${_bb}" "MENU" "菜单 18：选返回就回主菜单"
+run_bb bbr fq "cubic bbr" optimizeTCPBuffers >/dev/null
+assert_contains "$(BB_KEEP=1 run_bb bbr fq "cubic bbr" bbrInstall <<<"3")" "TCP_TUNE_STATUS_ON 12 ${BB_TUNE}" "菜单 18：用过缓冲区优化时报写了几项、文件在哪"
+assert_contains "$(run_bb cubic "" "cubic bbr" bbrInstall <<<"3")" "BBR_MENU_STATUS cubic -" "菜单 18：读不到默认队列（容器）时显示 -"
 # 只有 15 采信 XFF，而且要 nginx 给它发的是 $remote_addr；1 / 3 经回落进来，XFF 只会是客户端写的，脚本写过的信任删掉（原文执行）
-XF_FN=$(sed -n '/^ensureXhttpNginxXff() {/,/^}/p;/^ensureXrayTrustedXff() {/,/^}/p' install.sh)
-assert_equals "2" "$(grep -cE '^(ensureXhttpNginxXff|ensureXrayTrustedXff)\(\) \{$' <<<"${XF_FN}")" "XFF：抽到两个函数原文"
+XF_FN=$(sed -n '/^nginxConfSed() {/,/^}/p;/^ensureXhttpNginxXff() {/,/^}/p;/^ensureXhttpNginxUpload() {/,/^}/p;/^ensureXrayTrustedXff() {/,/^}/p' install.sh)
+assert_equals "4" "$(grep -cE '^(nginxConfSed|ensureXhttpNginxXff|ensureXhttpNginxUpload|ensureXrayTrustedXff)\(\) \{$' <<<"${XF_FN}")" "XFF 与 15 的上传窗口：抽到四个函数原文"
 # run_xf NGINX JSON1 JSON3 JSON15 → NGINX 是 alone.conf 里 15 那行的写法（old 旧版、new 现在的、none 没有这个文件），三个 JSON 依次写成
 # 1 / 3 / 15 的入站（none 不建）。打印 rc、三个文件、alone.conf 里那一行、nginx 收到的命令、备份删没删，| 分隔。
 # XF_RUNNING 让 nginx 在跑，XF_T_RC / XF_RELOAD_RC 是 nginx -t 与 reload 的返回码
@@ -749,7 +807,7 @@ run_xf() {
         for id in 1 3 15; do jq -c . "${XRAY_CONF_DIR}/$(getProtocolConfigFileName "${id}")" 2>/dev/null || echo none; done
         grep -o "grpc_set_header X-Forwarded-For [^;]*;" "${nginxConfigPath}alone.conf" 2>/dev/null || echo none
         paste -sd, "${PROXY_AGENT_DIR}/nginx.log" 2>/dev/null || echo -
-        [[ -e "${nginxConfigPath}alone.conf.xff.bak" ]] && echo bak-left || echo no-bak' | paste -sd'|' -
+        [[ -e "${nginxConfigPath}alone.conf.fix.bak" ]] && echo bak-left || echo no-bak' | paste -sd'|' -
 }
 _xfWs='{"inbounds":[{"port":31297,"protocol":"vless","settings":{"clients":[{"id":"a1","email":"alice-VLESS_WS"}],"decryption":"none"},"streamSettings":{"network":"ws","wsSettings":{"acceptProxyProtocol":true,"path":"/abcws"}}}]}'
 _xfVm='{"inbounds":[{"port":31299,"protocol":"vmess","settings":{"clients":[{"id":"a1","alterId":0}]},"streamSettings":{"network":"ws","sockopt":{"mark":7},"wsSettings":{"path":"/abcvws"}}}]}'
@@ -782,6 +840,40 @@ assert_equals "rc=0|${_xfWsOwn}|${_xfVmOwn}|${_xfXtOwn}|${_xfOld}|nginx -t|no-ba
     "XFF：机主自己写的别的值、空列表都不动（nginx 没改成也一样）"
 assert_equals "rc=0|none|none|none|${_xfNew}|-|no-bak" "$(run_xf new none none none)" "XFF：三个都没装时什么都不建"
 assert_contains "$(sed -n '/^handleXray() {/,/^}/p' install.sh)" "ensureXrayTrustedXff" "handleXray start 前挂了 XFF 的修正"
+# 15 的上传窗口：旧版写的 alone.conf 没有 http2_body_preread_size 与 client_body_buffer_size，Xray 启动前补上（原文执行，nginx 是桩）。
+# run_bf CONF → alone.conf 写成 CONF（none 不建）；打印 rc、改完的文件（换行记成 ~）、nginx 收到的命令、备份留没留，| 分隔
+run_bf() {
+    rm -rf "${DS_ROOT}" && mkdir -p "${DS_ROOT}/nginx"
+    [[ "$1" == none ]] || printf '%s\n' "$1" >"${DS_ROOT}/nginx/alone.conf"
+    env PROXY_AGENT_DIR="${DS_ROOT}" XF_FN="${XF_FN}" XF_RUNNING="${XF_RUNNING:-}" XF_T_RC="${XF_T_RC:-0}" XF_RELOAD_RC="${XF_RELOAD_RC:-0}" bash -c '
+        source lib/constants.sh; source lib/utils.sh
+        eval "${XF_FN}"
+        nginxConfigPath="${PROXY_AGENT_DIR}/nginx/"
+        nginx() {
+            echo "nginx $*" >>"${PROXY_AGENT_DIR}/nginx.log"
+            [[ "$1" != -t ]] || return "${XF_T_RC}"; [[ "$1" != -s ]] || return "${XF_RELOAD_RC}"
+        }
+        nginxPids() { [[ -z "${XF_RUNNING}" ]] || echo 42; }
+        ensureXhttpNginxUpload; echo "rc=$?"
+        if [[ -f "${nginxConfigPath}alone.conf" ]]; then tr "\n" "~" <"${nginxConfigPath}alone.conf"; echo; else echo none; fi
+        paste -sd, "${PROXY_AGENT_DIR}/nginx.log" 2>/dev/null || echo -
+        [[ -e "${nginxConfigPath}alone.conf.fix.bak" ]] && echo bak-left || echo no-bak' | paste -sd'|' -
+}
+_bfPass="grpc_pass grpc://127.0.0.1:${XHTTP_TLS_LOCAL_PORT:-31307};"
+_bfOld=$'server {\n\tlocation /abcxhttp/ {\n\t\tclient_max_body_size 0;\n\t\tgrpc_set_header X-Forwarded-For $remote_addr;\n\t\t'"${_bfPass}"$'\n\t}\n}'
+_bfNew=$'server {\n\thttp2_body_preread_size 1m;\n\tlocation /abcxhttp/ {\n\t\tclient_max_body_size 0;\n\t\tgrpc_set_header X-Forwarded-For $remote_addr;\n\t\tclient_body_buffer_size 1m;\n\t\t'"${_bfPass}"$'\n\t}\n}'
+_bfGrpc=$'server {\n\tlocation /abcgrpc {\n\t\tgrpc_pass grpc://127.0.0.1:31301;\n\t}\n}'
+bf_flat() { printf '%s\n' "$1" | tr '\n' '~'; }
+assert_equals "rc=0|$(bf_flat "${_bfNew}")|nginx -t,nginx -s reload|no-bak" "$(XF_RUNNING=1 run_bf "${_bfOld}")" \
+    "15 的上传窗口（旧版装的）：http2_body_preread_size 补在 location 前一行、client_body_buffer_size 补在 grpc_pass 前一行，缩进一致，别的行不动，nginx 过 -t 后 reload"
+assert_equals "rc=0|$(bf_flat "${_bfNew}")|nginx -t|no-bak" "$(run_bf "${_bfOld}")" "15 的上传窗口：nginx 没在跑就只改文件、过 nginx -t，不替机主拉起"
+assert_equals "rc=0|$(bf_flat "${_bfOld}")|nginx -t|no-bak" "$(XF_RUNNING=1 XF_T_RC=1 run_bf "${_bfOld}")" "15 的上传窗口：改完 nginx -t 不过就逐字还原、不 reload"
+assert_equals "rc=0|$(bf_flat "${_bfOld}")|nginx -t,nginx -s reload|no-bak" "$(XF_RUNNING=1 XF_RELOAD_RC=1 run_bf "${_bfOld}")" "15 的上传窗口：reload 不成也还原（在跑的 nginx 还是旧配置）"
+assert_equals "rc=0|$(bf_flat "${_bfNew}")|-|no-bak" "$(XF_RUNNING=1 run_bf "${_bfNew}")" "15 的上传窗口：两项都有的不动，nginx 不碰"
+assert_equals "rc=0|$(bf_flat "${_bfNew}")|nginx -t,nginx -s reload|no-bak" "$(XF_RUNNING=1 run_bf "${_bfNew/$'\thttp2_body_preread_size 1m;\n'/}")" "15 的上传窗口：只缺 http2_body_preread_size 的只补它，另一项不重复加"
+assert_equals "rc=0|$(bf_flat "${_bfGrpc}")|-|no-bak" "$(XF_RUNNING=1 run_bf "${_bfGrpc}")" "15 的上传窗口：没装 15（只有别的 grpc_pass）时不动"
+assert_equals "rc=0|none|-|no-bak" "$(run_bf none)" "15 的上传窗口：没有 alone.conf 时什么都不建"
+assert_contains "$(sed -n '/^handleXray() {/,/^}/p' install.sh)" "ensureXhttpNginxUpload" "handleXray start 前挂了 15 上传窗口的修正（存量机器靠它补上）"
 rm -rf "${DS_ROOT}"
 
 # 内核由哪一版脚本起：起成功才记版本，入口与 doctor 据此提示自更新后还没用上的启动前修正（原文执行，进程、服务与重启桩掉）
@@ -804,7 +896,7 @@ run_cs() {
         singBoxDaemonRunning() { [[ -f "${PROXY_AGENT_DIR}/sb.up" ]]; }
         singBoxFragmentsHaveInbounds() { [[ -n "${CS_SIDECAR:-}" ]]; }
         reloadCore() { echo RELOAD; }
-        for f in ownCoreBinary labelCoreBinary removeLegacyAllowInsecure ensureXrayLogPaths ensureRealityMinClientVer ensureXrayDirectStrategy ensureXrayDirectFinalRules ensureCorePortTargets \
+        for f in ownCoreBinary labelCoreBinary ensureOpenrcNofile removeLegacyAllowInsecure ensureXrayLogPaths ensureXrayAccessLog ensureXrayOcspOff ensureRealityMinClientVer ensureXrayDirectStrategy ensureXrayDirectFinalRules ensureXhttpNginxUpload ensureHttpRedirectTarget ensureCorePortTargets \
             migrateChainEntryState legacyRoutingClear ensureCarpoolXray writeXrayRouting carpoolCollectBeforeStop sleep; do eval "$f() { :; }"; done
         find() { echo found; }
         systemctl() { [[ "$1" == start ]] && touch "${PROXY_AGENT_DIR}/xray.up"; return 0; }
@@ -1737,7 +1829,7 @@ sb_with() {
     sleep 0.3
     env PROXY_AGENT_DIR="${SB_ALIVE_DIR}" SB_FNS="${SB_ALIVE_FN}"$'\n'"$(sed -n '/^handleSingBox() {/,/^}/p' install.sh)" bash -c '
         source lib/constants.sh; eval "${SB_FNS}"
-        ensureAlpineProcps() { :; }; ownCoreBinary() { :; }; labelCoreBinary() { :; }; sleep() { :; }; echoContent() { echo "$2"; }
+        ensureAlpineProcps() { :; }; ownCoreBinary() { :; }; labelCoreBinary() { :; }; ensureOpenrcNofile() { :; }; sleep() { :; }; echoContent() { echo "$2"; }
         '"${code}" 2>&1
     kill "${pid}" 2>/dev/null; wait "${pid}" 2>/dev/null
 }
@@ -1897,6 +1989,18 @@ assert_contains "${_out}" "pass|Access log|" "doctor 配置安全：access 为 n
 dc_reset
 printf 'x%.0s' 1 2 3 4 5 >"${DC_ROOT}/access.log"
 assert_contains "$(dc_sec "{\"log\":{\"access\":\"${DC_ROOT}/access.log\"}}" a.json)" "warn|Access log|on, it records every user's destinations (${DC_ROOT}/access.log, 5 bytes)" "doctor 配置安全：访问日志开着黄，带路径和大小"
+dc_reset
+_out=$(dc_sec '{"log":{"error":"/x/error.log","loglevel":"info"}}' a.json)
+assert_contains "${_out}" "warn|Access log|not off: Xray writes every connection to the system journal" "doctor 配置安全：有 log 段而没写 access 黄（Xray 这时把访问日志打到标准输出），另一条文案"
+assert_contains "${_out}" "warn|Log level|currently info" "doctor 配置安全：info 也黄（逐条记连接）"
+dc_reset
+assert_contains "$(dc_sec '{"inbounds":[]}' a.json)" "pass|Access log|" "doctor 配置安全：哪个文件都没有 log 段时访问日志算关着（Xray 没有 log 配置就不记）"
+dc_reset
+printf '%s\n' '{"log":{"level":"info"}}' >"${DC_ROOT}/sing-box/conf/config/00_log.json"
+assert_contains "$(DS_CORE=2 run_dc _doctorCheckSecurity)" "warn|Log level|currently info" "doctor 配置安全：sing-box 的 info 也黄"
+dc_reset
+printf '%s\n' '{"log":{"level":"warn"}}' >"${DC_ROOT}/sing-box/conf/config/00_log.json"
+assert_contains "$(DS_CORE=2 run_dc _doctorCheckSecurity)" "pass|Log level|warn" "doctor 配置安全：sing-box 的 warn 不黄"
 dc_reset
 printf '%s\n' '{"log":{"level":"trace"}}' >"${DC_ROOT}/sing-box/conf/config/00_log.json"
 _out=$(DS_CORE=2 run_dc _doctorCheckSecurity)
@@ -4025,7 +4129,7 @@ run_hs() {
     env HS_FN="${HS_FN}" HS_DIR="${HS_DIR}" HS_MERGE_RC="$2" bash -c '
         eval "$(sed "s|/etc/systemd/system/sing-box.service|${HS_DIR}/unit|g" <<<"${HS_FN}")"
         : >"${HS_DIR}/unit"
-        for f in ensureAlpineProcps ownCoreBinary labelCoreBinary markCoreStarted echoContent t; do eval "$f() { :; }"; done
+        for f in ensureAlpineProcps ownCoreBinary labelCoreBinary ensureOpenrcNofile markCoreStarted echoContent t; do eval "$f() { :; }"; done
         sleep() { :; }
         singBoxDaemonRunning() { [[ -e "${HS_DIR}/running" ]]; }
         singBoxMergeConfig() { echo merge >>"${HS_DIR}/calls"; return "${HS_MERGE_RC}"; }
@@ -4056,7 +4160,7 @@ run_crashed() {
     fi
     env CRASHED_FNS="${CRASHED_FNS}" CRASHED_DIR="${CRASHED_DIR}" CRASHED_INIT="$2" CRASHED_CORE="$1" bash -c '
         eval "$(sed -e "s|/etc/systemd/system/|${CRASHED_DIR}/systemd/|g" -e "s|/etc/init.d/|${CRASHED_DIR}/init.d/|g" <<<"${CRASHED_FNS}")"
-        for f in ownCoreBinary labelCoreBinary removeLegacyAllowInsecure ensureXrayLogPaths ensureRealityMinClientVer ensureXrayHandshakePolicy \
+        for f in ownCoreBinary labelCoreBinary ensureOpenrcNofile removeLegacyAllowInsecure ensureXrayLogPaths ensureXrayAccessLog ensureXrayOcspOff ensureRealityMinClientVer ensureXrayHandshakePolicy ensureXhttpNginxUpload ensureHttpRedirectTarget \
             ensureXrayDirectStrategy ensureXrayDirectFinalRules ensureXrayTrustedXff ensureCorePortTargets ensureCarpoolXray migrateChainEntryState \
             legacyRoutingClear writeXrayRouting singBoxMergeConfig ensureAlpineProcps markCoreStarted echoContent journalctl sleep; do eval "$f() { :; }"; done
         find() { [[ "${CRASHED_INIT}" == systemd ]] && echo found; }
@@ -4479,7 +4583,7 @@ printf 'not json\n' >"${CA_F}/chain_route.json"
 run_ca "migrateChainRouteResolve ${CA_F}/" >/dev/null 2>&1
 assert_equals "0|not json" "$?|$(cat "${CA_F}/chain_route.json")" "迁移：读不懂的文件不动、不拦合并（合并自己会报）"
 # 真的 singBoxMergeConfig 配一个 merge 必败的 sing-box 桩：迁移排在 merge 之前，文件已经改好说明合并路径上接了它
-_caMergeFns=$(sed -n '/^singBoxMergeConfig() {/,/^}/p;/^migrateRetiredRuleSets() {/,/^}/p;/^normalizeSingBoxRuleSetHttpClient() {/,/^}/p' install.sh)
+_caMergeFns=$(sed -n '/^singBoxMergeConfig() {/,/^}/p;/^ensureSingBoxLogLevel() {/,/^}/p;/^migrateRetiredRuleSets() {/,/^}/p;/^normalizeSingBoxRuleSetHttpClient() {/,/^}/p' install.sh)
 printf '#!/bin/sh\nexit 1\n' >"${CA_ROOT}/sing-box/sing-box" && chmod +x "${CA_ROOT}/sing-box/sing-box"
 printf '%s\n' "{\"route\":{\"rules\":[${CA_SNIFF},${CA_OLD_RESOLVE},{\"inbound\":[\"chain_bridge_in\"],\"outbound\":\"chain_outbound\"}],\"final\":\"chain_outbound\"}}" >"${CA_F}/chain_route.json"
 CA_MERGE_FNS="${_caMergeFns}" run_ca 'eval "${CA_MERGE_FNS}"; singBoxMergeConfig' >/dev/null 2>&1
@@ -5867,7 +5971,8 @@ echo -e "${YELLOW}=== 测试 端口池与查重 ===${NC}"
 PP_FNS="${PORT_FN}
 ${PICK_PORT_FNS}
 ${CUSTOM_PORT_FN}
-$(awk 'f && /^[a-zA-Z_][a-zA-Z0-9_]*\(\) \{/ {exit} /^writeHttpRedirectNginxConf\(\) \{/ {f=1} f' install.sh)"
+$(awk 'f && /^[a-zA-Z_][a-zA-Z0-9_]*\(\) \{/ {exit} /^writeHttpRedirectNginxConf\(\) \{/ {f=1} f' install.sh)
+$(sed -n '/^realityLocalOn443() {/,/^}/p;/^httpRedirectTarget() {/,/^}/p' install.sh)"
 PP_ROOT="${MOCK_ROOT}/portpool"
 # pp_run CODE → 在安装根指向 PP_ROOT 的干净 bash 里跑抽出的原文；LIVE_TCP / LIVE_UDP 是桩掉的本机监听
 pp_run() {
@@ -5958,6 +6063,59 @@ assert_contains "$(pp_redirect 443)" $'\tif ($http_host !~* "^example\\.com(:80)
 assert_equals "absent" "$(pp_redirect 443 bt.example.com)" "80 跳转：宝塔 / 1Panel 场景不写，旧文件也删掉"
 assert_equals "absent" "$(LIVE_TCP=80 pp_redirect 443)" "80 跳转：80 被别的程序占着就不写"
 assert_equals "absent" "$(pp_redirect 80)" "80 跳转：0 自己就在 80 上时不写"
+# 0 不在 443、443 上是目标为本机域名的 Reality：浏览器开 https://域名 看到的就是这个站，80 跳过去才和普通网站一样
+pp_dest() { printf 'server {\n    listen 127.0.0.1:31305 ssl;\n    server_name %s;\n}\n' "$1" >"${PP_ROOT}/nginx/reality_dest.conf"; }
+_ppLocal='{"inbounds":[{"port":443,"protocol":"dokodemo-door"},{"port":45987,"streamSettings":{"realitySettings":{"target":"127.0.0.1:31305"}}}]}'
+_ppWith='return 301 https://example.com:8443$request_uri;'
+_ppBare='return 301 https://example.com$request_uri;'
+pp_reset; pp_dest example.com; pp_xray 07_VLESS_vision_reality_inbounds.json "${_ppLocal}"
+assert_contains "$(pp_redirect 8443)" "${_ppBare}" "80 跳转：0 在 8443、443 上是目标为本机域名的 Reality 时跳 443（不带端口）"
+pp_dest other.example.com
+assert_contains "$(pp_redirect 8443)" "${_ppWith}" "80 跳转：本机目标站应答的是别的域名时照旧带端口"
+pp_dest example.com; pp_xray 07_VLESS_vision_reality_inbounds.json "${_ppLocal/443/2053}"
+assert_contains "$(pp_redirect 8443)" "${_ppWith}" "80 跳转：Reality 不在 443 时照旧带端口"
+pp_xray 07_VLESS_vision_reality_inbounds.json "${_ppLocal/127.0.0.1:31305/www.example.org:443}"
+assert_contains "$(pp_redirect 8443)" "${_ppWith}" "80 跳转：Reality 的目标是别人的站时照旧带端口（443 上出的不是这个域名的证书）"
+rm -f "${PP_ROOT}/xray/conf/07_VLESS_vision_reality_inbounds.json"
+pp_xray 12_VLESS_XHTTP_inbounds.json '{"inbounds":[{"port":443,"streamSettings":{"realitySettings":{"target":"127.0.0.1:31305"}}}]}'
+assert_contains "$(pp_redirect 8443)" "${_ppBare}" "80 跳转：443 上是 12 的 Reality、目标是本机域名时也跳 443"
+rm -f "${PP_ROOT}/nginx/reality_dest.conf"
+assert_contains "$(pp_redirect 8443)" "${_ppWith}" "80 跳转：没有本机目标站（reality_dest.conf）时照旧带端口"
+# 跳转目标的对账：Reality 的目标或端口、0 的端口变了之后，Xray 启动前把 http_redirect.conf 改过来（原文执行，nginx 是桩）。
+# run_hr TARGET PORT0 → 现在跳 TARGET（none 不建文件）、0 的端口是 PORT0（none 不建入站）；打印提示、rc、444 的行数、跳转行、nginx 收到的命令
+HR_FN=$(sed -n '/^nginxConfSed() {/,/^}/p;/^realityLocalOn443() {/,/^}/p;/^httpRedirectTarget() {/,/^}/p;/^ensureHttpRedirectTarget() {/,/^}/p' install.sh)
+assert_equals "4" "$(grep -cE '^(nginxConfSed|realityLocalOn443|httpRedirectTarget|ensureHttpRedirectTarget)\(\) \{$' <<<"${HR_FN}")" "80 跳转的对账：抽到四个函数原文"
+run_hr() {
+    rm -f "${PP_ROOT}/nginx.log" "${PP_ROOT}/nginx/http_redirect.conf" "${PP_ROOT}/xray/conf/02_VLESS_TCP_inbounds.json"
+    [[ "$1" == none ]] || printf 'server {\n\tlisten 80;\n\tserver_name example.com;\n\tif ($http_host !~* "^example\\.com(:80)?$") {\n\t\treturn 444;\n\t}\n\treturn 301 %s$request_uri;\n}\n' "$1" >"${PP_ROOT}/nginx/http_redirect.conf"
+    [[ "$2" == none ]] || pp_xray 02_VLESS_TCP_inbounds.json "{\"inbounds\":[{\"port\":$2}]}"
+    env PROXY_AGENT_DIR="${PP_ROOT}" HR_FN="${HR_FN}" XF_RUNNING="${XF_RUNNING:-}" XF_T_RC="${XF_T_RC:-0}" bash -c '
+        source lib/constants.sh; source lib/utils.sh
+        eval "${HR_FN}"
+        nginxConfigPath="${PROXY_AGENT_DIR}/nginx/"
+        t() { printf "%s" "$1"; [[ $# -gt 1 ]] && printf " %s" "${@:2}"; return 0; }
+        echoContent() { echo "$2"; }
+        nginx() { echo "nginx $*" >>"${PROXY_AGENT_DIR}/nginx.log"; [[ "$1" != -t ]] || return "${XF_T_RC}"; }
+        nginxPids() { [[ -z "${XF_RUNNING}" ]] || echo 42; }
+        ensureHttpRedirectTarget; echo "rc=$?"
+        grep -c "return 444;" "${nginxConfigPath}http_redirect.conf" 2>/dev/null
+        sed -n "s/^[[:space:]]*return 301 //p" "${nginxConfigPath}http_redirect.conf" 2>/dev/null
+        paste -sd, "${PROXY_AGENT_DIR}/nginx.log" 2>/dev/null || echo -
+        ls "${nginxConfigPath}" | grep -c "fix.bak"' 2>&1 | paste -sd'|' -
+}
+pp_reset; pp_dest example.com; pp_xray 07_VLESS_vision_reality_inbounds.json "${_ppLocal}"
+assert_equals ' ---> NGINX_HTTP_REDIRECT_TARGET https://example.com|rc=0|1|https://example.com$request_uri;|nginx -t,nginx -s reload|0' "$(XF_RUNNING=1 run_hr https://example.com:8443 8443)" \
+    "80 跳转的对账（旧版装的）：443 上是目标为本机域名的 Reality，跳转从带端口改成 443，别的行不动，nginx 过 -t 后 reload"
+assert_equals 'rc=0|1|https://example.com$request_uri;|-|0' "$(XF_RUNNING=1 run_hr https://example.com 8443)" "80 跳转的对账：已经对得上就不动，nginx 不碰"
+pp_xray 07_VLESS_vision_reality_inbounds.json "${_ppLocal/127.0.0.1:31305/www.example.org:443}"
+assert_equals ' ---> NGINX_HTTP_REDIRECT_TARGET https://example.com:8443|rc=0|1|https://example.com:8443$request_uri;|nginx -t|0' "$(run_hr https://example.com 8443)" \
+    "80 跳转的对账：Reality 的目标换成了别人的站，跳转改回带 0 的端口（不改的话浏览器跟到 443 是证书错误）；nginx 没在跑就只改文件"
+assert_equals ' ---> NGINX_HTTP_REDIRECT_TARGET https://example.com:2096|rc=0|1|https://example.com:2096$request_uri;|nginx -t|0' "$(run_hr https://example.com:8443 2096)" \
+    "80 跳转的对账：0 换了端口，跳转跟着换"
+assert_equals 'rc=0|1|https://example.com$request_uri;|nginx -t|0' "$(XF_RUNNING=1 XF_T_RC=1 run_hr https://example.com 8443)" "80 跳转的对账：改完 nginx -t 不过就逐字还原、不 reload、不留备份"
+assert_equals 'rc=0|-|0' "$(run_hr none 8443)" "80 跳转的对账：没有 http_redirect.conf（80 被占、面板场景）时什么都不建"
+assert_equals 'rc=0|1|https://example.com$request_uri;|-|0' "$(run_hr https://example.com none)" "80 跳转的对账：读不到 0 的端口时不动"
+assert_contains "$(sed -n '/^handleXray() {/,/^}/p' install.sh)" "ensureHttpRedirectTarget" "handleXray start 前挂了 80 跳转的对账（Reality 换目标、换端口后重启核心就改过来）"
 rm -rf "${PP_ROOT}"
 
 echo ""
@@ -6351,9 +6509,11 @@ sub_location_matches() {
 
 assert_equals "23456|https" "$(run_sub 1.27.3 cert v6)" "installSubscribe：有证书时读回订阅端口与 https（多了拒握手块也只取主块的 listen）"
 assert_equals "1" "$(grep -c 'ssl_reject_handshake on;' "${SUB_CONF}")" "installSubscribe：nginx ≥ 1.19.4 时 SNI 不对的握手直接拒"
+assert_equals "1" "$(sed -n '/default_server;/,/^}/p' "${SUB_CONF}" | grep -c 'server_tokens off;')" \
+    "installSubscribe：拒握手块也关 server_tokens（明文 HTTP 打到这个端口、Host 对不上时由它回 400，不关就带出 nginx 版本号）"
 assert_contains "$(cat "${SUB_CONF}")" "listen 23456 ssl default_server;listen [::]:23456 ssl default_server;" "installSubscribe：拒握手块是这个端口 v4 / v6 的默认 server"
 assert_contains "$(grep -m1 listen "${SUB_CONF}")" "so_keepalive=on" "installSubscribe：第一行 listen 属于主 server 块"
-assert_equals "1" "$(grep -c '^    server_tokens off;' "${SUB_CONF}")" "installSubscribe：响应头不带 nginx 版本号"
+assert_equals "2" "$(grep -c '^    server_tokens off;' "${SUB_CONF}")" "installSubscribe：响应头不带 nginx 版本号（主块与拒握手块各一条）"
 sub_location_matches "/s/default/${SUB_HEX}"; assert_equals "0" "$?" "installSubscribe：32 位十六进制的订阅文件名命中"
 sub_location_matches "/s/sing-box_profiles/${SUB_HEX}"; assert_equals "0" "$?" "installSubscribe：sing-box_profiles 命中"
 sub_location_matches "/s/default/../../etc/passwd"; assert_equals "1" "$?" "installSubscribe：带 .. 的路径不命中"
@@ -8842,6 +9002,10 @@ run_ur() {
 }
 _urWant="location /abcdxhttp/ {|grpc_pass grpc://127.0.0.1:${XHTTP_TLS_LOCAL_PORT:-31307};|h1=0"
 assert_equals "${_urWant}" "$(run_ur "" all)" "15 的 location：全部安装写进 h2 块，路径与端口对得上入站"
+assert_equals "1|1" "$(grep -c $'^\t\tclient_body_buffer_size 1m;$' "${UR_DIR}/alone.conf")|$(sed -n '/listen 127.0.0.1:31302/,/location \/abcdxhttp/p' "${UR_DIR}/alone.conf" | grep -c $'^\thttp2_body_preread_size 1m;$')" \
+    "15 的上传窗口：location 里带 client_body_buffer_size 1m，h2 块里带 http2_body_preread_size 1m（不写的话每条流的上传窗口只有 64 KB）"
+run_ur ",0,1," "" >/dev/null
+assert_equals "0" "$(grep -c 'http2_body_preread_size\|client_body_buffer_size' "${UR_DIR}/alone.conf")" "15 的上传窗口：没装 15 时两项都不写（h2 握手里通告的窗口保持 nginx 默认）"
 assert_equals "${_urWant}" "$(run_ur ",0,15," "")" "15 的 location：个性化选了 15 也写"
 assert_equals "h1=0" "$(run_ur ",0,1," "")" "15 的 location：没选 15 不写，猜中路径也只看到伪装站"
 run_ur "" all >/dev/null
@@ -9236,6 +9400,114 @@ assert_equals "{\"access\":\"/var/log/x.log\",\"error\":\"${EL_ROOT}/xray/error.
 assert_equals '{"error":"/etc/Proxy-agent/xray/error.log","loglevel":"warning"}' \
     "$(run_el '{"log":{"error":"/etc/Proxy-agent/xray/error.log","loglevel":"warning"}}' | paste -sd'|' -)" "ensureXrayLogPaths：日志不在 /tmp/Proxy-agent 下就不改、不提示"
 assert_equals "0" "$(find "${EL_ROOT}" -name '*.bak*' | wc -l | tr -d ' ')" "ensureXrayLogPaths：不留备份文件"
+
+# --- 访问日志默认关：模板写 none，存量机器在启动前补上；sing-box 的 info 改 warn；证书项的 OCSP 删掉（原文执行）---
+assert_contains "$(sed -n '/XRAY_CONF_DIR}\/00_log.json" \]\]; then/,/^EOF/p' install.sh)" '"access": "none"' \
+    "新装的 Xray 日志模板写明 access 为 none（有 log 段而不写这一项，Xray 把每条连接记到标准输出、进 journal）"
+assert_contains "$(sed -n '/SINGBOX_FRAGMENT_DIR}\/00_log.json" \]\]; then/,/^EOF/p' install.sh)" '"level": "warn"' \
+    "链式与旁挂用的 sing-box 日志模板是 warn（info 逐条记连接和 DNS 查询）"
+_alTls=$(sed -n '/^        cat <<EOF >${XRAY_CONF_DIR}\/02_VLESS_TCP_inbounds.json/,/^EOF/p' install.sh)
+assert_equals "1|0" "$(grep -c '"certificateFile"' <<<"${_alTls}")|$(grep -c 'ocspStapling' <<<"${_alTls}")" \
+    "0 的证书项不再写 ocspStapling（Let's Encrypt 的证书不带 OCSP 地址，写了每小时往 error.log 记一条 ignoring invalid OCSP）"
+AL_ROOT="${MOCK_ROOT}/access-log.root"
+AL_FN=$(sed -n '/^ensureXrayAccessLog() {/,/^}/p;/^ensureXrayOcspOff() {/,/^}/p;/^ensureSingBoxLogLevel() {/,/^}/p' install.sh)
+assert_equals "3" "$(grep -cE '^(ensureXrayAccessLog|ensureXrayOcspOff|ensureSingBoxLogLevel)\(\) \{$' <<<"${AL_FN}")" "日志与 OCSP 的启动前修正：抽到三个函数原文"
+# run_al FILE JSON CALL → 把 JSON 写成安装根下的 FILE（none 不建），跑 CALL；打印提示、rc、之后的文件，| 分隔
+run_al() {
+    rm -rf "${AL_ROOT}" && mkdir -p "${AL_ROOT}/xray/conf" "${AL_ROOT}/sing-box/conf/config"
+    [[ "$2" == none ]] || printf '%s\n' "$2" >"${AL_ROOT}/$1"
+    env PROXY_AGENT_DIR="${AL_ROOT}" AL_FN="${AL_FN}" AL_FILE="${AL_ROOT}/$1" AL_CALL="$3" bash -c '
+        source lib/constants.sh; source lib/utils.sh; source lib/json-utils.sh
+        eval "${AL_FN}"
+        t() { printf "%s" "$1"; [[ $# -gt 1 ]] && printf " %s" "${@:2}"; return 0; }
+        echoContent() { echo "$2"; }
+        eval "${AL_CALL}"; echo "rc=$?"
+        jq -c . "${AL_FILE}" 2>/dev/null || echo none' 2>&1 | paste -sd'|' -
+}
+al_x() { run_al xray/conf/00_log.json "$1" ensureXrayAccessLog; }
+assert_equals ' ---> XRAY_ACCESS_LOG_OFF|rc=0|{"log":{"error":"/x/error.log","loglevel":"warning","dnsLog":false,"access":"none"}}' \
+    "$(al_x '{"log":{"error":"/x/error.log","loglevel":"warning","dnsLog":false}}')" "访问日志（旧版装的，没写 access）：补成 none 并说一声，别的字段不动"
+assert_equals 'rc=0|{"log":{"access":"/x/access.log","error":"/x/error.log","loglevel":"warning"}}' \
+    "$(al_x '{"log":{"access":"/x/access.log","error":"/x/error.log","loglevel":"warning"}}')" "访问日志：写了路径的是机主自己开的，不动、不提示"
+assert_equals 'rc=0|{"log":{"access":"none","loglevel":"info"}}' "$(al_x '{"log":{"access":"none","loglevel":"info"}}')" "访问日志：已经是 none 的不动"
+assert_equals 'rc=0|{"inbounds":[]}' "$(al_x '{"inbounds":[]}')" "访问日志：文件里没有 log 段就不加（Xray 没有 log 配置时本来就不记）"
+assert_equals 'rc=0|none' "$(al_x none)" "访问日志：没有 00_log.json 时什么都不建"
+assert_equals "0" "$(find "${AL_ROOT}" -name '*.bak*' | wc -l | tr -d ' ')" "访问日志：不留备份文件"
+al_o() { run_al xray/conf/02_VLESS_TCP_inbounds.json "$1" ensureXrayOcspOff; }
+assert_equals 'rc=0|{"inbounds":[{"port":443,"streamSettings":{"security":"tls","tlsSettings":{"alpn":["h2"],"certificates":[{"certificateFile":"/t/a.crt","keyFile":"/t/a.key"}]}}}]}' \
+    "$(al_o '{"inbounds":[{"port":443,"streamSettings":{"security":"tls","tlsSettings":{"alpn":["h2"],"certificates":[{"certificateFile":"/t/a.crt","keyFile":"/t/a.key","ocspStapling":3600}]}}}]}')" \
+    "OCSP（旧版装的）：证书项里脚本写的 3600 删掉，别的字段不动"
+assert_equals 'rc=0|{"inbounds":[{"streamSettings":{"tlsSettings":{"certificates":[{"certificateFile":"/t/a.crt","ocspStapling":600},{"certificateFile":"/t/b.crt"}]}}},{"port":1}]}' \
+    "$(al_o '{"inbounds":[{"streamSettings":{"tlsSettings":{"certificates":[{"certificateFile":"/t/a.crt","ocspStapling":600},{"certificateFile":"/t/b.crt","ocspStapling":3600}]}}},{"port":1}]}')" \
+    "OCSP：别的值是机主手改的，留着；同一个文件里只删 3600 的那一项，没有 TLS 的入站不受影响"
+assert_equals 'rc=0|{"inbounds":[{"streamSettings":{"tlsSettings":{"certificates":[{"certificateFile":"/t/a.crt"}]}}}]}' \
+    "$(al_o '{"inbounds":[{"streamSettings":{"tlsSettings":{"certificates":[{"certificateFile":"/t/a.crt"}]}}}]}')" "OCSP：本来就没有这一项的不动"
+assert_equals 'rc=0|none' "$(al_o none)" "OCSP：配置目录是空的也不报错"
+al_s() { run_al sing-box/conf/config/00_log.json "$1" 'ensureSingBoxLogLevel "${SINGBOX_FRAGMENT_DIR}/"'; }
+assert_equals ' ---> SINGBOX_LOG_LEVEL_LOWERED|rc=0|{"log":{"disabled":false,"level":"warn","timestamp":true}}' \
+    "$(al_s '{"log":{"disabled":false,"level":"info","timestamp":true}}')" "sing-box 日志级别（旧版模板写的 info）：改成 warn 并说一声，别的字段不动"
+assert_equals 'rc=0|{"log":{"level":"debug"}}' "$(al_s '{"log":{"level":"debug"}}')" "sing-box 日志级别：别的值是手改的，不动"
+assert_equals 'rc=0|{"log":{"level":"warn"}}' "$(al_s '{"log":{"level":"warn"}}')" "sing-box 日志级别：已经是 warn 的不动、不提示"
+assert_equals 'rc=0|none' "$(al_s none)" "sing-box 日志级别：没有 00_log.json 时什么都不建"
+_alXray=$(sed -n '/^handleXray() {/,/^}/p' install.sh)
+assert_equals "1|1|1" "$(grep -c '^        ensureXrayAccessLog$' <<<"${_alXray}")|$(grep -c '^        ensureXrayOcspOff$' <<<"${_alXray}")|$(sed -n '/^singBoxMergeConfig() {/,/^}/p' install.sh | grep -c '^    ensureSingBoxLogLevel "${fragmentDir}"$')" \
+    "日志与 OCSP 的修正挂在 handleXray start 与 sing-box 合并之前（存量机器重启一次核心就改掉）"
+# 日志菜单：开着 = access 是文件路径；关 = 写成 none，不是删掉这一项（原文执行，重启与 Reality 的 show 桩掉）。
+# run_cl JSON INPUT → 00_log.json 写成 JSON，INPUT 逐行喂给菜单；打印菜单第 1 项的字样与调用序列、之后的文件，| 分隔
+CL_FN=$(sed -n '/^checkLog() {/,/^}/p' install.sh)
+run_cl() {
+    rm -rf "${AL_ROOT}" && mkdir -p "${AL_ROOT}/xray/conf"
+    printf '%s\n' "$1" >"${AL_ROOT}/xray/conf/00_log.json"
+    env PROXY_AGENT_DIR="${AL_ROOT}" CL_FN="${CL_FN}" bash -c '
+        source lib/constants.sh; source lib/utils.sh; source lib/json-utils.sh
+        eval "${CL_FN}"
+        t() { printf "%s" "$1"; }
+        echoContent() { echo "$2"; }
+        setRealityLogShow() { echo "show=$1"; }; reloadCore() { echo reload; }
+        coreKind=1 configPath="${XRAY_CONF_DIR}/" totalProgress=1
+        checkLog 1 2>&1 | sed -n "s/^1\.\(.*\)access日志$/\1/p; /^show=/p; /^reload$/p" | paste -sd, -
+        jq -c . "${XRAY_CONF_DIR}/00_log.json"' <<<"$2" 2>&1 | paste -sd'|' -
+}
+_clDir="${AL_ROOT}/xray"
+assert_equals "打开,show=true,reload,关闭|{\"log\":{\"access\":\"${_clDir}/access.log\",\"error\":\"/x/error.log\",\"loglevel\":\"warning\",\"dnsLog\":false}}" \
+    "$(run_cl '{"log":{"access":"none","error":"/x/error.log","loglevel":"warning","dnsLog":false}}' 1)" "日志菜单：access 是 none 时显示「打开」，选了才写成文件路径"
+assert_equals "关闭,show=false,reload,打开|{\"log\":{\"access\":\"none\",\"error\":\"/x/error.log\",\"loglevel\":\"info\",\"dnsLog\":false}}" \
+    "$(run_cl '{"log":{"access":"/x/access.log","error":"/x/error.log","loglevel":"info","dnsLog":false}}' 1)" "日志菜单：关掉是写成 none（删掉这一项的话访问日志改打到标准输出），级别不变"
+assert_contains "$(run_cl '{"log":{"error":"/x/error.log","loglevel":"warning"}}' "")" "打开|" "日志菜单：旧版装的没有 access 这一项，也显示「打开」"
+assert_equals "关闭,show=false,reload,打开|{\"log\":{\"access\":\"none\",\"error\":\"${_clDir}/error.log\",\"loglevel\":\"warning\",\"dnsLog\":false}}" \
+    "$(run_cl '{"log":{"access":"/x/access.log","error":"/x/error.log","loglevel":"debug","dnsLog":false}}' $'7\n4')" "日志菜单：最小日志 = warning 级别、access 关掉（以前反而把 access 打开）"
+assert_equals "关闭,show=true,reload,关闭|{\"log\":{\"access\":\"/x/access.log\",\"error\":\"/x/error.log\",\"loglevel\":\"info\",\"dnsLog\":false}}" \
+    "$(run_cl '{"log":{"access":"/x/access.log","error":"/x/error.log","loglevel":"warning","dnsLog":false}}' $'7\n2')" "日志菜单：换级别时 access 开着的照旧开着"
+assert_equals "打开,show=false,reload,打开|{\"log\":{\"access\":\"none\",\"error\":\"/x/error.log\",\"loglevel\":\"debug\",\"dnsLog\":false}}" \
+    "$(run_cl '{"log":{"access":"none","error":"/x/error.log","loglevel":"warning","dnsLog":false}}' $'7\n3')" "日志菜单：换级别时 access 关着的写成 none，不是删掉"
+rm -rf "${AL_ROOT}"
+
+# --- OpenRC 服务脚本的描述符上限：新装的带那一行，旧版写的在启动前补上（原文执行，/etc/init.d 换到临时目录）---
+OR_ROOT="${MOCK_ROOT}/openrc.root"
+OR_FN=$(sed -n '/^ensureOpenrcNofile() {/,/^}/p;/^installAlpineStartup() {/,/^}/p' install.sh | sed "s#/etc/init.d/#${OR_ROOT}/#g")
+assert_equals "2" "$(grep -cE '^(ensureOpenrcNofile|installAlpineStartup)\(\) \{$' <<<"${OR_FN}")" "OpenRC 描述符上限：抽到两个函数原文"
+run_or() { env PROXY_AGENT_DIR="${OR_ROOT}/pa" OR_FN="${OR_FN}" OR_ROOT="${OR_ROOT}" bash -c 'source lib/constants.sh; eval "${OR_FN}"; '"$1" 2>&1; }
+rm -rf "${OR_ROOT}" && mkdir -p "${OR_ROOT}"
+_orLine='if (ulimit -n 1048576) 2>/dev/null; then rc_ulimit="-n 1048576"; fi'
+run_or 'installAlpineStartup xray; installAlpineStartup sing-box'
+assert_equals "1|1|x|x" "$(grep -cxF "${_orLine}" "${OR_ROOT}/xray")|$(grep -cxF "${_orLine}" "${OR_ROOT}/sing-box")|$([[ -x "${OR_ROOT}/xray" ]] && echo x)|$([[ -x "${OR_ROOT}/sing-box" ]] && echo x)" \
+    "OpenRC 描述符上限：新装的两个服务脚本都带那一行"
+assert_equals "3" "$(grep -c '^${OPENRC_NOFILE_LINE}$' install.sh)" "OpenRC 描述符上限：三处写服务脚本的地方（Xray、sing-box、链式装的 sing-box）都带"
+printf '%s\n' '#!/sbin/openrc-run' 'command="/x/xray"' 'command_background=true' >"${OR_ROOT}/xray"
+run_or 'ensureOpenrcNofile xray; ensureOpenrcNofile xray; echo "rc=$?"' >/dev/null
+assert_equals "1|${_orLine}" "$(grep -cF 'rc_ulimit' "${OR_ROOT}/xray")|$(tail -n 1 "${OR_ROOT}/xray")" "OpenRC 描述符上限（旧版装的）：补在脚本末尾，跑两次也只有一行"
+printf '%s\n' '#!/sbin/openrc-run' 'rc_ulimit="-n 65535"' >"${OR_ROOT}/xray"
+run_or 'ensureOpenrcNofile xray' >/dev/null
+assert_equals 'rc_ulimit="-n 65535"' "$(grep -F 'rc_ulimit' "${OR_ROOT}/xray")" "OpenRC 描述符上限：机主自己写过 rc_ulimit 的不动"
+rm -f "${OR_ROOT}/sing-box"
+assert_equals "rc=0|" "$(run_or 'ensureOpenrcNofile sing-box; echo "rc=$?"')|$([[ -e "${OR_ROOT}/sing-box" ]] && echo exists)" "OpenRC 描述符上限：没有这个服务脚本（systemd 的机器）时什么都不建"
+# 那一行排在脚本末尾：提不了上限（容器里没这个权限）时也得返回 0，不然 OpenRC 判脚本加载失败、服务起不来
+assert_equals "rc=0 unset|rc=0 -n 1048576" \
+    "$(run_or 'ulimit() { return 1; }; eval "${OPENRC_NOFILE_LINE}"; echo "rc=$? ${rc_ulimit:-unset}"')|$(run_or 'ulimit() { return 0; }; eval "${OPENRC_NOFILE_LINE}"; echo "rc=$? ${rc_ulimit:-unset}"')" \
+    "OpenRC 描述符上限：提不了时不设 rc_ulimit 且返回 0，提得了才设"
+assert_equals "1|1" "$(sed -n '/^handleXray() {/,/^}/p' install.sh | grep -c '^        ensureOpenrcNofile xray$')|$(sed -n '/^handleSingBox() {/,/^}/p' install.sh | grep -c '^        ensureOpenrcNofile sing-box$')" \
+    "OpenRC 描述符上限：两个核心启动前都挂了修正"
+rm -rf "${OR_ROOT}"
 assert_equals "" "$(grep -n 'tmpLogDir\|mkdir -p "/tmp/Proxy-agent' install.sh)" "最小日志模式不再往 /tmp/Proxy-agent 写"
 
 # --- addNginxAptRepo：系统路径挪到 MOCK_ROOT 下；gpg、curl、apt、lsb_release 桩掉 ---
@@ -9415,12 +9687,13 @@ assert_equals " [DOCTOR_STATUS_PASS] DOCTOR_CHECK_PORTS_ALLOWED — firewalld| [
 
 # --- doctor 的 nginx 更新：只管 nginx.org 源装的；按本机索引比版本 ---
 NU_FN=$(sed -n '/^_doctorRow() {/,/^}/p;/^_doctorCheckNginxUpdate() {/,/^}/p' install.sh | sed "s|/etc/apt/sources.list.d/nginx.list|${MOCK_ROOT}/nginx.list|")
-# run_nu INSTALLED CANDIDATE → apt-cache policy 桩；dpkg --compare-versions 按字串比（够用）
+# run_nu INSTALLED CANDIDATE → apt-cache policy 桩；dpkg --compare-versions 按字串比（够用）。NU_AGE 是这个源的索引上次刷新距今的天数，空 = 读不到
 run_nu() {
-    env NU_FN="${NU_FN}" NU_I="$1" NU_C="$2" bash -c '
+    env NU_FN="${NU_FN}" NU_I="$1" NU_C="$2" NU_AGE="${NU_AGE:-}" bash -c '
         eval "${NU_FN}"
         apt-cache() { printf "nginx:\n  Installed: %s\n  Candidate: %s\n" "${NU_I}" "${NU_C}"; }
         dpkg() { [[ "$1" == --compare-versions && "$3" == gt && "$2" > "$4" ]]; }
+        stat() { [[ -z "${NU_AGE:-}" ]] || echo "$(($(date +%s) - NU_AGE * 86400 - 60))"; }
         echoContent() { echo "$2"; }; t() { echo "$1${2:+ $2}${3:+ $3}"; }
         _doctorCheckNginxUpdate' 2>&1 | tr -s ' '
 }
@@ -9429,6 +9702,10 @@ assert_equals " [DOCTOR_STATUS_WARN] DOCTOR_CHECK_NGINX_UPDATE — DOCTOR_DETAIL
     "doctor nginx 更新：源里有更新的版本就警告（自动安全更新不管 nginx.org 源）"
 assert_equals " [DOCTOR_STATUS_PASS] DOCTOR_CHECK_NGINX_UPDATE — 1.31.9-1~trixie" "$(run_nu 1.31.9-1~trixie 1.31.9-1~trixie)" "doctor nginx 更新：已是最新就通过"
 assert_equals " [DOCTOR_STATUS_SKIP] DOCTOR_CHECK_NGINX_UPDATE — DOCTOR_DETAIL_NGINX_NOT_INSTALLED" "$(run_nu "(none)" 1.31.9-1~trixie)" "doctor nginx 更新：没装就跳过"
+assert_equals " [DOCTOR_STATUS_WARN] DOCTOR_CHECK_NGINX_UPDATE — DOCTOR_DETAIL_NGINX_INDEX_STALE 1.31.9-1~trixie 11" "$(NU_AGE=11 run_nu 1.31.9-1~trixie 1.31.9-1~trixie)" \
+    "doctor nginx 更新：索引 7 天以上没刷新时不说「已是最新」，改报索引旧了（按旧索引比不出新版）"
+assert_equals " [DOCTOR_STATUS_PASS] DOCTOR_CHECK_NGINX_UPDATE — 1.31.9-1~trixie" "$(NU_AGE=6 run_nu 1.31.9-1~trixie 1.31.9-1~trixie)" "doctor nginx 更新：索引在 7 天内就照常通过"
+assert_contains "$(NU_AGE=30 run_nu 1.31.8-1~trixie 1.31.9-1~trixie)" "DOCTOR_DETAIL_NGINX_OUTDATED" "doctor nginx 更新：旧索引里已经看得到新版时照报有新版"
 rm -f "${MOCK_ROOT}/nginx.list"
 assert_equals "" "$(run_nu 1.31.8-1~trixie 1.31.9-1~trixie)" "doctor nginx 更新：没配 nginx.org 源就不出这一行"
 

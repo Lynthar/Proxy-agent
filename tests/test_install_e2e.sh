@@ -319,6 +319,12 @@ else
     assert_contains "$(rc-service "${CORE_SERVICE}" status 2>&1)" "started" "OpenRC: ${CORE_SERVICE} started"
     assert_contains "$(rc-update show default 2>/dev/null)" "${CORE_SERVICE}" "OpenRC: ${CORE_SERVICE} 在 default 运行级"
 fi
+if [[ "${SERVICE_MANAGER}" == "openrc" ]]; then
+    assert_equals "1" "$(grep -c 'rc_ulimit' "/etc/init.d/${CORE_SERVICE}")" "OpenRC: 服务脚本带提描述符上限的那一行，服务照样加载得起来"
+fi
+if [[ "${E2E_CORE}" == "xray" ]]; then
+    assert_equals "none" "$(jq -r '.log.access' "${INSTALL_ROOT}/xray/conf/00_log.json")" "Xray 的访问日志写明关着（有 log 段而不写这一项，每条连接都打到标准输出）"
+fi
 assert_equals "yes" "$(timeout 5 bash -c "exec 3<>/dev/tcp/127.0.0.1/${E2E_PORT}" 2>/dev/null && echo yes || echo no)" "127.0.0.1:${E2E_PORT} 接受 TCP 连接"
 # 端口查重靠 /proc/net：BusyBox 与 Debian 上都得认出内核刚占上的端口，否则「已被占用」形同虚设
 LISTEN_FN=$(sed -n '/^listeningPorts() {/,/^}/p' "${PROJECT_ROOT}/install.sh")

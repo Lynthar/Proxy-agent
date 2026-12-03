@@ -365,6 +365,45 @@ systemctl restart xray
 rm -f "${XFF_ACCESS}"
 : >"${INSTALL_ROOT}/xray/error.log"
 
+# 旧版装的机器：00_log.json 没写 access（每条连接打到标准输出、进 journal）、0 的证书项带 ocspStapling、15 的 nginx 没有上传窗口那两项。
+# 脚本起 Xray 时一并改正；连接记录看真的 journal
+jrnAccepted() { journalctl -u xray --since "$1" --no-pager -o cat 2>/dev/null | grep -c ' accepted ' || true; }
+oldShape() {
+    printf '%s %s %s %s\n' "$(jq -r '.log.access // "absent"' "${XRAY_CONF_DIR}/00_log.json")" "$(grep -c ocspStapling "${XRAY_CONF_DIR}/02_VLESS_TCP_inbounds.json")" \
+        "$(grep -c 'http2_body_preread_size 1m;' /etc/nginx/conf.d/alone.conf)" "$(grep -c 'client_body_buffer_size 1m;' /etc/nginx/conf.d/alone.conf)"
+}
+assert_equals "none 0 1 1" "$(oldShape)" "新装的机器：access 写明 none、0 的证书项不带 ocspStapling、15 的两项上传窗口都在"
+jrnSince=$(date '+%Y-%m-%d %H:%M:%S')
+assert_equals "204" "$(probeForgedXff 15_VLESS_XHTTP_TLS_inbounds.json)" "新装的机器：15 能用"
+sleep 1
+assert_equals "0" "$(jrnAccepted "${jrnSince}")" "新装的机器：连过一次之后 journal 里没有这条连接的记录"
+jq 'del(.log.access)' "${XRAY_CONF_DIR}/00_log.json" >"${WORK}/00.json" && cat "${WORK}/00.json" >"${XRAY_CONF_DIR}/00_log.json"
+jq '.inbounds[0].streamSettings.tlsSettings.certificates[0].ocspStapling = 3600' "${XRAY_CONF_DIR}/02_VLESS_TCP_inbounds.json" >"${WORK}/02.json" \
+    && cat "${WORK}/02.json" >"${XRAY_CONF_DIR}/02_VLESS_TCP_inbounds.json"
+sed -i '/http2_body_preread_size\|client_body_buffer_size/d' /etc/nginx/conf.d/alone.conf
+nginx -s reload
+systemctl restart xray
+assert_equals "absent 1 0 0" "$(oldShape)" "对照：改回了旧版的三处写法"
+jrnSince=$(date '+%Y-%m-%d %H:%M:%S')
+assert_equals "204" "$(probeForgedXff 15_VLESS_XHTTP_TLS_inbounds.json)" "对照：旧版的写法下 15 照样能用"
+sleep 1
+assert_equals "yes" "$([[ "$(jrnAccepted "${jrnSince}")" -ge 1 ]] && echo yes || echo no)" "对照：旧版的写法下，同一条连接的记录进了 journal"
+oldOut=$(PROXY_AGENT_DIR="${INSTALL_ROOT}" V2RAY_LANG=en bash -c 'source "${PROXY_AGENT_DIR}/install.sh"
+    initVar; checkSystem; nginxConfigPath=/etc/nginx/conf.d/
+    readInstallType; reloadCore' 2>&1)
+oldRc=$?
+[[ ${oldRc} -ne 0 ]] && tail -n 20 <<<"${oldOut}"
+assert_equals "0" "${oldRc}" "旧版的三处写法：脚本重启内核退出码 0"
+noNoise "旧版三处写法的修正" "${oldOut}"
+assert_contains "${oldOut}" "Xray's access log was never off" "修正访问日志时说了一声"
+assert_equals "none 0 1 1" "$(oldShape)" "起 Xray 前 access 补成 none、ocspStapling 删掉、15 的两项上传窗口补回"
+assert_equals "active - active" "$(activeState | sed 's/inactive/-/; s/unknown/-/')" "修正之后 Xray 与 nginx 在跑"
+jrnSince=$(date '+%Y-%m-%d %H:%M:%S')
+assert_equals "204" "$(probeForgedXff 15_VLESS_XHTTP_TLS_inbounds.json)" "修正之后 15 照样能用（在跑的 nginx 换上了新配置）"
+sleep 1
+assert_equals "0" "$(jrnAccepted "${jrnSince}")" "修正之后连接记录不再进 journal"
+: >"${INSTALL_ROOT}/xray/error.log"
+
 echo ""
 echo -e "${YELLOW}=== 菜单 7 → 4 → 1：开通订阅（有 0 就并在它的端口上，不问端口；salt 回车随机）===${NC}"
 s2Out=$(runMenu "7\n4\n1\n\n")
