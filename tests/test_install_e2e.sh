@@ -570,7 +570,8 @@ if [[ "${E2E_CORE}" == "xray" ]]; then
 fi
 
 # 菜单 16 → 1 → 1 同版本重装内核：新的在暂存目录里取齐才换上，在用的二进制缺席只该有两次改名之间那一瞬。
-# 后台每 20 ms 看一次它在不在；发行包走 releases/download 的固定地址，不占 GitHub API 的额度
+# 后台每 20 ms 看一次它在不在：负载重的 runner 上一次 mv 能跨两三个采样，先挪走再下载的写法缺席上百个，上限取 10。
+# 发行包走 releases/download 的固定地址，不占 GitHub API 的额度
 if [[ "${E2E_CORE}" == "xray" ]]; then
     echo ""
     echo -e "${YELLOW}=== 菜单 16 → 1 → 1：重装内核，全程二进制都在 ===${NC}"
@@ -590,7 +591,7 @@ if [[ "${E2E_CORE}" == "xray" ]]; then
     assert_equals "yes" "$(pgrep -x xray >/dev/null && echo yes || echo no)" "重装内核后 Xray 在跑"
     assert_equals "no|0" "$([[ -e "${XRAY_BIN}.update-bak" ]] && echo yes || echo no)|$(find "${INSTALL_ROOT}/xray" -maxdepth 1 -name '.fetch.*' | wc -l | tr -d ' ')" \
         "重装内核后不留备份与暂存目录"
-    assert_equals "yes" "$([[ "${binMissed:-0}" -le 1 ]] && echo yes || echo no)" "下载、校验、解包的全程在用的二进制都在（缺席的采样 ${binMissed:-0} 次）"
+    assert_equals "yes" "$([[ "${binMissed:-0}" -le 10 ]] && echo yes || echo no)" "下载、校验、解包的全程在用的二进制都在（缺席的采样 ${binMissed:-0} 次）"
 fi
 
 # 菜单 7 → 2 加一个账号，7 → 1 在列表里选他（按名字排，e2eadd 是 1 号）→ 8 删掉：账户事务在两种内核上都真走一遍（菜单读到输入结束就退出，退出码不看）
