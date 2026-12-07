@@ -31,7 +31,7 @@ Alpine 需要先 `apk add bash wget`。
 
 ```bash
 git clone https://github.com/Lynthar/Proxy-agent.git
-cd Proxy-agent && sudo ./install.sh
+cd Proxy-agent && sudo bash install.sh
 ```
 
 ## 用法

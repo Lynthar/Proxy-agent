@@ -469,6 +469,116 @@ assert_equals "aes-128-gcm" "$(jq -r '[.outbounds[] | select(.type == "vmess") |
 upOut=$(runMenu "\n")
 assert_equals "" "$(grep -F 'Subscriptions were built by' <<<"${upOut}")" "再进菜单不再重建"
 
+# 默认端口写在订阅的节点里：菜单 12 改了它订阅当场重建；重建没建全（模板拉不到）要说出来，下次进菜单补上
+echo ""
+echo -e "${YELLOW}=== 菜单 12：改默认端口后订阅跟着重建，没建全有提示、下次进菜单补建 ===${NC}"
+# subNode0Port → 订阅里 0（VLESS+TCP+TLS_Vision）那个节点的端口
+subNode0Port() { base64 -d "${INSTALL_ROOT}/subscribe/default/$(subKey)" 2>/dev/null | grep -m1 'security=tls.*flow=xtls-rprx-vision' | sed -E 's/^[^@]*@[^:]*:([0-9]+)\?.*/\1/'; }
+assert_equals "443" "$(subNode0Port)" "改默认端口之前，订阅里 0 的节点是 443"
+# 443、8443、2053 已是 0、12、7 的端口，附加端口取 2083
+runMenu "12\n2\n2083\n2083\n" >/dev/null
+assert_equals "2083" "$(subNode0Port)" "菜单 12 加 2083 并设成默认：订阅里 0 的节点换成 2083"
+# 模板的地址指到本机，wget 立刻失败：删掉默认附加端口时的那次重建建不全
+echo "127.0.0.1 raw.githubusercontent.com" >>/etc/hosts
+extraOut=$(runMenu "12\n3\n1\n")
+grep -v 'raw.githubusercontent.com' /etc/hosts >"${WORK}/hosts.clean" && cat "${WORK}/hosts.clean" >/etc/hosts
+assert_contains "${extraOut}" "Could not finish rebuilding the subscriptions" "订阅没建全时当场说出来"
+assert_equals "none" "$(cat "${builtFile}" 2>/dev/null || echo none)" "没建全就不留版本标记"
+upOut=$(runMenu "\n")
+assert_contains "${upOut}" "Subscriptions rebuilt for this version" "下次进菜单补建"
+assert_equals "443|v$(tr -d '[:space:]' <"${PROJECT_ROOT}/VERSION")" "$(subNode0Port)|$(cat "${builtFile}" 2>/dev/null)" "删掉默认附加端口并补建之后：0 的节点回到 443，版本标记记回本版"
+assert_equals "200" "$(fetchSub "${DOMAIN_A}" 'sing-box 1.14.4' "${WORK}/sub-sb.json")" "补建后 sing-box 的 UA 取订阅 200"
+
+# ============================================================================
+# 装机守卫：重装在三个地方退出（提问处被 HUP、新配置的 Xray 起不来、换到 sing-box 起不来），配置都回到装之前、服务拉回
+# ============================================================================
+
+# cfgSum → 两个内核的配置、证书与脚本写在 nginx 目录里的文件的指纹
+cfgSum() {
+    { find "${INSTALL_ROOT}/xray/conf" "${INSTALL_ROOT}/sing-box/conf" "${TLS_DIR}" -type f -exec sha256sum {} + 2>/dev/null
+      for _f in alone.conf subscribe.conf subscribe_locations.inc reality_dest.conf http_redirect.conf sing_box_VMess_HTTPUpgrade.conf; do
+          [[ -f "/etc/nginx/conf.d/${_f}" ]] && sha256sum "/etc/nginx/conf.d/${_f}"
+      done; } | LC_ALL=C sort | sha256sum | cut -c1-16
+}
+guardLeft() { [[ -e "${INSTALL_ROOT}/backup/.install-guard" ]] && echo left || echo gone; }
+fetchSingBoxClient
+guardLink12=$(grep -m1 -oE 'vless://[^ ]*security=reality[^ ]*type=xhttp[^ ]*' <<<"${s1Out}")
+guardState=$(activeState)
+
+echo ""
+echo -e "${YELLOW}=== 菜单 1 → 1 重装：停在「是否沿用域名」的提问处时收到 HUP ===${NC}"
+# 这时流程已经停了 nginx、还没动配置：Xray 没被碰过，不该重启
+guardSum=$(cfgSum)
+guardXrayPid=$(systemctl show -p MainPID --value xray 2>/dev/null)
+mkfifo "${WORK}/guard.in"
+V2RAY_LANG=en bash /usr/bin/pasly <"${WORK}/guard.in" >"${WORK}/guard-hup.log" 2>&1 &
+guardPid=$!
+exec 3>"${WORK}/guard.in"
+printf '1\n1\nn\n' >&3
+for _ in $(seq 1 300); do [[ "$(systemctl is-active nginx)" != active ]] && break; sleep 0.2; done
+sleep 2
+kill -HUP "${guardPid}"
+wait "${guardPid}"
+assert_equals "129" "$?" "提问处收到 HUP：进程死于该信号"
+exec 3>&-
+rm -f "${WORK}/guard.in"
+sleep 1
+assert_equals "${guardSum}|${guardState}|${guardXrayPid}|gone" "$(cfgSum)|$(activeState)|$(systemctl show -p MainPID --value xray 2>/dev/null)|$(guardLeft)" \
+    "提问处收到 HUP：配置没变，被流程停掉的 nginx 拉回来，没动过的 Xray 没被重启（进程号没变），快照用完就删"
+
+echo ""
+echo -e "${YELLOW}=== 菜单 1 → 1 重装换域名：新配置写完，Xray 起不来 ===${NC}"
+# Xray 换成一层壳：配置里是新域名的证书（tls/b.…）时 run 直接失败，换回旧配置照常起，守卫拉回它时不受影响
+mv "${XRAY_BIN}" "${XRAY_BIN}.real"
+printf '%s\n' '#!/bin/bash' 'if [[ "$1" == run && "$*" != *-test* ]] && grep -qs "tls/b\." "${0%/*}/conf/02_VLESS_TCP_inbounds.json"; then echo "simulated start failure" >&2; exit 1; fi' \
+    'exec -a "$0" "$0.real" "$@"' >"${XRAY_BIN}"
+chmod 755 "${XRAY_BIN}"
+systemctl restart xray
+sleep 2
+placeCert "${DOMAIN_B}"
+guardSum=$(cfgSum)
+guardOut=$(runMenu "1\n1\nn\nn\n${DOMAIN_B}\nn\n\nn\nab\ny\nn\ny\ny\ny\ny\ny\ny\ny\ny\n\n\nn\n")
+guardRc=$?
+sleep 2
+assert_equals "yes" "$([[ ${guardRc} -ne 0 ]] && echo yes || echo no)" "新配置的 Xray 起不来：安装以非零退出（${guardRc}）"
+assert_contains "${guardOut}" "The install did not finish" "新配置的 Xray 起不来：说明安装没完成、正在放回"
+assert_equals "${guardSum}|${guardState}|gone" "$(cfgSum)|$(activeState)|$(guardLeft)" \
+    "新配置的 Xray 起不来：两个内核的配置、证书、nginx 文件与装之前逐字节相同，原来在跑的服务都拉回来了"
+assert_equals "200|204" "$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "https://${DOMAIN_A}/")|$(probeXhttpLink "${guardLink12}")" \
+    "新配置的 Xray 起不来：放回之后伪装站 200，装之前发出去的 12 链接照样连得上"
+mv -f "${XRAY_BIN}.real" "${XRAY_BIN}"
+rm -f "${TLS_DIR}/${DOMAIN_B}.crt" "${TLS_DIR}/${DOMAIN_B}.key"
+systemctl restart xray
+sleep 2
+
+echo ""
+echo -e "${YELLOW}=== 菜单 19 → 2 换到 sing-box：sing-box 起不来 ===${NC}"
+# sing-box 的二进制是流程里才下的：后台等它落地，换成一层 run 必失败的壳
+guardSum=$(cfgSum)
+( for _ in $(seq 1 600); do
+      if [[ -x "${SINGBOX_BIN}" ]] && "${SINGBOX_BIN}" version >/dev/null 2>&1; then
+          mv "${SINGBOX_BIN}" "${SINGBOX_BIN}.real"
+          printf '%s\n' '#!/bin/bash' 'if [[ "$1" == run ]]; then echo "simulated start failure" >&2; exit 1; fi' 'exec -a "$0" "$0.real" "$@"' >"${SINGBOX_BIN}"
+          chmod 755 "${SINGBOX_BIN}"
+          break
+      fi
+      sleep 0.2
+  done ) &
+# 确认删掉别的协议 y、沿用上次配置 y，其余回车
+guardOut=$(runMenu "19\n2\ny\ny\n\n\n\n\n\n")
+guardRc=$?
+wait
+sleep 2
+assert_equals "yes" "$([[ ${guardRc} -ne 0 ]] && echo yes || echo no)" "换到 sing-box 起不来：安装以非零退出（${guardRc}）"
+assert_contains "${guardOut}" "The install did not finish" "换到 sing-box 起不来：说明安装没完成、正在放回"
+assert_equals "${guardSum}|${guardState}|gone" "$(cfgSum)|$(activeState)|$(guardLeft)" \
+    "换到 sing-box 起不来：配置、证书、nginx 文件与装之前逐字节相同，Xray 与 nginx 拉回来了"
+assert_equals "no|no" "$([[ -e "${SINGBOX_BIN}" ]] && echo yes || echo no)|$([[ -e /etc/systemd/system/sing-box.service ]] && echo yes || echo no)" \
+    "换到 sing-box 起不来：这次才装上的 sing-box 二进制与服务单元拿掉了"
+assert_equals "200|204" "$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "https://${DOMAIN_A}/")|$(probeXhttpLink "${guardLink12}")" \
+    "换到 sing-box 起不来：放回之后伪装站 200，12 的链接照样连得上"
+assert_contains "$(doctorClean "换到 sing-box 起不来之后")" "[PASS]" "换到 sing-box 起不来之后：doctor 零 FAIL"
+
 echo ""
 echo -e "${YELLOW}=== 订阅里的每个节点真握手 ===${NC}"
 fetchSingBoxClient
@@ -1022,5 +1132,93 @@ assert_equals "200" "$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 --re
 assert_equals "204" "$(probeXhttpLink "$(grep -m1 -oE 'vless://[^ ]*security=reality[^ ]*type=xhttp[^ ]*' <<<"${p1Out}")")" \
     "个性化装 0,12 后 12 真握手、经它访问外网"
 assert_contains "$(doctorClean "个性化装 0,12")" "[PASS] Reality local target — 127.0.0.1:31305" "doctor：回环上的 Reality 目标有人听"
+
+# ============================================================================
+# 只留 Reality、目标仍是本机域名、没开订阅：没有要证书的协议，也没有订阅那步，nginx 只能靠安装收尾按盘上的配置起来
+# ============================================================================
+
+# realityTarget7 → 7 的 Reality 目标；localDestCode → 回环上的伪装站应答的状态码
+realityTarget7() { jq -r '[.inbounds[] | .streamSettings.realitySettings.target // empty][0]' "${XRAY_CONF_DIR}/07_VLESS_vision_reality_inbounds.json" 2>/dev/null; }
+localDestCode() { curl -s -o /dev/null -w '%{http_code}' --max-time 10 --resolve "${DOMAIN_A}:31305:127.0.0.1" "https://${DOMAIN_A}:31305/"; }
+
+echo ""
+echo -e "${YELLOW}=== 菜单 2 → 1：0 + 12 重装并沿用上次配置，12 的密钥与目标不变 ===${NC}"
+# 没有 7 时两个 Reality 共用的那套设置只在 12 里：照样读得到，不重问目标、不重新生成密钥，手里的 12 链接不作废
+reality12() { jq -c '.inbounds[0].streamSettings.realitySettings | [.privateKey, .shortIds, .target, .serverNames]' "${XRAY_CONF_DIR}/12_VLESS_XHTTP_inbounds.json" 2>/dev/null; }
+p1Reality=$(reality12)
+p1Link=$(grep -m1 -oE 'vless://[^ ]*security=reality[^ ]*type=xhttp[^ ]*' <<<"${p1Out}")
+p1bOut=$(runMenu "2\n1\n0,12\ny\n")
+assert_equals "0|${p1Reality}" "$?|$(reality12)" "0 + 12 沿用上次配置：退出码 0，12 的密钥、shortId、目标、serverName 都没变"
+noNoise "0 + 12 沿用上次配置" "${p1bOut}"
+assert_equals "204" "$(probeXhttpLink "${p1Link}")" "重装前发出去的 12 链接照样连得上"
+
+echo ""
+echo -e "${YELLOW}=== 菜单 2 → 1：补上 7（目标用本机域名），再只留 7,12 ===${NC}"
+# 先加附加端口 2053：重装时 Xray 停着、它不在听，7 回车取的默认端口也得跳过它。沿用上次配置：7 是新加的，端口回车，目标与密钥跟 12 的
+runMenu "12\n2\n2053\n\n" >/dev/null
+p2Out=$(runMenu "2\n1\n0,7,12\ny\n\n\n")
+assert_equals "0|127.0.0.1:31305" "$?|$(realityTarget7)" "补上 7 退出码 0，目标是本机域名"
+assert_equals "2083|$(jq -r '.[0]' <<<"${p1Reality}")" \
+    "$(jq -r '.inbounds[0].port' "${XRAY_CONF_DIR}/07_VLESS_vision_reality_inbounds.json" 2>/dev/null)|$(jq -r '.inbounds[1].streamSettings.realitySettings.privateKey' "${XRAY_CONF_DIR}/07_VLESS_vision_reality_inbounds.json" 2>/dev/null)" \
+    "补上 7：443、8443 是 0 与 12 的，默认端口跳过附加端口 2053 取 2083；密钥沿用 12 的那一把"
+runMenu "12\n3\n1\n" >/dev/null
+noNoise "补上 7" "${p2Out}"
+p3Out=$(runMenu "2\n1\n7,12\ny\n")
+p3Rc=$?
+[[ ${p3Rc} -ne 0 ]] && tail -n 30 <<<"${p3Out}"
+assert_equals "0" "${p3Rc}" "只留 7,12 退出码 0"
+noNoise "只留 7,12" "${p3Out}"
+assert_equals "no|127.0.0.1:31305" "$([[ -f "${XRAY_CONF_DIR}/02_VLESS_TCP_inbounds.json" ]] && echo yes || echo no)|$(realityTarget7)" \
+    "只留 7,12：0 去掉了，7 的目标仍是本机域名"
+assert_equals "active|200" "$(systemctl is-active nginx 2>/dev/null)|$(localDestCode)" \
+    "只留 7,12、没开订阅：收尾把 nginx 起来，回环上的目标有人应答"
+assert_equals "204" "$(probeXhttpLink "$(grep -m1 -oE 'vless://[^ ]*security=reality[^ ]*type=xhttp[^ ]*' <<<"${p3Out}")")" \
+    "只留 7,12 后 12 真握手、经它访问外网"
+assert_contains "$(doctorClean "只留 7,12")" "[PASS] Reality local target — 127.0.0.1:31305" "doctor：回环上的 Reality 目标有人听"
+
+echo ""
+echo -e "${YELLOW}=== 菜单 19：一键 Reality（Xray），沿用上次配置 ===${NC}"
+# 选 Xray；12 要去掉，确认 y；沿用上次配置 y
+p4Out=$(runMenu "19\n1\ny\ny\n\n\n\n\n")
+p4Rc=$?
+[[ ${p4Rc} -ne 0 ]] && tail -n 30 <<<"${p4Out}"
+assert_equals "0" "${p4Rc}" "菜单 19 退出码 0"
+noNoise "菜单 19" "${p4Out}"
+assert_equals "127.0.0.1:31305|active|200" "$(realityTarget7)|$(systemctl is-active nginx 2>/dev/null)|$(localDestCode)" \
+    "菜单 19 沿用本机域名当目标：nginx 在跑，回环上的目标有人应答"
+assert_contains "$(doctorClean "菜单 19")" "[PASS] Reality local target — 127.0.0.1:31305" "doctor：回环上的 Reality 目标有人听"
+
+echo ""
+echo -e "${YELLOW}=== nginx 停着时走菜单 5，目标仍选本机域名 ===${NC}"
+systemctl stop nginx
+p5Out=$(runMenu "5\ny\ny\ny\ny\n")
+assert_equals "0" "$?" "菜单 5 退出码 0"
+noNoise "nginx 停着时的菜单 5" "${p5Out}"
+assert_equals "127.0.0.1:31305|active|200" "$(realityTarget7)|$(systemctl is-active nginx 2>/dev/null)|$(localDestCode)" \
+    "菜单 5：目标在本机而 nginx 没在跑，把它起来"
+
+# ============================================================================
+# sing-box 上的 11 由 nginx 带证书替它听：不再装 11 时那份 nginx 片段要跟着走，它的端口才能给别的协议
+# ============================================================================
+
+echo ""
+echo -e "${YELLOW}=== 菜单 2 → 2：换成 sing-box 只装 11，再只装 0 并用 11 原来的端口 ===${NC}"
+# 不沿用上次配置、输域名、沿用账号，其余回车
+p6Out=$(runMenu "2\n2\n11\nn\n${DOMAIN_A}\ny\n\n\n\n\n")
+p6Rc=$?
+[[ ${p6Rc} -ne 0 ]] && tail -n 30 <<<"${p6Out}"
+assert_equals "0" "${p6Rc}" "只装 11 退出码 0"
+noNoise "只装 11" "${p6Out}"
+port11=$(awk '$1 == "listen" { gsub(/;/, "", $2); print $2; exit }' /etc/nginx/conf.d/sing_box_VMess_HTTPUpgrade.conf 2>/dev/null)
+assert_not_empty "${port11}" "只装 11：nginx 替它听在 ${port11}"
+# 不沿用上次配置、沿用域名、不升级内核、沿用账号、0 的端口填 11 原来的
+p7Out=$(runMenu "2\n2\n0\nn\ny\nn\ny\n${port11}\n\n\n\n")
+p7Rc=$?
+[[ ${p7Rc} -ne 0 ]] && tail -n 30 <<<"${p7Out}"
+assert_equals "0" "${p7Rc}" "只装 0 退出码 0：端口自检时 nginx 起得来（11 的片段留着的话同端口一个带 ssl、一个不带，nginx 拒绝启动）"
+noNoise "只装 0" "${p7Out}"
+assert_equals "no|${port11}" "$([[ -f /etc/nginx/conf.d/sing_box_VMess_HTTPUpgrade.conf ]] && echo yes || echo no)|$(jq -r '.inbounds[0].listen_port' "${SINGBOX_FRAGMENT_DIR}/02_VLESS_TCP_inbounds.json" 2>/dev/null)" \
+    "只装 0：11 的 nginx 片段随它一起去掉，0 用上了它原来的端口"
+assert_equals "0" "$(nginx -t >/dev/null 2>&1; echo $?)" "只装 0 之后 nginx -t 过"
 
 e2eSummary "带域名的真装机端到端测试" "${E2E_LOG}"

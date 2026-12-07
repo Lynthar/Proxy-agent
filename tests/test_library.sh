@@ -57,6 +57,27 @@ for noBootstrap in '' 1; do
     [[ "$(cat "$WORK/failure.err")" == '[Proxy-agent] source requires a complete local lib/ directory.' ]]
     [[ -f "$WORK/incomplete/lib/constants.sh" && ! -e "$WORK/output" ]]
 done
+
+cp -R "$WORK/complete" "$WORK/damaged"
+constants="$WORK/damaged/lib/constants.sh"
+badLoads=()
+for damage in empty truncated XRAY_DIR SINGBOX_DIR TLS_DIR SUBSCRIBE_DIR SUBSCRIBE_LOCAL_DIR; do
+    case "$damage" in
+        empty) : > "$constants" ;;
+        truncated) sed '/^readonly TLS_PORT_POOL=/,$d' "$ROOT/lib/constants.sh" > "$constants" ;;
+        *) sed "s/^readonly ${damage}=.*/readonly ${damage}=\"\"/" "$ROOT/lib/constants.sh" > "$constants" ;;
+    esac
+    if ! PROXY_AGENT_DIR="$WORK/output" bash -c 'source "$1"; echo "source rc=$?"' _ "$WORK/damaged/install.sh" \
+        > "$WORK/failure.out" 2> "$WORK/failure.err" || [[ "$(cat "$WORK/failure.out")" != 'source rc=1' ]] ||
+        ! grep -Eq 'complete local lib/|\[FATAL\].*constants\.sh' "$WORK/failure.err"; then
+        badLoads+=("$damage")
+    fi
+done
+if ((${#badLoads[@]})); then
+    echo "source did not reject damaged constants.sh: ${badLoads[*]}" >&2
+    exit 1
+fi
+[[ ! -e "$LIBRARY_TEST_CALLS" && ! -e "$WORK/output" ]]
 # 直接执行时自举的提示要分得出「整个 lib/ 不在」与「缺了几个」；curl、wget 是立刻失败的桩，自举失败后模块自检以 1 退出
 mkdir -p "$WORK/nolib"
 cp "$ROOT/install.sh" "$WORK/nolib/"
@@ -91,6 +112,20 @@ if ! grep -qF '来自上次安装' "$WORK/boot-stale.err" || ! grep -qF '[bootst
     cat "$WORK/boot-stale.err" >&2
     exit 1
 fi
+# 沿用的那份 lib 没有退出守卫（比这份脚本旧）：带着它跑，装机中途退出时停掉的服务没人拉回，自检要拦下并点名
+mkdir -p "$WORK/installed-old"
+cp -r "$ROOT/lib" "$WORK/installed-old/"
+sed -i '/^exitGuardPush() {/,/^}/d' "$WORK/installed-old/lib/utils.sh"
+if (LIBRARY_TEST_CALLS="$WORK/calls-stale-old" PROXY_AGENT_DIR="$WORK/installed-old" \
+    bash "$WORK/stale/install.sh" </dev/null >/dev/null 2>"$WORK/boot-stale-old.err"); then
+    echo 'install.sh unexpectedly ran on an installed lib/ that has no exit guard' >&2
+    exit 1
+fi
+if ! grep -F '[FATAL]' "$WORK/boot-stale-old.err" | grep -qF 'exitGuardPush'; then
+    echo 'an installed lib/ without the exit guard must be fatal and named' >&2
+    cat "$WORK/boot-stale-old.err" >&2
+    exit 1
+fi
 # 从安装根自己跑（pasly）不算过期，不联网
 cp "$ROOT/install.sh" "$WORK/installed/"
 (LIBRARY_TEST_CALLS="$WORK/calls-own" PROXY_AGENT_DIR="$WORK/installed" \
@@ -121,6 +156,16 @@ deployed() {
 if ! grep -qF '[bootstrap] 拉取完成' "$WORK/boot-fresh.err" || grep -qF '[FATAL]' "$WORK/boot-fresh.err" || ! deployed "$WORK/fresh"; then
     echo 'bootstrap should deploy the verified bundle into a fresh install root' >&2
     cat "$WORK/boot-fresh.err" >&2
+    exit 1
+fi
+# 零字节模块语法合法，直接执行时也要从校验过的包补齐。
+cp -R "$WORK/complete" "$WORK/empty-module"
+: > "$WORK/empty-module/lib/i18n.sh"
+(LIBRARY_TEST_SITE="$WORK/site" PATH="$WORK/served:$PATH" PROXY_AGENT_DIR="$WORK/empty-module" \
+    bash "$WORK/empty-module/install.sh" unknown </dev/null >/dev/null 2>"$WORK/boot-empty.err") || true
+if ! deployed "$WORK/empty-module"; then
+    echo 'bootstrap did not replace the empty i18n module' >&2
+    cat "$WORK/boot-empty.err" >&2
     exit 1
 fi
 # 已装机器上的那份：lib 整个换成 release 的，上个版本留下、这版没有的模块不留
@@ -181,4 +226,4 @@ if [[ ! -s "$WORK/calls-nolib" ]] || awk '$2 != "0022"' "$WORK/calls-nolib" | gr
     cat "$WORK/calls-nolib" >&2
     exit 1
 fi
-echo '18 library loading cases passed'
+echo '27 library loading cases passed'

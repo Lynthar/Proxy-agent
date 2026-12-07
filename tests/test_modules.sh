@@ -190,6 +190,38 @@ for _color in green yellow blue purple skyBlue white plain; do
     assert_equals 0 "$(echoContent "${_color}" 'ok' >/dev/null; echo $?)" "echoContent ${_color} 返回 0"
 done
 
+# 退出守卫栈。eg_run SNIPPET → 另起一个 bash 跑 SNIPPET（守卫函数 g 回显自己的参数），输出各行拼成一串，后面跟 |rc=退出码
+eg_run() {
+    local out rc
+    out=$(bash -c 'source lib/utils.sh; g() { echo "$*"; }; '"$1" 2>/dev/null)
+    rc=$?
+    printf '%s|rc=%s' "$(printf '%s' "${out}" | tr '\n' ' ' | sed 's/ $//')" "${rc}"
+}
+assert_equals "outer 1|rc=1" "$(eg_run 'exitGuardPush g outer; inner() { exitGuardPush g inner; exitGuardPop g inner; }; inner; f() { exit 1; }; f')" \
+    "退出守卫：嵌套登记，内层撤销后外层在被调函数 exit 时仍触发"
+assert_equals "c 0 b 0 a 0|rc=0" "$(eg_run 'exitGuardPush g a; exitGuardPush g b; exitGuardPush g c; exit 0')" "退出守卫：后登记的先跑"
+assert_equals "|rc=0" "$(eg_run 'exitGuardPush g a; exitGuardPop g a; exit 0')" "退出守卫：撤销后什么都不跑"
+assert_equals "a 0|rc=0" "$(eg_run 'exitGuardPush g a; exitGuardPush g b; exitGuardPop g b; exitGuardPop g b')" "退出守卫：同一条撤两次，撤不到别人登记的"
+assert_equals "b 0|rc=0" "$(eg_run 'exitGuardPush g a; exitGuardPush g b; exitGuardPop g a')" "退出守卫：按参数撤，不是撤栈顶"
+assert_equals "x y z 7|rc=7" "$(eg_run 'exitGuardPush g "x y" z; exit 7')" "退出守卫：参数原样传给守卫（带空格的不拆），末尾是退出码"
+assert_equals "b a|rc=5" "$(eg_run 'h() { echo "$1"; exit 9; }; exitGuardPush h a; exitGuardPush h b; exit 5')" \
+    "退出守卫：守卫自己 exit 带不走排在后面的，进程退出码不变"
+assert_equals "b a|rc=3" "$(eg_run 'h() { echo "$1"; false; }; exitGuardPush h a; exitGuardPush h b; exit 3')" "退出守卫：守卫返回非零，进程退出码不变"
+for _sig in HUP:129 TERM:143 INT:130; do
+    assert_equals "inner outer|rc=${_sig#*:}" "$(eg_run 'g() { echo "$1"; }; exitGuardPush g outer; exitGuardPush g inner; kill -'"${_sig%:*}"' $$; sleep 2; echo not-reached')" \
+        "退出守卫：被 ${_sig%:*} 打断时先内后外都跑，进程仍死于该信号"
+done
+assert_equals "sub 3 after=3 parent 0|rc=0" "$(eg_run 'exitGuardPush g parent; r=$(exitGuardPush g sub; exit 3); echo "${r} after=$?"')" \
+    '退出守卫：$( ) 里只跑它自己登记的，父进程登记的留到父进程退出'
+assert_equals "sub after=129 parent|rc=0" "$(eg_run 'g() { echo "$1"; }; exitGuardPush g parent; r=$(exitGuardPush g sub; kill -HUP $BASHPID; sleep 2); echo "${r} after=$?"')" \
+    '退出守卫：$( ) 被 HUP 时跑它自己登记的，父进程接着走'
+assert_equals "after=4 parent 0|rc=0" "$(eg_run 'exitGuardPush g parent; (exit 4); echo "after=$?"')" "退出守卫：没登记过的子 shell 退出时不跑父进程的"
+assert_equals "after=0 parent 0|rc=0" "$(eg_run 'exitGuardPush g parent; (exitGuardPop g parent); echo "after=$?"')" "退出守卫：子 shell 撤不掉父进程登记的"
+assert_equals "caller|rc=0" "$(eg_run 'trap "echo caller" EXIT; true')" "退出守卫：只加载不登记时不动调用方的 EXIT trap"
+# EXIT trap 一个 shell 只有一个：别处再设会顶掉守卫栈，trap - EXIT 会让登记着的守卫全都不跑
+assert_equals "lib/utils.sh:    trap exitGuardRun EXIT" "$(grep -nE '^[^#]*\btrap\b[^#]*\bEXIT\b' install.sh lib/*.sh | sed -E 's/^([^:]+):[0-9]+:/\1:/')" \
+    "静态守门：install.sh 与 lib/ 里设 EXIT trap 的只有 exitGuardPush 那一行（收尾一律走 exitGuardPush / exitGuardPop）"
+
 echo ""
 
 # ============================================================================
@@ -390,7 +422,33 @@ echo '{"a":3}' >"${_txDir}/x.json"
 jsonTxCommit
 assert_equals '{"a":3}' "$(cat "${_txDir}/x.json")" "jsonTxCommit keeps modifications"
 assert_true "[[ -z \$(find "${_txDir}" -maxdepth 1 -name '.txn.*' -print -quit) ]]" "jsonTxCommit removes snapshot dir"
+jsonTxBegin "${_txDir}"
+jsonTxTrack "${_txDir}/x.json"
+echo '{"a":4}' >"${_txDir}/x.json"
+jsonTxBegin "${_txDir}"
+assert_equals "1" "$?" "jsonTxBegin：已有事务没结束时再开一个返回 1"
+jsonTxRollback
+assert_equals '{"a":3}' "$(cat "${_txDir}/x.json")" "jsonTxBegin：被拒的那次没动外层事务的快照，回滚照样放得回"
 assert_true "! jsonTxTrack ${_txDir}/x.json" "jsonTxTrack outside a tx returns error"
+# 事务没走到 Commit / Rollback 进程就没了：退出时回滚。tx_run SNIPPET → 另起一个 bash，在 ${_txDir} 里开事务改 x.json 后跑 SNIPPET
+tx_run() {
+    rm -rf "${_txDir:?}"/.txn.*
+    echo '{"a":1}' >"${_txDir}/x.json"
+    TX_DIR="${_txDir}" bash -c 'source lib/utils.sh; source lib/json-utils.sh
+        jsonTxBegin "${TX_DIR}"; jsonTxTrack "${TX_DIR}/x.json"; echo "{\"a\":2}" >"${TX_DIR}/x.json"; '"$1" >/dev/null 2>&1
+    printf '%s|%s' "$(cat "${_txDir}/x.json")" "$(find "${_txDir}" -maxdepth 1 -name '.txn.*' | wc -l | tr -d ' ')"
+}
+assert_equals '{"a":1}|0' "$(tx_run 'kill -HUP $$; sleep 2')" "jsonTx：事务中途进程被 HUP，文件回到快照、不留快照目录"
+assert_equals '{"a":1}|0' "$(tx_run 'exit 1')" "jsonTx：事务中途 exit，同样回滚"
+assert_equals '{"a":2}|0' "$(tx_run 'jsonTxCommit; kill -HUP $$; sleep 2')" "jsonTx：提交之后进程被 HUP，写入保留"
+assert_equals '{"a":3}|0' "$(tx_run 'jsonTxRollback; echo "{\"a\":3}" >"${TX_DIR}/x.json"; exit 1')" "jsonTx：回滚之后再改再退出，不再动文件"
+rm -rf "${_txDir:?}"/.txn.*
+echo '{"a":1}' >"${_txDir}/x.json"
+TX_DIR="${_txDir}" bash -c 'source lib/utils.sh; source lib/json-utils.sh
+    r=$(jsonTxBegin "${TX_DIR}"; jsonTxTrack "${TX_DIR}/x.json"; echo "{\"a\":2}" >"${TX_DIR}/x.json"; kill -HUP $BASHPID; sleep 2)
+    echo "after=$?" >"${TX_DIR}/after"' >/dev/null 2>&1
+assert_equals '{"a":1}|0|after=129' "$(cat "${_txDir}/x.json")|$(find "${_txDir}" -maxdepth 1 -name '.txn.*' | wc -l | tr -d ' ')|$(cat "${_txDir}/after")" \
+    'jsonTx：$( ) 里开的事务被 HUP 时由那个子 shell 回滚，父进程接着走'
 rm -rf "${_txDir}"
 
 echo ""
@@ -478,6 +536,12 @@ assert_equals "" "$(realityPqvParam "")" "realityPqvParam: empty verify yields n
 assert_equals "" "$(realityPqvParam "" qr)" "realityPqvParam: empty verify yields nothing in qr form"
 assert_equals "&pqv=abc_-123" "$(realityPqvParam "abc_-123")" "realityPqvParam: url form"
 assert_equals "%26pqv%3Dabc_-123" "$(realityPqvParam "abc_-123" qr)" "realityPqvParam: qr form is percent-encoded"
+
+# URI 里的主机：IPv6 字面地址要包方括号，不然客户端按冒号切错主机与端口；其余原样
+assert_equals "[2001:db8::9]" "$(uriHost 2001:db8::9)" "uriHost: bare IPv6 is bracketed"
+assert_equals "[::ffff:192.0.2.1]" "$(uriHost ::ffff:192.0.2.1)" "uriHost: IPv4-mapped IPv6 is bracketed"
+assert_equals "[2001:db8::9]" "$(uriHost "[2001:db8::9]")" "uriHost: already bracketed stays as is"
+assert_equals "203.0.113.9|vps.example.net|" "$(uriHost 203.0.113.9)|$(uriHost vps.example.net)|$(uriHost "")" "uriHost: IPv4, domain and empty stay as is"
 
 # acme.sh -d 参数：非通配符只签用户填的域名，不追加根域（公共后缀下根域不归用户）
 assert_equals "-d 'a.b.example.com'" "$(acmeIssueDomainArgs "a.b.example.com" "b.example.com" "n")" "acmeIssueDomainArgs: non-wildcard signs only the requested host"

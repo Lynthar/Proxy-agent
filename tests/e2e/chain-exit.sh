@@ -40,5 +40,16 @@ jq -e --argjson p "${CHAIN_PORT}" 'any(.inbounds[]; .tag == "chain_inbound" and 
     "${INSTALL_ROOT}/sing-box/conf/config.json" >/dev/null || fail "合并后的 sing-box 配置里没有 chain_inbound:${CHAIN_PORT}"
 pgrep -x sing-box >/dev/null || fail "sing-box 没在跑"
 timeout 5 bash -c "exec 3<>/dev/tcp/127.0.0.1/${CHAIN_PORT}" 2>/dev/null || fail "${CHAIN_PORT} 没有在监听"
+# 重跑向导换端口，而片段目录里有一份坏的、合并不过：链路的文件要改回原样，在跑的 sing-box 照旧在老端口上收
+echo "=== 出口机：重跑向导换端口，新配置合并不过 ===" >&2
+echo '{' >"${INSTALL_ROOT}/sing-box/conf/config/zz_broken.json"
+printf '3\n1\n1\ny\n%s\n\n\n' "$((CHAIN_PORT + 1))" | V2RAY_LANG=en pasly >"${LOG}" 2>&1
+rm -f "${INSTALL_ROOT}/sing-box/conf/config/zz_broken.json"
+grep -F 'did not take effect' "${LOG}" >/dev/null || fail "合并不过时没有说明配置没生效"
+[[ "$(jq -r '.inbounds[0].listen_port' "${INSTALL_ROOT}/sing-box/conf/config/chain_inbound.json")|$(jq -r '.port' "${INSTALL_ROOT}/sing-box/conf/chain_exit_info.json")" == "${CHAIN_PORT}|${CHAIN_PORT}" ]] ||
+    fail "合并不过之后入站片段或出口状态没改回 ${CHAIN_PORT}"
+grep -F ":$((CHAIN_PORT + 1))?key=" "${LOG}" >/dev/null && fail "合并不过却打出了新端口的配置码"
+pgrep -x sing-box >/dev/null && timeout 5 bash -c "exec 3<>/dev/tcp/127.0.0.1/${CHAIN_PORT}" 2>/dev/null || fail "合并不过之后 sing-box 没在 ${CHAIN_PORT} 上收了"
+echo "✓ 出口机：重配时合并不过，链路配置改回原样，${CHAIN_PORT} 照常在收" >&2
 echo "✓ 出口机就绪：sing-box 在 ${CHAIN_PORT} 上收链式流量" >&2
 printf '%s\n' "${chainCode}"

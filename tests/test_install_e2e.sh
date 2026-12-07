@@ -567,6 +567,30 @@ if [[ "${E2E_CORE}" == "xray" ]]; then
         "$(crontab -l 2>/dev/null | grep -F 'install.sh UpdateGeo')" "crontab 里的 UpdateGeo 行带安装根前缀"
 fi
 
+# 菜单 16 → 1 → 1 同版本重装内核：新的在暂存目录里取齐才换上，在用的二进制缺席只该有两次改名之间那一瞬。
+# 后台每 20 ms 看一次它在不在；发行包走 releases/download 的固定地址，不占 GitHub API 的额度
+if [[ "${E2E_CORE}" == "xray" ]]; then
+    echo ""
+    echo -e "${YELLOW}=== 菜单 16 → 1 → 1：重装内核，全程二进制都在 ===${NC}"
+    rm -f /tmp/proxy-agent-e2e-binmiss /tmp/proxy-agent-e2e-binstop
+    ( while [[ ! -e /tmp/proxy-agent-e2e-binstop ]]; do [[ -e "${XRAY_BIN}" ]] || echo x >>/tmp/proxy-agent-e2e-binmiss; sleep 0.02; done ) &
+    binWatchPid=$!
+    coreUpOut=$(printf '16\n1\n1\ny\n' | V2RAY_LANG=en pasly 2>&1)
+    coreUpRc=$?
+    : >/tmp/proxy-agent-e2e-binstop
+    wait "${binWatchPid}"
+    binMissed=$(wc -l 2>/dev/null </tmp/proxy-agent-e2e-binmiss | tr -d ' ')
+    rm -f /tmp/proxy-agent-e2e-binmiss /tmp/proxy-agent-e2e-binstop
+    if [[ ${coreUpRc} -ne 0 ]]; then
+        sed 's/\x1b\[[0-9;]*m//g' <<<"${coreUpOut}" | tail -n 15
+    fi
+    assert_equals "0|${pinnedXray#v}" "${coreUpRc}|$("${XRAY_BIN}" version 2>/dev/null | head -1 | awk '{print $2}')" "重装内核退出码 0，装的还是钉住的版本"
+    assert_equals "yes" "$(pgrep -x xray >/dev/null && echo yes || echo no)" "重装内核后 Xray 在跑"
+    assert_equals "no|0" "$([[ -e "${XRAY_BIN}.update-bak" ]] && echo yes || echo no)|$(find "${INSTALL_ROOT}/xray" -maxdepth 1 -name '.fetch.*' | wc -l | tr -d ' ')" \
+        "重装内核后不留备份与暂存目录"
+    assert_equals "yes" "$([[ "${binMissed:-0}" -le 1 ]] && echo yes || echo no)" "下载、校验、解包的全程在用的二进制都在（缺席的采样 ${binMissed:-0} 次）"
+fi
+
 # 菜单 7 → 2 加一个账号，7 → 1 在列表里选他（按名字排，e2eadd 是 1 号）→ 8 删掉：账户事务在两种内核上都真走一遍（菜单读到输入结束就退出，退出码不看）
 echo ""
 echo -e "${YELLOW}=== 菜单 7 → 2 / 7 → 1 → 8：添加、删除用户 ===${NC}"
@@ -576,6 +600,35 @@ assert_equals "${E2E_USER} e2eadd" "$(accountNames)" "菜单添加用户：新�
 assert_equals "" "$(grep -F 'None of the installed protocols' <<<"${addOut}" || true)" "菜单添加用户：没有误报「没有带账号的协议」"
 printf '7\n1\n1\n8\ny\n' | V2RAY_LANG=en pasly >/dev/null 2>&1
 assert_equals "${E2E_USER}" "$(accountNames)" "菜单删除用户：按编号删掉刚加的那个，原账号还在"
+
+# 真 ufw 上的放行跟着配置走：附加端口删掉就收回、doctor 的对账认得附加端口、回滚配置后放行回到快照里的端口
+if [[ -n "${E2E_UFW}" ]]; then
+    echo ""
+    echo -e "${YELLOW}=== ufw：附加端口的放行随增删走，回滚配置后放行跟着换 ===${NC}"
+    # ufwRule PORT/PROTO → ufw 里不限来源放行它的那一条有几条；tcpListens PORT → 这个 TCP 端口上有几个监听
+    ufwRule() { ufw show added 2>/dev/null | grep -cxF "ufw allow $1"; }
+    tcpListens() { ss -Hltn 2>/dev/null | awk -v p=":$1" '$4 ~ p"$"' | grep -c .; }
+    printf '12\n2\n2053\n\n' | V2RAY_LANG=en pasly >/dev/null 2>&1
+    assert_equals "1|1" "$(ufwRule 2053/tcp)|$(tcpListens 2053)" "菜单 12 加附加端口 2053：放行进了 ufw，Xray 在听"
+    ufw delete allow 2053/tcp >/dev/null 2>&1
+    assert_contains "$(V2RAY_LANG=en pasly doctor 2>&1 | sed 's/\x1b\[[0-9;]*m//g' | grep -F 'Protocol ports opened')" "2053/tcp" \
+        "附加端口的放行被手工删掉：doctor 的端口对账报得出来"
+    ufw allow 2053/tcp >/dev/null 2>&1
+    extraDelOut=$(printf '12\n3\n1\n' | V2RAY_LANG=en pasly 2>&1)
+    assert_equals "0|0" "$(tcpListens 2053)|$(ufwRule 2053/tcp)" "菜单 12 删掉附加端口 2053：Xray 不再听，放行也收回"
+    assert_contains "${extraDelOut}" "2053/tcp is no longer used by the configuration" "删附加端口时说明收回了哪条放行"
+    # 备份 → 菜单 5 把 7 换到 8443（端口不沿用，目标与密钥沿用）→ 回滚并恢复配置
+    printf '22\n3\n' | V2RAY_LANG=en pasly >/dev/null 2>&1
+    printf '5\nn\n8443\ny\ny\ny\ny\n' | V2RAY_LANG=en pasly >/dev/null 2>&1
+    assert_equals "8443|1|0" "$(jq -r '.inbounds[0].port' "${realityConf}" 2>/dev/null)|$(ufwRule 8443/tcp)|$(ufwRule "${E2E_PORT}/tcp")" \
+        "菜单 5 把 Reality 换到 8443：新端口已放行，没人听了的旧端口收回放行"
+    portRollbackOut=$(printf '22\n2\n1\ny\ny\n' | V2RAY_LANG=en pasly 2>&1)
+    portRollbackRc=$?
+    [[ ${portRollbackRc} -ne 0 ]] && tail -n 30 <<<"${portRollbackOut}"
+    assert_equals "0|${E2E_PORT}" "${portRollbackRc}|$(jq -r '.inbounds[0].port' "${realityConf}" 2>/dev/null)" "回滚并恢复配置：退出码 0，Reality 回到 ${E2E_PORT}"
+    assert_equals "1|0" "$(ufwRule "${E2E_PORT}/tcp")|$(ufwRule 8443/tcp)" "回滚后放行跟着配置走：快照里的 ${E2E_PORT} 补上，回滚前才有的 8443 收回"
+    assert_equals "204" "$(realityProbe)" "回滚后经 ${E2E_PORT} 照常上网"
+fi
 
 # listenAddrs PORT → 该 TCP 端口上 LISTEN 的本地地址（/proc/net/tcp{,6} 的十六进制形式），每行一个
 listenAddrs() {

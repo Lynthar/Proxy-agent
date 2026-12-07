@@ -28,6 +28,8 @@ readonly CHAIN_EXIT_INFO="${SINGBOX_CONF_DIR}/chain_exit_info.json"
 readonly CHAIN_RELAY_INFO="${SINGBOX_CONF_DIR}/chain_relay_info.json"
 readonly CHAIN_ENTRY_INFO="${SINGBOX_CONF_DIR}/chain_entry_info.json"
 readonly CHAIN_MULTI_INFO="${SINGBOX_CONF_DIR}/chain_multi_info.json"
+# 配置码最多几跳：导入时超了拒收，中继在下游前面加本机一跳，下游已满就不能再接
+readonly CHAIN_MAX_HOPS=8
 # 链式入口里 Xray 进 sing-box 的本机 socks 桥。按账号选出口在多链路里另开的桥占 +1 到 LAST，整段对代理用户封掉；
 # 低于 Linux 临时端口段，也不与 randomPort 的 10000-30000 重叠
 readonly CHAIN_BRIDGE_PORT=31111
@@ -49,6 +51,8 @@ readonly XHTTP_TLS_ENCRYPTION_PREFIX="mlkem768x25519plus.native.0rtt."
 readonly SUBSCRIBE_BUILT_VERSION_FILE="${SUBSCRIBE_LOCAL_DIR}/built_version"
 # 伪装站目录是不是本脚本铺的、用的哪个模板。不放进站点目录：那里的文件对外取得到
 readonly BLOG_SITE_MARK_FILE="${PROXY_AGENT_DIR}/blog_site"
+# 装机守卫的配置快照：装机流程开工时取，新内核起来后删；留着说明上一次装机没走完也没恢复成
+readonly INSTALL_GUARD_DIR="${PROXY_AGENT_DIR}/backup/.install-guard"
 # 伪装站模板的来源与名单（仓库里的目录名，英文版在 en/ 下同名），菜单里的序号按这个顺序
 readonly BLOG_REPO_URL="https://github.com/Lynthar/website-examples/archive/refs/heads/main.zip"
 readonly BLOG_TEMPLATES="cloud-drive game-zone net-disk play-hub stream-box video-portal music-flow podcast-hub ai-forge"
@@ -64,6 +68,9 @@ readonly BLOG_PRISTINE_INDEX_SHA256="bc212e62002133b7e328811d19024c3a4fd9d63bac6
 readonly SUBSCRIBE_CONF_REVISION=5
 # 订阅响应的 subscription-userinfo 从这个 nginx map 来；文件名要与 renderSubscribeConf 里 include 的通配对得上
 readonly SUBSCRIBE_USERINFO_MAP="${PROXY_AGENT_DIR}/subscribe_userinfo.map"
+# 脚本写进 nginx 配置目录（nginxConfigPath）的文件。配置快照整套带上、恢复时整套换：里面写着域名与证书的绝对路径，
+# 只换 tls/ 不换它们，nginx -t 就过不了。脚本往那个目录多写一种文件时加到这里
+readonly NGINX_SCRIPT_CONFS="alone.conf subscribe.conf subscribe_locations.inc reality_dest.conf http_redirect.conf sing_box_VMess_HTTPUpgrade.conf"
 readonly WARP_DIR="${PROXY_AGENT_DIR}/warp"
 # 拼车状态住安装根下的 carpool/，不能进 xray/conf：-confdir 会把目录里所有 .json 当配置读
 readonly CARPOOL_DIR="${PROXY_AGENT_DIR}/carpool"

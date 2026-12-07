@@ -38,7 +38,7 @@ skips that bootstrap entirely when `lib/` sits next to `install.sh`:
 
 ```bash
 git clone https://github.com/Lynthar/Proxy-agent.git
-cd Proxy-agent && sudo ./install.sh
+cd Proxy-agent && sudo bash install.sh
 ```
 
 ## Usage

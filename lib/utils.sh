@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ============================================================================
-# utils.sh - 纯工具函数（无副作用，不写全局变量）
+# utils.sh - 纯工具函数（无副作用，不写全局变量；末尾的退出守卫栈除外）
 # ============================================================================
 
 # 防止重复加载
@@ -208,6 +208,16 @@ realityPqvParam() {
     fi
 }
 
+# uriHost HOST → 拼进带端口的 URI 时的主机：IPv6 字面地址包成 [地址]，已带方括号的、IPv4、域名原样。
+# 只给 scheme://host:port 这种用；JSON / YAML 里分字段的 server 写裸地址，包了客户端反而解析不了
+uriHost() {
+    if [[ "$1" == *:* && "$1" != \[* ]]; then
+        printf '[%s]\n' "$1"
+    else
+        printf '%s\n' "$1"
+    fi
+}
+
 # acmeIssueDomainArgs DOMAIN PARENT WILDCARD → acme.sh --issue 的 -d 参数串（值带单引号，供 bash -c 拼装）。
 # WILDCARD 为是时签 *.PARENT + PARENT，否则只签 DOMAIN——非通配符再追加 PARENT，
 # 公共后缀下的域名（xx.dpdns.org）会因根域不归用户而签发失败
@@ -236,4 +246,51 @@ planAction() {
         return 0
     fi
     return 1
+}
+
+# ============================================================================
+# 退出守卫栈
+# ============================================================================
+
+# 登记着的退出守卫，元素是「登记它的 BASHPID:转义过的命令」。EXIT trap 一个 shell 只有一个，全脚本只许 exitGuardPush 设：
+# 别处写 trap … EXIT 会顶掉它，写 trap - EXIT 会让登记着的守卫全都不跑
+_EXIT_GUARDS=()
+
+# exitGuardPush FN [ARG...] → 登记一条退出守卫：本进程不论怎么结束（exit、HUP / INT / TERM），都以「FN ARG... 状态」
+# 在子 shell 里调一次，后登记的先跑；KILL 与断电不跑。走完的路径要用同样的参数 exitGuardPop 撤掉，不撤就在脚本结束时照跑。
+# 状态是 exit 的那个码；被信号打断时是信号之前最后一条命令的状态（多半是 0），守卫不能靠它认「被打断」
+exitGuardPush() {
+    local cmd
+    printf -v cmd '%q ' "$@"
+    _EXIT_GUARDS+=("${BASHPID}:${cmd}")
+    trap exitGuardRun EXIT
+}
+
+# exitGuardPop FN [ARG...] → 撤掉本进程最近一次用同样参数登记的守卫，没有就什么都不做。
+# 登记与撤销要在同一个进程里：子 shell、$( ) 里撤不掉父进程登记的
+exitGuardPop() {
+    local cmd i
+    printf -v cmd '%q ' "$@"
+    for ((i = ${#_EXIT_GUARDS[@]} - 1; i >= 0; i--)); do
+        if [[ "${_EXIT_GUARDS[i]}" == "${BASHPID}:${cmd}" ]]; then
+            _EXIT_GUARDS=("${_EXIT_GUARDS[@]:0:i}" "${_EXIT_GUARDS[@]:i+1}")
+            break
+        fi
+    done
+    return 0
+}
+
+# exitGuardRun → EXIT trap 的处理函数。只跑本进程登记的：子 shell 继承到的父进程条目留给父进程退出时跑。
+# 每条各在一个子 shell 里，守卫自己 exit 带不走排在后面的；进程的退出码保持原样
+exitGuardRun() {
+    local rc=$? i entry
+    trap '' PIPE
+    for ((i = ${#_EXIT_GUARDS[@]} - 1; i >= 0; i--)); do
+        entry=${_EXIT_GUARDS[i]}
+        if [[ "${entry%%:*}" == "${BASHPID}" ]]; then
+            (eval "${entry#*:} ${rc}")
+        fi
+    done
+    _EXIT_GUARDS=()
+    return "${rc}"
 }

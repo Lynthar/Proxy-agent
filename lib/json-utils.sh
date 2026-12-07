@@ -101,11 +101,14 @@ jsonModifyFile() {
 
 # jsonTxBegin [BASE_DIR=${PROXY_AGENT_DIR}] → 0=事务已开启
 # 快照目录建在 BASE_DIR 下（与目标文件同文件系统，恢复用 cp 不依赖 rename 语义）。
+# 同时登记退出守卫：没走到 Commit / Rollback 进程就没了（exit、HUP / INT / TERM），退出时回滚，不留下只写了一部分文件的现场
 jsonTxBegin() {
     local baseDir="${1:-${PROXY_AGENT_DIR}}"
-    [[ -d "${baseDir}" ]] || return 1
+    # 不嵌套：第二个 Begin 会盖掉第一个的快照清单，外层回滚时什么都放不回
+    [[ -z "${_JSON_TX_DIR:-}" && -d "${baseDir}" ]] || return 1
     _JSON_TX_DIR=$(mktemp -d "${baseDir}/.txn.XXXXXX") || return 1
     _JSON_TX_FILES=()
+    exitGuardPush jsonTxRollback
     return 0
 }
 
@@ -126,7 +129,8 @@ jsonTxTrack() {
     return 0
 }
 
-# jsonTxRollback → 所有 Track 过的文件恢复到快照（Track 前不存在的删除），关闭事务
+# jsonTxRollback → 所有 Track 过的文件恢复到快照（Track 前不存在的删除），关闭事务。
+# 守卫要在删快照目录之前撤：删到一半被打断时再回滚一遍，没了快照的文件会被当成「事务里新建的」删掉
 jsonTxRollback() {
     [[ -z "${_JSON_TX_DIR:-}" ]] && return 1
     local i file
@@ -138,15 +142,18 @@ jsonTxRollback() {
             rm -f "${file}"
         fi
     done
+    exitGuardPop jsonTxRollback
     rm -rf "${_JSON_TX_DIR}"
     _JSON_TX_DIR=
     _JSON_TX_FILES=()
     return 0
 }
 
-# jsonTxCommit → 丢弃快照并关闭事务（写入在修改时已落盘，本调用只做收尾）
+# jsonTxCommit → 丢弃快照并关闭事务（写入在修改时已落盘，本调用只做收尾）。
+# 守卫要在删快照目录之前撤，理由同 jsonTxRollback
 jsonTxCommit() {
     [[ -z "${_JSON_TX_DIR:-}" ]] && return 1
+    exitGuardPop jsonTxRollback
     rm -rf "${_JSON_TX_DIR}"
     _JSON_TX_DIR=
     _JSON_TX_FILES=()

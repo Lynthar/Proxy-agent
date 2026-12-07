@@ -305,11 +305,13 @@ topoAccounts() {
         | $active + $off'
 }
 
-# topoFinalize MODEL FULL → 收尾：rawHost / rawHost2 变成页面上显示的 host / host2，rawName（外部节点名，取自导入链接的备注，
-# 常带服务器名）变成 name。默认打码，直连的本机地址也算在内，否则截图照样认得出机器；问题列表里提到的链路名跟着换
+# topoFinalize MODEL FULL → 生成显示用的地址、节点名和账号名。默认隐藏完整地址与外部节点名。
+# UUID 形状的账号名可能就是登录凭据，图、表和问题列表里都只留首段。
 topoFinalize() {
     jq -c --argjson full "$2" "${_TOPO_JQ_MASK}"'
         def host($k): if has("raw" + $k) then (.["raw" + $k] // "" | tostring) as $h | del(.["raw" + $k]) | .[$k | ascii_downcase] = (if $full then $h else ($h | topoMask) end) else . end;
+        def maskUuid($before; $after):
+            gsub($before + "(?<first>[0-9a-fA-F]{8})(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}" + $after; .first);
         ((.labels.externalMasked // "%s") | tostring) as $tmpl
         | (reduce .exits[] as $x ({out: [], k: 0, pairs: []};
              if ($x | has("rawName")) then
@@ -319,5 +321,9 @@ topoFinalize() {
                | .pairs += (if $full or ($raw | test("^[A-Za-z0-9_]+$") | not) then [] else [{raw: $raw, masked: $masked}] end)
              else .out += [$x] end)) as $r
         | .exits = ($r.out | map(host("Host") | host("Host2")))
-        | .issues = [(.issues // [])[] | . as $s | reduce $r.pairs[] as $p ($s; gsub("(?<![A-Za-z0-9_])" + $p.raw + "(?![A-Za-z0-9_])"; $p.masked))]' <<<"$1"
+        | .issues = [(.issues // [])[] | . as $s | reduce $r.pairs[] as $p ($s; gsub("(?<![A-Za-z0-9_-])" + $p.raw + "(?![A-Za-z0-9_-])"; $p.masked))]
+        | if $full then . else
+            (.accounts[]?.name |= maskUuid("^"; "$"))
+            | .issues |= map(maskUuid("(?<![A-Za-z0-9._@+-])"; "(?![A-Za-z0-9._@+-])"))
+          end' <<<"$1"
 }
