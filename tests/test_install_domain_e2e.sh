@@ -50,7 +50,7 @@ echo "=============================================="
 
 # 出口 IP 与 install.sh 的 getPublicIP 同一个来源；容器里还没有 curl，用 openssl 直接发请求
 publicIP=$(printf 'GET /cdn-cgi/trace HTTP/1.1\r\nHost: www.cloudflare.com\r\nConnection: close\r\n\r\n' |
-    openssl s_client -quiet -connect www.cloudflare.com:443 -servername www.cloudflare.com 2>/dev/null | tr -d '\r' | sed -n 's/^ip=//p')
+    openssl s_client -4 -quiet -connect www.cloudflare.com:443 -servername www.cloudflare.com 2>/dev/null | tr -d '\r' | sed -n 's/^ip=//p')
 if [[ ! "${publicIP}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
     echo -e "${RED}拿不到 IPv4 出口地址（${publicIP:-空}），这条腿要 IPv4 出网${NC}"
     exit 2
@@ -89,6 +89,7 @@ snapFiles() {
         -o -path /root/.cache -o -path /dev \) -prune -o -print 2>/dev/null | sort
 }
 snapFiles >"${WORK}/files-before"
+find /etc/systemd/system -xtype l 2>/dev/null | sort >"${WORK}/dangling-before"
 dpkg-query -W -f '${Package}\n' | sort >"${WORK}/pkgs-before"
 
 placeCert() {
@@ -1094,7 +1095,8 @@ assert_equals "0" "$?" "卸载退出码 0"
 assert_equals "no no" "$([[ -e "${INSTALL_ROOT}" ]] && echo yes || echo no) $([[ -e /usr/bin/pasly ]] && echo yes || echo no)" "安装根与 pasly 已删（留下的外部节点也在里面）"
 assert_equals "" "$(pgrep -x xray; pgrep -x sing-box)" "两个内核都已退出"
 assert_equals "" "$(crontab -l 2>/dev/null | grep -F "${INSTALL_ROOT}" || true)" "crontab 里不再有指向安装根的任务"
-assert_equals "" "$(find /etc/systemd/system -xtype l 2>/dev/null)" "/etc/systemd/system 下没有悬空的软链（单元删了，开机自启的链接也得撤）"
+assert_equals "" "$(comm -13 "${WORK}/dangling-before" <(find /etc/systemd/system -xtype l 2>/dev/null | sort))" \
+    "/etc/systemd/system 下没有新多出来的悬空软链（单元删了，开机自启的链接也得撤；装机前就悬空的不算）"
 snapFiles >"${WORK}/files-after"
 newFiles=$(comm -13 "${WORK}/files-before" "${WORK}/files-after")
 assert_equals "" "$(grep -iE 'xray|sing-box|proxy-agent|pasly|subscribe' <<<"${newFiles}" || true)" "卸载后没有带脚本或内核名字的文件留下"

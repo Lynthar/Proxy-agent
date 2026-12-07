@@ -104,29 +104,24 @@ checkSystem() {
     fi
 }
 
-# ============================================================================
-# checkCPUVendor → cpuVendor 与 xray/singBox/warpReg 三个 CoreCPUVendor 后缀
+# checkCPUVendor 设置 xray、singBox、warpReg 的架构后缀。
 # sing-box 的后缀随 release 变，须在 checkSystem 之后调用
-# ============================================================================
 
 checkCPUVendor() {
     if command -v uname &>/dev/null; then
         if [[ "$(uname)" == "Linux" ]]; then
             case "$(uname -m)" in
             'amd64' | 'x86_64')
-                cpuVendor="amd64"
                 xrayCoreCPUVendor="Xray-linux-64"
                 warpRegCoreCPUVendor="main-linux-amd64"
                 singBoxCoreCPUVendor="-linux-amd64"
                 ;;
             'armv8' | 'aarch64')
-                cpuVendor="arm64"
                 xrayCoreCPUVendor="Xray-linux-arm64-v8a"
                 warpRegCoreCPUVendor="main-linux-arm64"
                 singBoxCoreCPUVendor="-linux-arm64"
                 ;;
             'armv7l')
-                cpuVendor="armv7"
                 xrayCoreCPUVendor="Xray-linux-arm32-v7a"
                 warpRegCoreCPUVendor="main-linux-arm"
                 singBoxCoreCPUVendor="-linux-armv7"
@@ -143,7 +138,6 @@ checkCPUVendor() {
         fi
     else
         echoContent yellow "  $(t SYS_CPU_DEFAULT_AMD64)"
-        cpuVendor="amd64"
         xrayCoreCPUVendor="Xray-linux-64"
         singBoxCoreCPUVendor="-linux-amd64"
     fi

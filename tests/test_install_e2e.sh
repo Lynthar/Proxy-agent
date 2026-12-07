@@ -467,8 +467,10 @@ assert_equals "000" "$(viaProxyCode --connect-to "${E2E_SNI}:443:127-0-0-1.sslip
 # 地址不能落在 Xray freedom 默认就封的保留段里（198.51.100.0/24 这类文档地址也算），不然对照本身就连不上
 selfAddr=203.0.114.7
 if ip addr add "${selfAddr}/32" dev lo 2>/dev/null; then
-    printf 'HTTP/1.0 200 OK\r\n\r\n' >/tmp/proxy-agent-e2e-self.http
-    socat "TCP-LISTEN:18081,bind=${selfAddr},fork,reuseaddr" EXEC:"cat /tmp/proxy-agent-e2e-self.http" &
+    # 应答器读完请求头再回：一连上就回包并关闭的话，客户端的请求还在路上，连接被重置，对照时过时不过
+    printf '%s\n' '#!/bin/bash' 'while IFS= read -r line && [[ "${line}" != $'"'"'\r'"'"' ]]; do :; done' 'printf "HTTP/1.0 200 OK\r\n\r\n"' >/tmp/proxy-agent-e2e-self.sh
+    chmod +x /tmp/proxy-agent-e2e-self.sh
+    socat "TCP-LISTEN:18081,bind=${selfAddr},fork,reuseaddr" EXEC:/tmp/proxy-agent-e2e-self.sh &
     selfListener=$!
     sleep 0.5
     selfControl=$(viaProxyCode "http://${selfAddr}:18081/")
@@ -825,7 +827,7 @@ if [[ "${E2E_CORE}" == "xray" ]]; then
         "这次流量记进了 ${E2E_USER} 名下（${usedBytes} 字节）"
     assert_equals "0" "$(jq -r '.collectFailures' <<<"${carpoolState}" 2>/dev/null)" "采集没有失败计数"
     # 整机读真 /proc：开启时那次 tick 记下基线，这次 tick 的增量里含刚才经代理的流量（网卡还多出协议开销）
-    assert_equals '["eth0"]' "$(jq -c '.machine.ifaces' <<<"${carpoolState}" 2>/dev/null)" "整机按默认路由找到网卡 eth0"
+    assert_equals "[\"$(ip -o route show default | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n 1)\"]" "$(jq -c '.machine.ifaces' <<<"${carpoolState}" 2>/dev/null)" "整机按默认路由找到网卡（容器里是 eth0）"
     machineBytes=$(jq -r '.machine.rx + .machine.tx' <<<"${carpoolState}" 2>/dev/null)
     assert_equals "yes" "$([[ "${machineBytes}" =~ ^[0-9]+$ && "${usedBytes}" =~ ^[0-9]+$ && "${machineBytes}" -ge "${usedBytes}" ]] && echo yes || echo no)" \
         "整机本周期收发 ${machineBytes} 字节，不少于成员统计的 ${usedBytes} 字节"

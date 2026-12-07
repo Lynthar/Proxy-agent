@@ -119,6 +119,11 @@ randomPort() {
     randomNum 10000 30000
 }
 
+# isValidPort VALUE → 0 = 无前导零的 1–65535 十进制端口。先限位数再比较，避免超长数字在 Bash 算术里溢出。
+isValidPort() {
+    [[ "${1:-}" =~ ^[1-9][0-9]{0,4}$ ]] && (($1 <= 65535))
+}
+
 # portListed PORT "LIST" → 0=PORT 在空白分隔（含换行）的 LIST 里
 portListed() {
     local list=" ${2//$'\n'/ } "
@@ -190,22 +195,24 @@ isYesInput() {
     esac
 }
 
+# isValidUuid VALUE → 0 = 8-4-4-4-12 位十六进制
+isValidUuid() {
+    [[ "$1" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]
+}
+
+# isValidAccountName VALUE → 0 = 字母或数字开头，其后只有字母数字与 . _ @ + -，总长 1–64
+isValidAccountName() {
+    [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._@+-]{0,63}$ ]]
+}
+
 # ============================================================================
 # 分享链接 / ACME 参数拼装
 # ============================================================================
 
-# realityPqvParam VERIFY [qr] → "&pqv=VERIFY"；qr 形态输出百分号编码的 "%26pqv%3DVERIFY"。
-# VERIFY 为空输出空串——否则链接里会出现 pqv=&… 这种空参数
+# 空的 VERIFY 省略整个 pqv 参数。
 realityPqvParam() {
-    local verify="$1"
-    if [[ -z "${verify}" ]]; then
-        return 0
-    fi
-    if [[ "$2" == "qr" ]]; then
-        printf '%%26pqv%%3D%s' "${verify}"
-    else
-        printf '&pqv=%s' "${verify}"
-    fi
+    [[ -n "$1" ]] || return 0
+    printf '&pqv=%s' "$1"
 }
 
 # uriHost HOST → 拼进带端口的 URI 时的主机：IPv6 字面地址包成 [地址]，已带方括号的、IPv4、域名原样。

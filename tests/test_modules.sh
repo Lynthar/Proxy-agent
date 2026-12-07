@@ -123,6 +123,14 @@ assert_true "[[ ${num} -ge 100 && ${num} -le 200 ]]" "randomNum(100, 200) 生成
 port=$(randomPort)
 assert_true "[[ ${port} -ge 10000 && ${port} -le 30000 ]]" "randomPort() 生成有效端口: ${port}"
 
+for port in 443 65535; do
+    assert_true 'isValidPort "${port}"' "isValidPort：接受 ${port}"
+done
+for port in 0 08 0443 65536 18446744073709551616 '' ' 443' '443 '; do
+    isValidPort "${port}"
+    assert_equals "1" "$?" "isValidPort：拒绝 [${port}]"
+done
+
 # 测试 portListed / firstFreePort
 assert_true 'portListed 443 "8443 443"' "portListed: 空格分隔的列表里找得到"
 assert_true "portListed 443 \$'8443\\n443'" "portListed: 换行分隔也认"
@@ -168,6 +176,15 @@ assert_true "! isYesInput 'yy'" "isYesInput('yy') 返回 false"
 assert_true "! isYesInput 'yep'" "isYesInput('yep') 返回 false"
 assert_true "! isYesInput 'n'" "isYesInput('n') 返回 false"
 assert_true "! isYesInput ''" "isYesInput('') 返回 false"
+
+assert_true 'isValidAccountName "a.b_c@d+e-f"' "isValidAccountName: 允许 . _ @ + -"
+assert_true '! isValidAccountName "-abc"' "isValidAccountName: 不能以 - 开头"
+assert_true '! isValidAccountName "a b"' "isValidAccountName: 不允许空格"
+assert_true '! isValidAccountName ""' "isValidAccountName: 空串拒绝"
+assert_equals "1" "$(isValidAccountName $'alice\n'; echo $?)" "isValidAccountName: 拒绝末尾换行"
+assert_true 'isValidUuid "550e8400-e29b-41d4-a716-446655440000"' "isValidUuid: 合法"
+assert_true '! isValidUuid "550e8400-e29b-41d4-a716"' "isValidUuid: 短了拒绝"
+assert_equals "1" "$(isValidUuid $'550e8400-e29b-41d4-a716-446655440000\n'; echo $?)" "isValidUuid: 拒绝末尾换行"
 
 # 测试 isDryRun / planAction（DRY_RUN 关闭时）
 unset DRY_RUN
@@ -475,7 +492,7 @@ rm -rf "${_osrDir}"
 echo ""
 
 # ============================================================================
-# 测试 checkCPUVendor 的 sing-box 包名后缀（uname 用函数顶替，Linux 以外也能跑）
+# 测试 checkCPUVendor 的三个二进制后缀（uname 用函数顶替，Linux 以外也能跑）
 # ============================================================================
 echo -e "${YELLOW}[system-detect.sh] checkCPUVendor 测试${NC}"
 _cpuVendorFor() {
@@ -484,13 +501,14 @@ _cpuVendorFor() {
         uname() { if [[ "${1:-}" == "-m" ]]; then echo "${_ARCH}"; else echo Linux; fi; }
         release="$2"
         checkCPUVendor
-        echo "${singBoxCoreCPUVendor} ${xrayCoreCPUVendor}"
+        echo "${singBoxCoreCPUVendor} ${xrayCoreCPUVendor} ${warpRegCoreCPUVendor}"
     )
 }
-assert_equals "-linux-arm64-musl Xray-linux-arm64-v8a" "$(_cpuVendorFor aarch64 alpine)" "checkCPUVendor: Alpine arm64 取 sing-box 的 -musl 包，Xray 包名不变"
-assert_equals "-linux-amd64-musl Xray-linux-64" "$(_cpuVendorFor x86_64 alpine)" "checkCPUVendor: Alpine amd64 取 sing-box 的 -musl 包"
-assert_equals "-linux-arm64 Xray-linux-arm64-v8a" "$(_cpuVendorFor aarch64 debian)" "checkCPUVendor: glibc 系 arm64 仍取无后缀包"
-assert_equals "-linux-amd64 Xray-linux-64" "$(_cpuVendorFor x86_64 centos)" "checkCPUVendor: glibc 系 amd64 仍取无后缀包"
+assert_equals "-linux-arm64-musl Xray-linux-arm64-v8a main-linux-arm64" "$(_cpuVendorFor aarch64 alpine)" "checkCPUVendor: Alpine arm64 取 sing-box 的 -musl 包，Xray 包名不变"
+assert_equals "-linux-amd64-musl Xray-linux-64 main-linux-amd64" "$(_cpuVendorFor x86_64 alpine)" "checkCPUVendor: Alpine amd64 取 sing-box 的 -musl 包"
+assert_equals "-linux-arm64 Xray-linux-arm64-v8a main-linux-arm64" "$(_cpuVendorFor aarch64 debian)" "checkCPUVendor: glibc 系 arm64 仍取无后缀包"
+assert_equals "-linux-amd64 Xray-linux-64 main-linux-amd64" "$(_cpuVendorFor x86_64 centos)" "checkCPUVendor: glibc 系 amd64 仍取无后缀包"
+assert_equals "-linux-armv7 Xray-linux-arm32-v7a main-linux-arm" "$(_cpuVendorFor armv7l debian)" "checkCPUVendor: armv7 的三个二进制各取对应架构"
 
 echo ""
 
@@ -533,9 +551,7 @@ echo ""
 # 测试结果汇总
 # Reality 分享链接的 pqv 参数：verify 为空时不得产出 "pqv=&" 这种空参数
 assert_equals "" "$(realityPqvParam "")" "realityPqvParam: empty verify yields nothing"
-assert_equals "" "$(realityPqvParam "" qr)" "realityPqvParam: empty verify yields nothing in qr form"
 assert_equals "&pqv=abc_-123" "$(realityPqvParam "abc_-123")" "realityPqvParam: url form"
-assert_equals "%26pqv%3Dabc_-123" "$(realityPqvParam "abc_-123" qr)" "realityPqvParam: qr form is percent-encoded"
 
 # URI 里的主机：IPv6 字面地址要包方括号，不然客户端按冒号切错主机与端口；其余原样
 assert_equals "[2001:db8::9]" "$(uriHost 2001:db8::9)" "uriHost: bare IPv6 is bracketed"
@@ -642,12 +658,6 @@ assert_equals "3fa85f64-5717-4562-b3fc-2c963f66afa6" "$(carpoolMemberKey "3fa85f
 assert_equals "john-doe" "$(carpoolMemberKey "john-doe-VLESS_TCP/TLS_Vision")" "carpoolMemberKey: 带连字符的名字保留"
 assert_equals "noone" "$(carpoolMemberKey "noone")" "carpoolMemberKey: 无后缀的名字原样"
 assert_equals "john" "$(carpoolSubscribeKey "john-doe")" "carpoolSubscribeKey: 取第一段"
-assert_true 'carpoolIsValidMemberName "a.b_c@d+e-f"' "carpoolIsValidMemberName: 允许 . _ @ + -"
-assert_true '! carpoolIsValidMemberName "-abc"' "carpoolIsValidMemberName: 不能以 - 开头"
-assert_true '! carpoolIsValidMemberName "a b"' "carpoolIsValidMemberName: 不允许空格"
-assert_true '! carpoolIsValidMemberName ""' "carpoolIsValidMemberName: 空串拒绝"
-assert_true 'carpoolIsValidUUID "550e8400-e29b-41d4-a716-446655440000"' "carpoolIsValidUUID: 合法"
-assert_true '! carpoolIsValidUUID "550e8400-e29b-41d4-a716"' "carpoolIsValidUUID: 短了拒绝"
 assert_equals "[0,1,7,12]" "$(carpoolInstalledProtocolsJson ",0,1,6,7,9,12,")" "carpoolInstalledProtocolsJson: 6/9 不入拼车，升序"
 assert_equals "[]" "$(carpoolInstalledProtocolsJson ",6,9,")" "carpoolInstalledProtocolsJson: 只装 6/9 时为空"
 assert_equals "" "$(carpoolUnmanagedProtocols ",$(installableProtocols 1 | tr ' ' ','),")" "carpoolUnmanagedProtocols: 现在 Xray 能装的协议都计量"
@@ -740,6 +750,7 @@ cp_expect_error '{"notify": {"expireNoticeDays": -1}, "members": {}}' "notify.ex
 cp_expect_error '{"notify": {"telegram": "x"}, "members": {}}' "不认识的字段 notify.telegram" "校验: notify 字段拼错"
 cp_expect_error '{"members": {"-x": {}}}' "成员名 -x 不合法" "校验: 名字以 - 开头"
 cp_expect_error '{"members": {"a b": {}}}' "成员名 a b 不合法" "校验: 名字带空格"
+cp_expect_error '{"members": {"alice\n": {}}}' "成员名 alice 不合法" "校验: 名字末尾带换行"
 cp_expect_error '{"members": {"alice": {}, "Alice": {}}}' "只差大小写：alice,Alice" "校验: 只差大小写"
 cp_expect_error '{"members": {"john-a": {}, "john-b": {}}}' "成员 john-a,john-b 名字的第一段相同" "校验: 订阅键冲突"
 cp_expect_error '{"members": {"alice": 1}}' "成员 alice 的值必须是对象" "校验: 成员不是对象"
@@ -777,6 +788,7 @@ assert_equals '{"alice":[0],"bob":[0,7]}|{"bob":[7]}|{}' \
     "$(carpoolMissingRequired "${_cpMembers}" ",0,7,12,")|$(carpoolMissingRequired "${_cpMembers}" ",7,12,")|$(carpoolMissingRequired "${_cpMembers}" ",1,12,")" \
     "缺的必选协议: 只列写了数组、缺了本机装着的 0 / 7 的成员，\"all\" 与没写的不列，没装的不要求"
 cp_expect_error '{"members": {"alice": {"uuid": "nope"}}}' "成员 alice 的 uuid 格式不合法" "校验: uuid 格式"
+cp_expect_error '{"members": {"alice": {"uuid": "550e8400-e29b-41d4-a716-446655440000\n"}}}' "成员 alice 的 uuid 格式不合法" "校验: uuid 末尾带换行"
 cp_expect_error '{"members": {"alice": {"uuid": "550e8400-e29b-41d4-a716-446655440000"}, "bob": {"uuid": "550e8400-e29b-41d4-a716-446655440000"}}}' "成员 alice,bob 使用了同一个 uuid" "校验: 两人同 uuid"
 cp_expect_error '{"members": {"alice": {"uuid": "550e8400-e29b-41d4-a716-446655440000"}}}' "成员 alice 的 uuid 已被不归拼车管的账号使用" "校验: uuid 撞上外部账号" ",0,7,12," '{"dave":"550e8400-e29b-41d4-a716-446655440000"}'
 cp_expect_error '{"members": {"bob": {}}}' "成员 bob 与不归拼车管的账号 bob-laptop 名字的第一段相同" "校验: 订阅键撞上外部账号（停用时的占位会盖掉他的订阅）" ",0,7,12," '{"bob-laptop":"x"}'

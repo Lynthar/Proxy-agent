@@ -64,16 +64,6 @@ carpoolSubscribeKey() {
     printf '%s\n' "${1%%-*}"
 }
 
-# carpoolIsValidMemberName NAME → 0=合法。与 customUserEmail 同一正则
-carpoolIsValidMemberName() {
-    [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._@+-]{0,63}$ ]]
-}
-
-# carpoolIsValidUUID UUID → 0=8-4-4-4-12 位十六进制
-carpoolIsValidUUID() {
-    [[ "$1" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]
-}
-
 # carpoolMetered ID → 0 = 拼车计量这个协议：Xray 自己承载的入站，即 Xray 的可装清单。6/9 在 Xray 内核下跑在 sing-box sidecar，v2ray_api 计不到
 carpoolMetered() {
     protocolInstallableOn 1 "$1"
@@ -206,7 +196,7 @@ carpoolValidateMembers() {
           else empty end ),
         ( if (.members | type) != "object" then "NO_MEMBERS\t" else
             .members as $m
-            | ( $m | keys_unsorted[] | select(test("^[A-Za-z0-9][A-Za-z0-9._@+-]{0,63}$") | not) | "BAD_NAME\t\(.)" ),
+            | ( $m | keys_unsorted[] | select(test("\\A[A-Za-z0-9][A-Za-z0-9._@+-]{0,63}\\z") | not) | "BAD_NAME\t\(.)" ),
               ( [$m | keys_unsorted[]] | group_by(ascii_downcase) | .[] | select(length > 1) | "DUP_NAME_CASE\t\(join(","))" ),
               ( [$m | keys_unsorted[]] | group_by(split("-")[0]) | .[] | select(length > 1) | "DUP_SUB_KEY\t\(join(","))" ),
               ( $m | keys_unsorted[] as $name | $foreign | keys_unsorted[]
@@ -230,7 +220,7 @@ carpoolValidateMembers() {
                       else empty end ),
                     ( [$memberUuids | to_entries[] | select(.key != $name and ($v.uuid | type) == "string"
                         and ((.value // "") | tostring | ascii_downcase) == ($v.uuid | ascii_downcase)) | .key] as $holders
-                      | if $v.uuid != null and (($v.uuid | type) != "string" or ($v.uuid | test("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$") | not)) then "BAD_UUID\t\($name)"
+                      | if $v.uuid != null and (($v.uuid | type) != "string" or ($v.uuid | test("\\A[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\\z") | not)) then "BAD_UUID\t\($name)"
                       elif ($v.uuid | type) == "string" and ([$foreign | to_entries[] | select(.key != $name) | .value] | index($v.uuid)) != null then "UUID_TAKEN\t\($name)"
                       elif ($holders | length) > 0 then "UUID_TAKEN_MEMBER\t\($name)\t\($holders[0])"
                       else empty end )
