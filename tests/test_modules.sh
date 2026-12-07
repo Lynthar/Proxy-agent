@@ -708,6 +708,10 @@ assert_equals '["alice","bob","carol"]|["alice","carol"]' \
 cp_expect_error '{"members": {"alice": {"protocols": [7, 12]}}}' "protocols 必须包含已安装的协议 0" "校验: 0 必含"
 cp_expect_error '{"members": {"alice": {"protocols": [0, 12]}}}' "protocols 必须包含已安装的协议 7" "校验: 7 必含"
 assert_equals "0" "$(printf '%s\n' '{"members": {"alice": {"protocols": [1, 12]}}}' > "${_cpMembers}"; carpoolValidateMembers "${_cpMembers}" ",1,12,"; echo $?)" "校验: 没装 0/7 时就不要求它们"
+printf '%s\n' '{"members": {"alice": {"protocols": [7, 12]}, "bob": {"protocols": [12]}, "carol": {}, "dave": {"protocols": "all"}, "erin": {"protocols": [0, 7]}}}' > "${_cpMembers}"
+assert_equals '{"alice":[0],"bob":[0,7]}|{"bob":[7]}|{}' \
+    "$(carpoolMissingRequired "${_cpMembers}" ",0,7,12,")|$(carpoolMissingRequired "${_cpMembers}" ",7,12,")|$(carpoolMissingRequired "${_cpMembers}" ",1,12,")" \
+    "缺的必选协议: 只列写了数组、缺了本机装着的 0 / 7 的成员，\"all\" 与没写的不列，没装的不要求"
 cp_expect_error '{"members": {"alice": {"uuid": "nope"}}}' "成员 alice 的 uuid 格式不合法" "校验: uuid 格式"
 cp_expect_error '{"members": {"alice": {"uuid": "550e8400-e29b-41d4-a716-446655440000"}, "bob": {"uuid": "550e8400-e29b-41d4-a716-446655440000"}}}' "成员 alice,bob 使用了同一个 uuid" "校验: 两人同 uuid"
 cp_expect_error '{"members": {"alice": {"uuid": "550e8400-e29b-41d4-a716-446655440000"}}}' "成员 alice 的 uuid 已被不归拼车管的账号使用" "校验: uuid 撞上外部账号" ",0,7,12," '{"dave":"550e8400-e29b-41d4-a716-446655440000"}'
@@ -760,6 +764,11 @@ assert_equals "2147483648" "$(jq -r '.members.bob.quotaBytes' <<<"${_cpNorm}")" 
 assert_equals "[0,7]" "$(jq -c '.members.bob.protocols' <<<"${_cpNorm}")" "carpoolNormalizeMembers: 显式 protocols 去重排序"
 assert_equals "null|31" "$(printf '%s\n' '{"members": {"alice": {}, "bob": {"resetDay": 31}}}' > "${_cpMembers}"; carpoolNormalizeMembers "${_cpMembers}" | jq -r '"\(.members.alice.resetDay)|\(.members.bob.resetDay)"')" \
     "carpoolNormalizeMembers: 成员没写 resetDay 记 null（跟全局），写了原样"
+printf '%s\n' '{"resetDay": 9.0, "members": {"alice": {"resetDay": 9.0}, "bob": {}}}' > "${_cpMembers}"
+_cpNorm9=$(carpoolNormalizeMembers "${_cpMembers}")
+assert_equals "9|9|null|2026-12-09|2026-11-09" \
+    "$(jq -r '"\(.resetDay)|\(.members.alice.resetDay)|\(.members.bob.resetDay)"' <<<"${_cpNorm9}")|$(carpoolPeriodStart 2026-12-10 "$(jq -r '.resetDay' <<<"${_cpNorm9}")")|$(carpoolPeriodStart 2026-12-05 "$(jq -r '.members.alice.resetDay' <<<"${_cpNorm9}")")" \
+    "carpoolNormalizeMembers: 全局与成员的 resetDay 写成 9.0 都取整成 9，拼出的周期起点是正常日期（jq 1.7 会把 9.0 原样拼成 2026-12-9.0）"
 printf '%s\n' '{"notify": {"digestHour": null, "label": "L"}, "members": {}}' > "${_cpMembers}"
 assert_equals "null|L" "$(carpoolNormalizeMembers "${_cpMembers}" | jq -r '.notify | "\(.digestHour)|\(.label)"')" "carpoolNormalizeMembers: digestHour null（关闭）保留为 null"
 assert_equals 'both|{"sizeGB":0,"warnPercent":85,"interface":""}' "$(carpoolNormalizeMembers "${_cpMembers}" | jq -r '"\(.billing)|\(.plan | tojson)"')" "carpoolNormalizeMembers: 口径默认 both，套餐默认 0（不提醒）/ 85% / 自动找网卡"

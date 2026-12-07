@@ -288,14 +288,23 @@ carpoolPendingProtocols() {
       | select(type == "array") | .[] | select(. as $p | $installed | index($p) | not) | "\($name)\t\(.)"' "$1" 2>/dev/null
 }
 
-# carpoolNormalizeMembers FILE → 默认值填好、配额换成字节的 JSON；先过校验再调。成员没写 resetDay 记 null，跟全局的走。protocols 省略即 "all"，原样保留到对账时再按已装解析：
+# carpoolMissingRequired FILE INSTALLED → {成员名: [缺的协议 ID]}：写了协议数组、却没写本机装着的 0 / 7 的成员，即校验报 PROTOCOL_REQUIRED 的那些；都不缺输出 {}
+carpoolMissingRequired() {
+    jq -c --argjson installed "$(carpoolInstalledProtocolsJson "$2")" '
+      [ (.members // {}) | to_entries[] | select((.value | type) == "object" and (.value.protocols | type) == "array")
+        | .value.protocols as $p
+        | {key, value: [[0, 7][] | select(. as $id | ($installed | index($id)) != null and ($p | index($id)) == null)]}
+        | select(.value != []) ] | from_entries' "$1" 2>/dev/null
+}
+
+# carpoolNormalizeMembers FILE → 默认值填好、配额换成字节的 JSON；先过校验再调。成员没写 resetDay 记 null，跟全局的走；两种 resetDay 都取整，jq 1.7 会把 9.0 原样拼进日期。protocols 省略即 "all"，原样保留到对账时再按已装解析：
 # 在这里展开就冻结成当时的已装集合，之后再装的协议会把成员全剔出去。digestHour 为 null 表示关闭，保留 null；
 # 口径不写按 both：多算只是成员提前停，少算是整机被服务商限速
 carpoolNormalizeMembers() {
     jq -c --arg defaultLabel "$(t CARPOOL_DEFAULT_LABEL)" '
       (.notify // {}) as $n | (.plan // {}) as $p
       | {
-          resetDay: (.resetDay // 1),
+          resetDay: ((.resetDay // 1) | floor),
           notify: {
             label: ($n.label // $defaultLabel),
             warnPercent: ($n.warnPercent // 80),
@@ -309,7 +318,7 @@ carpoolNormalizeMembers() {
             expire: (.expire // ""),
             protocols: (if (.protocols // "all") == "all" then "all" else (.protocols | unique) end),
             uuid: (.uuid // ""),
-            resetDay: (.resetDay // null)
+            resetDay: (if .resetDay != null then (.resetDay | floor) else null end)
           }))
         }' "$1"
 }

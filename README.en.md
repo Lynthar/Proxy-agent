@@ -77,8 +77,7 @@ Description: Multi-Protocol Proxy Script
 ==============================================================
 ```
 
-For historical reasons, 11, 13, 14 and 15 are gaps left by removed or hidden
-entries.
+For historical reasons, 11, 13, 14 and 15 are gaps left by removed entries.
 
 Four subcommands run and exit without entering the menu:
 

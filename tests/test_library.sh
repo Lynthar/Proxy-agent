@@ -157,10 +157,28 @@ if ! grep -qF 'SHA256' "$WORK/boot-bad.err" || grep -qF '[bootstrap] 拉取完�
     cat "$WORK/boot-bad.err" >&2
     exit 1
 fi
+# 安装根里某个模块坏了又拉不到：坏文件被删、这次没加载，不能往下跑。这三个模块没有函数在自检清单里，
+# 少了 constants.sh 整套路径常量是空的。用只读的 doctor 入口：检查失效时这一条跑下去也不写盘
+mkdir -p "$WORK/broken"
+cp "$ROOT/install.sh" "$WORK/broken/"
+for module in constants i18n system-detect; do
+    rm -rf "$WORK/broken/lib" "$WORK/broken/shell"
+    cp -r "$ROOT/lib" "$ROOT/shell" "$WORK/broken/"
+    echo 'if then' > "$WORK/broken/lib/$module.sh"
+    if (PROXY_AGENT_DIR="$WORK/broken" bash "$WORK/broken/install.sh" doctor </dev/null >/dev/null 2>"$WORK/boot-broken.err"); then
+        echo "install.sh ran without lib/$module.sh" >&2
+        exit 1
+    fi
+    if ! grep -F '[FATAL]' "$WORK/boot-broken.err" | grep -qF "$module.sh"; then
+        echo "a module that could not be loaded ($module.sh) must be fatal and named" >&2
+        cat "$WORK/boot-broken.err" >&2
+        exit 1
+    fi
+done
 # 直接执行时统一成 umask 022（root 的 umask 严时 nginx 读不到新建的订阅），子进程看到的就是它
 if [[ ! -s "$WORK/calls-nolib" ]] || awk '$2 != "0022"' "$WORK/calls-nolib" | grep -q .; then
     echo 'executed install.sh should run with umask 022' >&2
     cat "$WORK/calls-nolib" >&2
     exit 1
 fi
-echo '15 library loading cases passed'
+echo '18 library loading cases passed'

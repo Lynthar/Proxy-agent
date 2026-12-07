@@ -223,15 +223,17 @@ if [[ -z "${_lib_health_ok}" && -z "${PROXY_AGENT_NO_BOOTSTRAP:-}" ]]; then
     fi
 fi
 
-# 加载模块（如果存在）
-if [[ -d "${_LIB_DIR}" ]]; then
-    for _module in "${_LIB_MODULES[@]}"; do
-        if [[ -f "${_LIB_DIR}/${_module}.sh" ]]; then
-            # shellcheck source=/dev/null
-            source "${_LIB_DIR}/${_module}.sh"
-        fi
-    done
-fi
+# 加载模块。文件不在的记下，随下面的自检一起报：constants / i18n / system-detect 没有函数在自检清单里，
+# 少了它们脚本照样往下跑，常量全空，rm -rf ${XRAY_DIR}/* 这类就指向了根目录
+_missing_lib_fns=()
+for _module in "${_LIB_MODULES[@]}"; do
+    if [[ -f "${_LIB_DIR}/${_module}.sh" ]]; then
+        # shellcheck source=/dev/null
+        source "${_LIB_DIR}/${_module}.sh"
+    else
+        _missing_lib_fns+=("${_module}.sh")
+    fi
+done
 
 # 模块加载自检：install.sh 直接调用、且无 inline 兜底的 lib 函数清单。
 # 这些缺一个，脚本就会在中后段以"版本过低"/"链式信息写入失败"/"协议列表为空"
@@ -246,7 +248,6 @@ _required_lib_fns=(
     carpoolJudge
     topoRenderHtml
 )
-_missing_lib_fns=()
 for _fn in "${_required_lib_fns[@]}"; do
     if ! declare -F "${_fn}" >/dev/null 2>&1; then
         _missing_lib_fns+=("${_fn}")
@@ -255,8 +256,8 @@ done
 if [[ ${#_missing_lib_fns[@]} -gt 0 ]]; then
     # echoContent 在本文件后段才定义；这里用裸 printf，确保自检在任何
     # 加载状态下都能打印诊断。
-    printf '\033[31m[FATAL] 未能加载 lib/ 模块，缺失关键函数: %s\033[0m\n' "${_missing_lib_fns[*]}" >&2
-    printf '\033[31m[FATAL] Failed to load lib/ modules. Missing required functions: %s\033[0m\n' "${_missing_lib_fns[*]}" >&2
+    printf '\033[31m[FATAL] 未能加载 lib/ 模块，缺失模块或关键函数: %s\033[0m\n' "${_missing_lib_fns[*]}" >&2
+    printf '\033[31m[FATAL] Failed to load lib/ modules. Missing modules or required functions: %s\033[0m\n' "${_missing_lib_fns[*]}" >&2
     printf '\033[33m已查找路径 / Tried paths:\n  - %s/lib\n  - %s\033[0m\n' "${_SCRIPT_DIR}" "${_LIB_FALLBACK_DIR}" >&2
     printf '\033[33m请确认 lib/ 目录与 install.sh 同级，或位于 %s。\033[0m\n' "${_LIB_FALLBACK_DIR}" >&2
     printf '\033[33mEnsure lib/ is co-located with install.sh, or installed under %s.\033[0m\n' "${_LIB_FALLBACK_DIR}" >&2
@@ -268,6 +269,12 @@ fi
 _SCRIPT_OWN_LIB=
 if [[ "${_LIB_DIR}" == "${_SCRIPT_DIR}/lib" ]]; then
     _SCRIPT_OWN_LIB=1
+fi
+# 过期重新自举没拉到、这次沿用的是安装根里上次装的 lib：aliasInstall 见到它就不把这份脚本落进安装根。
+# 落进去的话那里从此是新脚本配旧 lib，再从安装根跑不算过期，不会重新自举
+_SCRIPT_STALE_LIB=
+if [[ -n "${_lib_stale}" && -z "${_boot_ok:-}" ]]; then
+    _SCRIPT_STALE_LIB=1
 fi
 
 # 清理临时变量
@@ -371,11 +378,13 @@ compareVersions() {
 # checkForUpdates → 0 = 有新版本（LATEST_VERSION 导出给菜单头）。一天最多查一次，查到的版本与没查到（空文件）都进缓存：
 # GitHub 不通时不必每次打开菜单都等满 curl 超时。手动更新入口（updateV2RayAgent）直接调 getLatestReleaseVersion，不走缓存
 checkForUpdates() {
-    local latestVersion= cacheMtime
+    local latestVersion= cacheMtime now
     local cacheFile="${PROXY_AGENT_DIR}/latest_version_cache"
 
+    now=$(date +%s)
     cacheMtime=$(stat -c %Y "${cacheFile}" 2>/dev/null) || cacheMtime=
-    if [[ -n "${cacheMtime}" ]] && (($(date +%s) - cacheMtime < 86400)); then
+    # 缓存时间在未来（时钟曾经超前）算过期，不然它一直当新鲜、再也不查
+    if [[ -n "${cacheMtime}" ]] && ((cacheMtime <= now && now - cacheMtime < 86400)); then
         latestVersion=$(cat "${cacheFile}")
     else
         latestVersion=$(getLatestReleaseVersion)
@@ -852,9 +861,6 @@ initVar() {
     # 当前的个性化安装方式 01234
     currentInstallProtocolType=
 
-    # 当前alpn的顺序
-    currentAlpn=
-
     # 前置类型
     frontingType=
 
@@ -952,10 +958,6 @@ initVar() {
     # tls安装失败后尝试的次数
     installTLSCount=
 
-    # BTPanel状态
-    #	BTPanelStatus=
-    # 宝塔域名
-    btDomain=
     # nginx配置文件路径
     nginxConfigPath=/etc/nginx/conf.d/
     nginxStaticPath=/usr/share/nginx/html/
@@ -1361,86 +1363,6 @@ readInstallProtocolType() {
     fi
 }
 
-# 检查是否安装宝塔
-checkBTPanel() {
-    if [[ -n $(pgrep -f "BT-Panel") ]]; then
-        # 读取域名
-        if [[ -d '/www/server/panel/vhost/cert/' && -n $(find /www/server/panel/vhost/cert/*/fullchain.pem) ]]; then
-            if [[ -z "${currentHost}" ]]; then
-                echoContent skyBlue "\n读取宝塔配置\n"
-
-                find /www/server/panel/vhost/cert/*/fullchain.pem | awk -F "[/]" '{print $7}' | awk '{print NR""":"$0}'
-
-                read -r -p "请输入编号选择:" selectBTDomain
-            else
-                selectBTDomain=$(find /www/server/panel/vhost/cert/*/fullchain.pem | awk -F "[/]" '{print $7}' | awk '{print NR""":"$0}' | grep "${currentHost}" | cut -d ":" -f 1)
-            fi
-
-            if [[ -n "${selectBTDomain}" ]]; then
-                btDomain=$(find /www/server/panel/vhost/cert/*/fullchain.pem | awk -F "[/]" '{print $7}' | awk '{print NR""":"$0}' | grep -e "^${selectBTDomain}:" | cut -d ":" -f 2)
-
-                if [[ -z "${btDomain}" ]]; then
-                    echoContent red " ---> 选择错误，请重新选择"
-                    checkBTPanel
-                else
-                    domain=${btDomain}
-                    if [[ ! -f "${TLS_DIR}/${btDomain}.crt" && ! -f "${TLS_DIR}/${btDomain}.key" ]]; then
-                        ln -s "/www/server/panel/vhost/cert/${btDomain}/fullchain.pem" "${TLS_DIR}/${btDomain}.crt"
-                        ln -s "/www/server/panel/vhost/cert/${btDomain}/privkey.pem" "${TLS_DIR}/${btDomain}.key"
-                    fi
-
-                    nginxStaticPath="/www/wwwroot/${btDomain}/html/"
-
-                    mkdir -p "/www/wwwroot/${btDomain}/html/"
-
-                    if [[ -f "/www/wwwroot/${btDomain}/.user.ini" ]]; then
-                        chattr -i "/www/wwwroot/${btDomain}/.user.ini"
-                    fi
-                    nginxConfigPath="/www/server/panel/vhost/nginx/"
-                fi
-            else
-                echoContent red " ---> 选择错误，请重新选择"
-                checkBTPanel
-            fi
-        fi
-    fi
-}
-check1Panel() {
-    if [[ -n $(pgrep -f "1panel") ]]; then
-        # 读取域名
-        if [[ -d '/opt/1panel/apps/openresty/openresty/www/sites/' && -n $(find /opt/1panel/apps/openresty/openresty/www/sites/*/ssl/fullchain.pem) ]]; then
-            if [[ -z "${currentHost}" ]]; then
-                echoContent skyBlue "\n读取1Panel配置\n"
-
-                find /opt/1panel/apps/openresty/openresty/www/sites/*/ssl/fullchain.pem | awk -F "[/]" '{print $9}' | awk '{print NR""":"$0}'
-
-                read -r -p "请输入编号选择:" selectBTDomain
-            else
-                selectBTDomain=$(find /opt/1panel/apps/openresty/openresty/www/sites/*/ssl/fullchain.pem | awk -F "[/]" '{print $9}' | awk '{print NR""":"$0}' | grep "${currentHost}" | cut -d ":" -f 1)
-            fi
-
-            if [[ -n "${selectBTDomain}" ]]; then
-                btDomain=$(find /opt/1panel/apps/openresty/openresty/www/sites/*/ssl/fullchain.pem | awk -F "[/]" '{print $9}' | awk '{print NR""":"$0}' | grep "${selectBTDomain}:" | cut -d ":" -f 2)
-
-                if [[ -z "${btDomain}" ]]; then
-                    echoContent red " ---> 选择错误，请重新选择"
-                    check1Panel
-                else
-                    domain=${btDomain}
-                    if [[ ! -f "${TLS_DIR}/${btDomain}.crt" && ! -f "${TLS_DIR}/${btDomain}.key" ]]; then
-                        ln -s "/opt/1panel/apps/openresty/openresty/www/sites/${btDomain}/ssl/fullchain.pem" "${TLS_DIR}/${btDomain}.crt"
-                        ln -s "/opt/1panel/apps/openresty/openresty/www/sites/${btDomain}/ssl/privkey.pem" "${TLS_DIR}/${btDomain}.key"
-                    fi
-
-                    nginxStaticPath="/opt/1panel/apps/openresty/openresty/www/sites/${btDomain}/index/"
-                fi
-            else
-                echoContent red " ---> 选择错误，请重新选择"
-                check1Panel
-            fi
-        fi
-    fi
-}
 # debPackageInstalled NAME → 0=这个 deb 包装着。不经管道问 dpkg-query：pipefail 开着，`dpkg -l | grep -q` 里 grep 一命中就退出，
 # dpkg 还在写就被 SIGPIPE 打断，整条管道算失败，装着也判成没装，后面的放行端口就静默跳过了
 debPackageInstalled() {
@@ -1454,7 +1376,9 @@ allowPort() {
     local sourceIP=$3 handled=
     # 如果防火墙启动状态则添加相应的开放端口
     if debPackageInstalled ufw || rc-update show 2>/dev/null | grep ufw >/dev/null; then
-        if ufw status | grep "Status: active" >/dev/null; then
+        # ufw 的输出跟着会话语言翻译（中文是「状态： 激活」），要解析的调用都带 LC_ALL=C LANGUAGE=C：
+        # 它走 Python 的 gettext，LANGUAGE 压过 LC_ALL，只设 LC_ALL=C 照样是中文
+        if LC_ALL=C LANGUAGE=C ufw status | grep "Status: active" >/dev/null; then
             handled=true
             # 不先 grep 查重（ufw 自己跳过已有的同一条）：443/tcp 是 8443/tcp 的子串，按子串查会把没放行的端口当成已放行
             if [[ -n "${sourceIP}" ]]; then
@@ -1654,8 +1578,8 @@ allowPortIptables() {
 # 没有在用的防火墙、默认放行、firewalld 默认区 target 是 ACCEPT（trusted）都返回 1。判断顺序必须与 allowPort 一致
 firewallDefaultDenies() {
     if debPackageInstalled ufw || rc-update show 2>/dev/null | grep ufw >/dev/null; then
-        ufw status verbose 2>/dev/null | grep "Status: active" >/dev/null || return 1
-        ufw status verbose | grep -E "Default: (deny|reject) \(incoming\)" >/dev/null
+        LC_ALL=C LANGUAGE=C ufw status verbose 2>/dev/null | grep "Status: active" >/dev/null || return 1
+        LC_ALL=C LANGUAGE=C ufw status verbose | grep -E "Default: (deny|reject) \(incoming\)" >/dev/null
     elif systemctl status firewalld 2>/dev/null | grep "active (running)" >/dev/null; then
         [[ "$(firewall-cmd --permanent --zone="$(firewall-cmd --get-default-zone)" --get-target 2>/dev/null)" != "ACCEPT" ]]
     elif command -v nft >/dev/null 2>&1 && systemctl is-active --quiet nftables 2>/dev/null; then
@@ -1703,7 +1627,9 @@ offerUfw() {
     if [[ -f "${nginxConfigPath}http_redirect.conf" ]] || grep -s "^Le_Webroot='no'" "$HOME"/.acme.sh/*/*.conf >/dev/null; then
         ours+=$'\n80/tcp'
     fi
-    others=$(externalListeners | awk -v skip=" $(tr '\n' ' ' <<<"${sshPorts}") " -v ours=" $(tr '\n' ' ' <<<"${ours}") " '{
+    # 出口 / 中继收链路的端口不在协议入站里：不列进「别的程序在听」，放行时照向导的写法另加（限了来源的带来源）
+    chainPort=$(jq -r '.inbounds[0].listen_port // empty' "${SINGBOX_FRAGMENT_DIR}/chain_inbound.json" 2>/dev/null)
+    others=$(externalListeners | awk -v skip=" $(tr '\n' ' ' <<<"${sshPorts}") " -v ours=" $(tr '\n' ' ' <<<"${ours}") ${chainPort:+${chainPort}/tcp }" '{
         split($1, p, "/"); if (index(skip, " " p[1] " ") || index(ours, " " $1 " ")) next; print
     }')
     echoContent yellow "\n$(t UFW_OFFER "${sshPorts//$'\n'/, }")"
@@ -1719,9 +1645,7 @@ offerUfw() {
     fi
     ufw default deny incoming >/dev/null
     ufw default allow outgoing >/dev/null
-    # 出口 / 中继收链路的端口不在协议入站里，照向导放行它时的写法另加（限了来源的带来源）
     rules=$(sed 's|$|/tcp|' <<<"${sshPorts}"; printf '%s\n' "${ours}")
-    chainPort=$(jq -r '.inbounds[0].listen_port // empty' "${SINGBOX_FRAGMENT_DIR}/chain_inbound.json" 2>/dev/null)
     chainSource=$(chainInboundAllowedIP)
     if [[ -n "${chainPort}" && -n "${chainSource}" ]]; then
         rules+=$'\n'"from ${chainSource} to any port ${chainPort} proto tcp"
@@ -1737,7 +1661,7 @@ offerUfw() {
             return 0
         fi
     done <<<"${rules}"
-    if ufw --force enable >/dev/null 2>&1 && ufw status | grep "Status: active" >/dev/null; then
+    if ufw --force enable >/dev/null 2>&1 && LC_ALL=C LANGUAGE=C ufw status | grep "Status: active" >/dev/null; then
         echoContent green " ---> $(t UFW_ENABLED "${sshPorts//$'\n'/, }")"
     else
         # 启用失败时 ufw 只把开关改回 no，已加载的规则留在内核里、INPUT 策略停在 DROP，不关掉入站就被半套规则挡着
@@ -1936,7 +1860,8 @@ readConfigHostPathUUID() {
                 currentHost=$(grep 'server_name' <${nginxConfigPath}sing_box_VMess_HTTPUpgrade.conf | awk '{print $2}')
                 currentHost=${currentHost//;/}
             fi
-            currentUUID=$(jq -r .inbounds[0].users[0].uuid ${configPath}${frontingType}.json)
+            # 4 / 6 / 10 / 13 / 16 的凭据在 password 里：只读 uuid 会得到字面 null，被当成有现成账号沿用下去
+            currentUUID=$(jq -r '.inbounds[0].users[0] | .uuid // .password // empty' "${configPath}${frontingType}.json")
             currentClients=$(jq -r .inbounds[0].users ${configPath}${frontingType}.json)
         elif [[ -n "${frontingTypeReality}" ]]; then
             currentUUID=$(jq -r .inbounds[0].users[0].uuid ${configPath}${frontingTypeReality}.json)
@@ -2495,17 +2420,15 @@ checkPortOpen() {
     local checkPortOpenResult=
     allowPort "${port}"
 
-    if [[ -z "${btDomain}" ]]; then
+    handleNginx stop
+    # 初始化nginx配置
+    touch ${nginxConfigPath}checkPortOpen.conf
+    local listenIPv6PortConfig=
 
-        handleNginx stop
-        # 初始化nginx配置
-        touch ${nginxConfigPath}checkPortOpen.conf
-        local listenIPv6PortConfig=
-
-        if [[ -n $(curl -s -6 -m 4 https://www.cloudflare.com/cdn-cgi/trace | grep "ip" | cut -d "=" -f 2) ]]; then
-            listenIPv6PortConfig="listen [::]:${port};"
-        fi
-        cat <<EOF >${nginxConfigPath}checkPortOpen.conf
+    if [[ -n $(curl -s -6 -m 4 https://www.cloudflare.com/cdn-cgi/trace | grep "ip" | cut -d "=" -f 2) ]]; then
+        listenIPv6PortConfig="listen [::]:${port};"
+    fi
+    cat <<EOF >${nginxConfigPath}checkPortOpen.conf
 server {
     listen ${port};
     ${listenIPv6PortConfig}
@@ -2523,34 +2446,33 @@ server {
     }
 }
 EOF
-        # 子 shell 接住 handleNginx 的退出才删得掉临时配置：留着它，之后每次起 nginx 都多听这个端口
-        if ! (handleNginx start); then
-            rm "${nginxConfigPath}checkPortOpen.conf"
-            exit 1
-        fi
-        # 检查域名+端口的开放
-        checkPortOpenResult=$(curl -s -m 10 "http://${domain}:${port}/checkPort")
-        localIP=$(curl -s -m 10 "http://${domain}:${port}/ip")
+    # 子 shell 接住 handleNginx 的退出才删得掉临时配置：留着它，之后每次起 nginx 都多听这个端口
+    if ! (handleNginx start); then
         rm "${nginxConfigPath}checkPortOpen.conf"
-        handleNginx stop
-        if [[ "${checkPortOpenResult}" == "fjkvymb6len" ]]; then
-            echoContent green " ---> 检测到${port}端口已开放"
-        else
-            echoContent green " ---> 未检测到${port}端口开放，退出安装"
-            if echo "${checkPortOpenResult}" | grep -q "cloudflare"; then
-                echoContent yellow " ---> 请关闭云朵后等待三分钟重新尝试"
-            else
-                if [[ -z "${checkPortOpenResult}" ]]; then
-                    echoContent red " ---> 请检查是否有网页防火墙，比如Oracle等云服务商"
-                    echoContent red " ---> 检查是否自己安装过nginx并且有配置冲突，可以尝试DD纯净系统后重新尝试"
-                else
-                    echoContent red " ---> 错误日志：${checkPortOpenResult}，请将此错误日志通过issues提交反馈"
-                fi
-            fi
-            exit 1
-        fi
-        checkIP "${localIP}"
+        exit 1
     fi
+    # 检查域名+端口的开放
+    checkPortOpenResult=$(curl -s -m 10 "http://${domain}:${port}/checkPort")
+    localIP=$(curl -s -m 10 "http://${domain}:${port}/ip")
+    rm "${nginxConfigPath}checkPortOpen.conf"
+    handleNginx stop
+    if [[ "${checkPortOpenResult}" == "fjkvymb6len" ]]; then
+        echoContent green " ---> 检测到${port}端口已开放"
+    else
+        echoContent green " ---> 未检测到${port}端口开放，退出安装"
+        if echo "${checkPortOpenResult}" | grep -q "cloudflare"; then
+            echoContent yellow " ---> 请关闭云朵后等待三分钟重新尝试"
+        else
+            if [[ -z "${checkPortOpenResult}" ]]; then
+                echoContent red " ---> 请检查是否有网页防火墙，比如Oracle等云服务商"
+                echoContent red " ---> 检查是否自己安装过nginx并且有配置冲突，可以尝试DD纯净系统后重新尝试"
+            else
+                echoContent red " ---> 错误日志：${checkPortOpenResult}，请将此错误日志通过issues提交反馈"
+            fi
+        fi
+        exit 1
+    fi
+    checkIP "${localIP}"
 }
 
 # 初始化Nginx申请证书配置
@@ -2707,11 +2629,11 @@ EOF
 }
 
 # writeHttpRedirectNginxConf → 80 上把域名 301 到 https（跳到哪见 httpRedirectTarget），和普通网站一样。nginx 须已停：80 是否空闲靠它判
-# 只给 Xray 的 0 用（443 背后有伪装站）；宝塔 / 1Panel 自己管 80，80 被别的程序占着也不写，免得 nginx 整个起不来
+# 只给 Xray 的 0 用（443 背后有伪装站）；80 被别的程序占着就不写，免得 nginx 整个起不来
 writeHttpRedirectNginxConf() {
     local conf="${nginxConfigPath}http_redirect.conf" listen="listen 80;" target
     rm -f "${conf}"
-    if [[ -n "${btDomain}" || "${port}" == "80" ]]; then
+    if [[ "${port}" == "80" ]]; then
         return 0
     fi
     if portListed 80 "$(listeningPorts tcp)"; then
@@ -2994,26 +2916,18 @@ customPortFunction() {
     if [[ -z "${currentPort}" || -z "${reuseLastPort}" ]]; then
         echo
 
-        if [[ -n "${btDomain}" ]]; then
-            echoContent yellow "请输入 ${name} 的端口[不可与BT Panel/1Panel端口相同，回车随机]"
-            # 回车随机生成 10000-30000；输入需为合法端口
-            readValidPort "端口:" port "RANDOM" 10000 30000 || exit 1
-        else
-            # 0 优先：KEEP 只列 0 自己（又被跳过），别的协议的旧端口都不算占用——它们都在 0 之后重配，撞上的会被改走。
-            # 这样带域名的 Xray 不论先装过什么，0 都拿 443，和全新安装的布局一致
-            port=$(pickInboundPort 0 "" "${XRAY_CONF_DIR}" ",0," "")
-            if [[ "${port}" == "${xrayVLESSRealityPort}" ]]; then
-                handleXray stop
-            fi
+        # 0 优先：KEEP 只列 0 自己（又被跳过），别的协议的旧端口都不算占用——它们都在 0 之后重配，撞上的会被改走。
+        # 这样带域名的 Xray 不论先装过什么，0 都拿 443，和全新安装的布局一致
+        port=$(pickInboundPort 0 "" "${XRAY_CONF_DIR}" ",0," "")
+        if [[ "${port}" == "${xrayVLESSRealityPort}" ]]; then
+            handleXray stop
         fi
 
         allowPort "${port}"
         echoContent yellow "\n ---> ${name} 端口: ${port}"
-        if [[ -z "${btDomain}" ]]; then
-            checkDNSIP "${domain}"
-            removeNginxDefaultConf
-            checkPortOpen "${port}" "${domain}"
-        fi
+        checkDNSIP "${domain}"
+        removeNginxDefaultConf
+        checkPortOpen "${port}" "${domain}"
     fi
 }
 
@@ -3432,7 +3346,8 @@ blogSitePersonalize() {
 
     printf '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="%s" fill="#%02x%02x%02x"/><text x="32" y="45" font-family="Arial,Helvetica,sans-serif" font-size="38" font-weight="700" text-anchor="middle" fill="#fff">%s</text></svg>\n' \
         "$(randomNum 6 24)" "$(randomNum 20 150)" "$(randomNum 40 170)" "$(randomNum 90 230)" "${brand:0:1}" >"${dir}/${iconName}"
-    rm -f "${dir}/favicon.ico" "${dir}/apple-touch-icon.png"
+    # 上一版模板带的 sitemap.xml 里是原来的站名与 pages/ 路径，上面不改它；新的 robots.txt 也不指向它，删掉
+    rm -f "${dir}/favicon.ico" "${dir}/apple-touch-icon.png" "${dir}/sitemap.xml"
 
     read -r -a pool <<<"/api/ /admin/ /private/ /account/ /search /tmp/ /cgi-bin/ /internal/ /checkout/ /login /assets/cache/ /user/"
     disallow=$(printf '%s\n' "${pool[@]}" | awk -v seed="$(randomNum 1 99999)" 'BEGIN { srand(seed) } { print rand() "\t" $0 }' | sort | cut -f2 | head -n "$(randomNum 1 4)")
@@ -3478,7 +3393,10 @@ blogSiteLay() {
     blogSitePersonalize "${src}" && personalized=personalized
     rm -rf "${nginxStaticPath}"*
     mkdir -p "${nginxStaticPath}"
-    cp -rf "${src}/"* "${nginxStaticPath}"
+    if ! cp -rf "${src}/"* "${nginxStaticPath}"; then
+        rm -rf "${tempDir}"
+        return 1
+    fi
     blogSiteMark "${name}" "${personalized}"
     rm -rf "${tempDir}"
     return 0
@@ -3495,7 +3413,10 @@ ensureBlogSitePersonalized() {
     tempDir=$(mktemp -d /tmp/website-examples.XXXXXX) || return 0
     if cp -rf "${nginxStaticPath%/}"/* "${tempDir}/" && blogSitePersonalize "${tempDir}"; then
         rm -rf "${nginxStaticPath%/}"/*
-        cp -rf "${tempDir}"/* "${nginxStaticPath%/}/"
+        if ! cp -rf "${tempDir}"/* "${nginxStaticPath%/}/"; then
+            rm -rf "${tempDir}"
+            return 1
+        fi
         blogSiteMark "${template}" personalized
         echoContent yellow " ---> $(t BLOG_PERSONALIZED)"
     fi
@@ -3591,7 +3512,7 @@ handleNginx() {
         fi
         sleep 0.5
 
-        if [[ -z ${btDomain} && -n $(nginxPids) ]]; then
+        if [[ -n $(nginxPids) ]]; then
             nginxPids | xargs kill -9
         fi
         echoContent green " ---> Nginx关闭成功"
@@ -3627,16 +3548,14 @@ crontabReplace() {
 
 # 定时任务更新tls证书。cron 行带 PROXY_AGENT_DIR 前缀：脚本不记住安装根，非默认根的机器 cron 里才找得到自己
 installCronTLS() {
-    if [[ -z "${btDomain}" ]]; then
-        echoContent skyBlue "\n进度 $1/${totalProgress} : 添加定时维护证书"
-        # 只换掉自己的 RenewTLS 行与 v2ray-agent / acme.sh 的遗留行，别的行（含 UpdateGeo）原样保留
-        if ! crontabReplace "30 1 * * * PROXY_AGENT_DIR=${PROXY_AGENT_DIR} /bin/bash ${PROXY_AGENT_DIR}/install.sh RenewTLS >> ${PROXY_AGENT_DIR}/crontab_tls.log 2>&1" \
-            "${PROXY_AGENT_DIR}/install.sh RenewTLS" "v2ray-agent" "acme.sh"; then
-            echoContent yellow " ---> $(t CRON_ADD_FAILED)"
-            return 0
-        fi
-        echoContent green "\n ---> 添加定时维护证书成功"
+    echoContent skyBlue "\n进度 $1/${totalProgress} : 添加定时维护证书"
+    # 只换掉自己的 RenewTLS 行与 v2ray-agent / acme.sh 的遗留行，别的行（含 UpdateGeo）原样保留
+    if ! crontabReplace "30 1 * * * PROXY_AGENT_DIR=${PROXY_AGENT_DIR} /bin/bash ${PROXY_AGENT_DIR}/install.sh RenewTLS >> ${PROXY_AGENT_DIR}/crontab_tls.log 2>&1" \
+        "${PROXY_AGENT_DIR}/install.sh RenewTLS" "v2ray-agent" "acme.sh"; then
+        echoContent yellow " ---> $(t CRON_ADD_FAILED)"
+        return 0
     fi
+    echoContent green "\n ---> 添加定时维护证书成功"
 }
 # 定时任务更新geo文件
 installCronUpdateGeo() {
@@ -4078,6 +3997,8 @@ installXray() {
                 mv -f ${XRAY_BIN} "${xrayUpgradeBakBin}"
                 if installXray "$1" "$2"; then
                     rm -f "${xrayUpgradeBakBin}"
+                    # 内层开头读不到挪走的二进制：带旁挂 sing-box 的机器会被读成 sing-box 内核，安装态要重读
+                    readInstallType
                     return 0
                 fi
                 mv -f "${xrayUpgradeBakBin}" ${XRAY_BIN}
@@ -4225,6 +4146,17 @@ updateGeoSite() {
     echoContent green " ---> 更新完毕"
 }
 
+# coreUpgradeRecover → 升级内核是先把旧二进制挪成 .update-bak 再下载，下载中被 Ctrl-C 或掉线打断就没人放回：在跑的进程一重启
+# 就起不来，菜单读成没装。二进制不在而备份在时放回去。只在进菜单时调：升级途中的递归正是靠二进制不在才走下载那一支
+coreUpgradeRecover() {
+    local bin
+    for bin in "${XRAY_BIN}" "${SINGBOX_BIN}"; do
+        if [[ ! -e "${bin}" && -f "${bin}.update-bak" ]] && mv -f "${bin}.update-bak" "${bin}"; then
+            echoContent yellow " ---> $(t UPDATE_CORE_INTERRUPTED_RESTORED "${bin}")"
+        fi
+    done
+}
+
 # 更新Xray
 # 下载/校验全部通过前不停服务、不动旧二进制；失败或新内核起不来时从 xray.update-bak 恢复。
 # 调用侧先 mv 旧二进制到 .update-bak（而非 rm），让本分支的失败路径有东西可恢复。
@@ -4368,6 +4300,8 @@ ensureOpenrcNofile() {
     local script="/etc/init.d/$1"
     [[ -f "${script}" ]] || return 0
     grep -F 'rc_ulimit' "${script}" >/dev/null && return 0
+    # 手改过的脚本可能不以换行结尾：直接追加会粘在最后一行上，脚本语法错、服务起不来
+    [[ -z "$(tail -c 1 "${script}")" ]] || printf '\n' >>"${script}"
     printf '%s\n' "${OPENRC_NOFILE_LINE}" >>"${script}"
 }
 
@@ -5104,8 +5038,9 @@ initXrayClients() {
     local users="[]"
     local user uuid email
     while read -r user; do
-        uuid=$(echo "${user}" | jq -r '.id // .uuid')
-        email=$(echo "${user}" | jq -r '.email // .name')
+        # 从 sing-box 内核换过来时名单是它那边的形状：trojan / hysteria2 / anytls / naive 的凭据在 password，naive 的名字在 username
+        uuid=$(echo "${user}" | jq -r '.id // .uuid // .password')
+        email=$(echo "${user}" | jq -r '.email // .name // .username')
         # 只剥最后一段 "-协议后缀"（后缀不含连字符）。按第一个连字符切会把含连字符的
         # 用户名与默认 email（完整 UUID）截断成第一段，每次 remap 都改写存量用户身份
         email="${email%-*}"
@@ -6222,7 +6157,7 @@ singBoxMergeConfig() {
         fi
     done
     if [[ ${_orphanCleaned} -eq 1 ]]; then
-        echoContent yellow " ---> 已移除已废弃的「域名黑名单」配置片段（功能已下线，详见用户指南升级与迁移提示）"
+        echoContent yellow " ---> 已移除已废弃的「域名黑名单」配置片段（功能已下线，详见用户指南「从旧版本升级」里的「域名黑名单（旧菜单 15）下线」）"
     fi
 
     # 一次性迁移：outbound 的 domain_strategy（1.12 弃用、1.14 移除）换成等价的
@@ -6373,6 +6308,8 @@ readInstallAccount() {
             customEmail="$(echo "${uuid}" | cut -d "-" -f 1)-VLESS_TCP/TLS_Vision"
             break
         elif [[ "${customEmail}" =~ ^[A-Za-z0-9][A-Za-z0-9._@+-]{0,63}$ ]]; then
+            # 和默认名一样带协议后缀：写入站时按最后一个 - 剥后缀，不带的话 my-phone 会变成 my
+            customEmail="${customEmail}-VLESS_TCP/TLS_Vision"
             break
         fi
         echoContent red " ---> email 格式非法，仅允许字母数字及 . _ @ + -，长度 1-64"
@@ -6812,13 +6749,14 @@ EOF
         rm ${XRAY_CONF_DIR}/08_VLESS_vision_gRPC_inbounds.json >/dev/null 2>&1
     fi
 
-    # Hysteria2（Xray 原生）：证书用 0 的域名，masquerade 用伪装站（宝塔 / 1Panel 的目录是用户自己的站点，不配）
+    # Hysteria2（Xray 原生）：证书用 0 的域名，masquerade 用伪装站
     local hy17File="${XRAY_CONF_DIR}/17_hysteria_inbounds.json"
     if echo "${selectCustomInstallType}" | grep -q ",17," || [[ "$1" == "all" ]]; then
         if ! xrayHysteriaSupported; then
             echoContent yellow " ---> $(t HY2_XRAY_TOO_OLD "$(xrayInstalledVersion)" "${HYSTERIA_XRAY_MIN_VERSION}")"
-        elif [[ -z "${3:-}" ]] && ! hysteriaSidecarConfirm; then
-            # 没答应换：这次不装 17，旁挂的 6 连同它自己的账号原样留着。留着 17 的文件，随后的 cleanUp 会照样把 6 删掉
+        elif [[ -z "${3:-}" && "${previousCoreKind:-}" != "2" ]] && ! hysteriaSidecarConfirm; then
+            # 没答应换：这次不装 17，旁挂的 6 连同它自己的账号原样留着。留着 17 的文件，随后的 cleanUp 会照样把 6 删掉。
+            # 从 sing-box 内核换过来时不问：它的 6 随整套协议一起删，答否也留不住
             rm -f "${hy17File}"
             echoContent yellow " ---> $(t HY2_MIGRATE_SKIPPED)"
         else
@@ -6826,11 +6764,7 @@ EOF
             local hy17OldPort=${hysteria2InboundPort} hy17Site= hy17Json=
             initXrayHysteriaPort "${portKeep}" "${portSkip}"
             initHysteria2Network xray
-            if [[ -z "${btDomain}" ]]; then
-                hy17Site=${nginxStaticPath%/}
-            else
-                echoContent yellow " ---> $(t HY2_MASQUERADE_NONE)"
-            fi
+            hy17Site=${nginxStaticPath%/}
             if ! hy17Json=$(hysteriaXrayInboundJson "${hysteria17Port}" "$(initXrayClients 17)" "${domain}" \
                 "${hysteria2ClientDownloadSpeed}" "${hysteria2ClientUploadSpeed}" \
                 "${hysteria2ObfsType}" "${hysteria2ObfsPassword}" "${hy17Site}") ||
@@ -7083,16 +7017,13 @@ EOF
         echoContent green "\n ---> Hysteria2端口：${result[-1]}"
         initHysteria2Network
 
-        # masquerade 用伪装站的静态文件，sing-box 内核没装过就先装一个。宝塔 / 1Panel 的目录是用户自己的站点，
-        # 可能有 PHP 源码，文件服务器会原样吐出去，所以不配
+        # masquerade 用伪装站的静态文件，sing-box 内核没装过就先装一个
         local hysteria2SiteDir= hysteria2Json=
-        if [[ -z "${btDomain}" ]]; then
-            if ! blogSiteTemplate >/dev/null; then
-                nginxBlog
-            fi
-            if blogSiteTemplate >/dev/null; then
-                hysteria2SiteDir=${nginxStaticPath%/}
-            fi
+        if ! blogSiteTemplate >/dev/null; then
+            nginxBlog
+        fi
+        if blogSiteTemplate >/dev/null; then
+            hysteria2SiteDir=${nginxStaticPath%/}
         fi
         if [[ -z "${hysteria2SiteDir}" ]]; then
             echoContent yellow " ---> $(t HY2_MASQUERADE_NONE)"
@@ -8455,10 +8386,11 @@ addCorePort() {
         find ${configPath} -name "*dokodemodoor*" | grep -v "hysteria" | awk -F "[c][o][n][f][/]" '{print $2}' | awk -F "[_]" '{print $4}' | awk -F "[.]" '{print ""NR""":"$1}'
         exit 0
     elif [[ "${selectNewPortType}" == "2" ]]; then
+        sidecarReloadGuard || exit 1
         read -r -p "请输入端口号:" newPort
-        read -r -p "请输入默认的端口号，同时会更改订阅端口以及节点端口，[回车]默认443:" defaultPort
+        read -r -p "请输入默认的端口号，同时会更改订阅端口以及节点端口，[回车]不改原来的默认端口:" defaultPort
 
-        # defaultPort 校验：必须 1-65535 整数（空表示用默认 443）。非法直接退出，
+        # defaultPort 校验：必须 1-65535 整数（空表示不改原来的默认端口）。非法直接退出，
         # 不进 find 删除阶段——避免内插非法字符干扰文件匹配。
         if [[ -n "${defaultPort}" ]] && { ! [[ "${defaultPort}" =~ ^[1-9][0-9]{0,4}$ ]] || (( defaultPort > 65535 )); }; then
             echoContent red " ---> 默认端口非法: ${defaultPort}（必须 1-65535 整数）"
@@ -8547,6 +8479,7 @@ EOF
             addCorePort
         fi
     elif [[ "${selectNewPortType}" == "3" ]]; then
+        sidecarReloadGuard || exit 1
         find ${configPath} -name "*dokodemodoor*" | grep -v "hysteria" | awk -F "[c][o][n][f][/]" '{print $2}' | awk -F "[_]" '{print $4}' | awk -F "[.]" '{print ""NR""":"$1}'
         read -r -p "请输入要删除的端口编号:" portIndex
         # 编号必须是正整数：非法输入拦在匹配之外，避免元字符误匹配
@@ -8625,7 +8558,7 @@ removeOwnFirewallRules() {
 # reportUninstallLeftovers → 列出还留在系统里、脚本不敢删的东西（可能是用户自己的配置），只列确实存在的
 reportUninstallLeftovers() {
     local lines=()
-    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep "Status: active" >/dev/null; then
+    if command -v ufw >/dev/null 2>&1 && LC_ALL=C LANGUAGE=C ufw status 2>/dev/null | grep "Status: active" >/dev/null; then
         lines+=("$(t UNINSTALL_LEFT_UFW)")
     fi
     if systemctl is-active --quiet firewalld 2>/dev/null; then
@@ -8652,6 +8585,11 @@ reportUninstallLeftovers() {
     if command -v nginx >/dev/null 2>&1; then
         lines+=("$(t UNINSTALL_LEFT_NGINX)")
     fi
+    local sysctlFile sysctlFiles=()
+    for sysctlFile in /etc/sysctl.d/99-proxy-agent-bbr.conf /etc/sysctl.d/99-proxy-agent-tcp.conf; do
+        [[ -f "${sysctlFile}" ]] && sysctlFiles+=("${sysctlFile}")
+    done
+    [[ ${#sysctlFiles[@]} -gt 0 ]] && lines+=("$(t UNINSTALL_LEFT_SYSCTL "${sysctlFiles[*]}")")
     if [[ -d "${HOME}/.acme.sh" ]]; then
         lines+=("$(t UNINSTALL_LEFT_ACME "${HOME}/.acme.sh" "${HOME}/.acme.sh" "${HOME}/.acme.sh")")
     fi
@@ -8791,10 +8729,10 @@ customUserEmail() {
             exit 1
         fi
         echo
+        # 回车取 UUID 的第一段，同样过下面的查重：名字会出现在拼车页面与通知里，整个 UUID 就是凭据
         if [[ -z "${currentCustomEmail}" ]]; then
-            currentCustomEmail="${currentCustomUUID}"
+            currentCustomEmail="${currentCustomUUID%%-*}"
             echoContent yellow "email: ${currentCustomEmail}\n"
-            return 0
         fi
         retried=1
         # 格式校验：只允许字母数字与 . _ @ + -，长度 1-64
@@ -9258,11 +9196,12 @@ carpoolWritePlaceholders() {
     done < <(jq -r '.members | to_entries[] | select(.value.status == "disabled") | "\(.key)\t\(.value.reason)"' <<<"$1")
 }
 
-# carpoolRefreshSubscribe → 有人恢复后重建订阅文件；只在订阅已装且 salt 已存在时调，否则 subscribe 在 cron 下会交互
+# carpoolRefreshSubscribe → 有人恢复后重建订阅文件；只在订阅已装且 salt 已存在时调，否则 subscribe 在 cron 下会交互。
+# 返回 subscribe 的结果：非 0 是没建全（取不到本机地址、sing-box 模板拉不到）
 carpoolRefreshSubscribe() {
     readNginxSubscribe
     [[ -n "${subscribePort}" && -s "${SUBSCRIBE_LOCAL_DIR}/subscribeSalt" ]] || return 0
-    subscribe false true >/dev/null 2>&1 || true
+    subscribe false true >/dev/null 2>&1
 }
 
 # carpoolJudgeAndWrite STATE TODAY NOW [EXTRA_EVENTS] → 判定、记事件（EXTRA 在前）、写 state，输出 events；调用方持锁
@@ -9333,8 +9272,9 @@ carpoolSettle() {
         reloadCore
     fi
     stale=$(jq -r '.subscribeStale // 0' <<<"${state}")
-    if [[ "${stale}" != "0" ]]; then
-        carpoolRefreshSubscribe
+    # 没建全就留着标记、下个 tick 再建：清掉的话恢复的人订阅一直停在占位。子 shell 是因为 subscribe 里
+    # nginx 起不来是 exit 1，直接调的话这个 tick 到不了下面的页面、用量头与通知
+    if [[ "${stale}" != "0" ]] && (carpoolRefreshSubscribe); then
         carpoolSubscribeSettled "${stale}"
     fi
     carpoolRenderPages
@@ -9537,6 +9477,38 @@ removeSubscriptionFiles() {
     done
 }
 
+# carpoolFixRequiredProtocols STATE → 成员的协议数组缺了本机装着的 0 / 7、文件别处都没问题时，在终端上列出谁缺哪个、问一次，答 y 补进 members.json。
+# 0=补上了；没缺、不在终端、还有别的错、车主不补都返回 1 且文件不动，调用方之后照常校验、报错。
+# STATE 给校验用（已删的名字、成员凭据），没有旧 state 传 {}
+carpoolFixRequiredProtocols() {
+    local installed missing map foreign fixed check name id answer
+    installed=$(scanInstalledProtocols "${XRAY_CONF_DIR}")
+    missing=$(carpoolMissingRequired "${CARPOOL_MEMBERS_FILE}" "${installed}")
+    if [[ -z "${missing}" || "${missing}" == "{}" ]] || ! stdinIsTty; then
+        return 1
+    fi
+    map=$(carpoolCurrentClientsMap) || return 1
+    foreign=$(carpoolForeignAccounts "$(jq -c '{members: (.members // {})}' "${CARPOOL_MEMBERS_FILE}")" "${map}") || return 1
+    fixed=$(jq --argjson add "${missing}" '.members |= with_entries(if $add[.key] then .value.protocols = ((.value.protocols + $add[.key]) | unique) else . end)' "${CARPOOL_MEMBERS_FILE}") || return 1
+    check=$(mktemp "${CARPOOL_DIR}/.members.check.XXXXXX") || return 1
+    if ! jsonWriteFile "${check}" "${fixed}" false \
+        || ! carpoolValidateMembers "${check}" "${installed}" "${foreign}" "$(carpoolRetiredNames "$1")" "$(carpoolMemberUuids "$1")" >/dev/null; then
+        rm -f "${check}"
+        return 1
+    fi
+    rm -f "${check}"
+    while IFS=$'\t' read -r name id; do
+        [[ -n "${name}" ]] && echoContent yellow " ---> $(t CARPOOL_ERR_PROTOCOL_REQUIRED "${name}" "${id}")"
+    done < <(jq -r 'to_entries[] | .key as $n | .value[] | "\($n)\t\(.)"' <<<"${missing}")
+    read -r -p "$(t CARPOOL_REQUIRED_FIX_CONFIRM)" answer
+    isYesInput "${answer}" || return 1
+    if ! jsonWriteFile "${CARPOOL_MEMBERS_FILE}" "${fixed}" false; then
+        echoContent red " ---> $(t CARPOOL_ENSURE_WRITE_FAILED "${CARPOOL_MEMBERS_FILE}")"
+        return 1
+    fi
+    echoContent green " ---> $(t CARPOOL_REQUIRED_FIXED "${CARPOOL_MEMBERS_FILE}")"
+}
+
 # carpoolEnable → 检查 → 没有 members.json 就按现有账号播种 → 写 state → reloadCore（start 钩子写片段、cron 行、对账）→ 第一次 tick
 # carpoolConfirmReenable MERGED_STATE ACCOUNTS → 重开前把客户端看得见的改动列出来、逐项确认：0=照常开启，1=不在 tty 上（已报错），2=车主取消
 # 关闭期间在菜单里删掉、改过的账号，state 还记着旧凭据；不问就开，删掉的人会带着旧 UUID 回来
@@ -9580,6 +9552,7 @@ carpoolEnable() {
         return 0
     fi
     carpoolCheckPrerequisites || return 1
+    sidecarReloadGuard || return 1
     mkdir -p "${CARPOOL_DIR}" && chmod 700 "${CARPOOL_DIR}"
     installed=$(scanInstalledProtocols "${XRAY_CONF_DIR}")
     map=$(carpoolCurrentClientsMap) || return 1
@@ -9597,6 +9570,7 @@ carpoolEnable() {
         retired=$(carpoolRetiredNames "${oldState}")
         memberUuids=$(carpoolMemberUuids "${oldState}")
     fi
+    carpoolFixRequiredProtocols "${oldState:-"{}"}"
     if ! errors=$(carpoolValidateMembers "${CARPOOL_MEMBERS_FILE}" "${installed}" "$(carpoolForeignAccounts "${fileMembers}" "${map}")" "${retired}" "${memberUuids}"); then
         echoContent red " ---> $(t CARPOOL_MEMBERS_INVALID "${CARPOOL_MEMBERS_FILE}")"
         echo "${errors}"
@@ -9614,8 +9588,9 @@ carpoolEnable() {
             return 0
         fi
         [[ ${rc} -eq 0 ]] || return 1
-        # 之前关过：沿用计数；旧的 apiPort 被别人占了就换一个
-        state=$(jq -c '.enabled = true' <<<"${oldState}")
+        # 之前关过：成员的用量从零重新记。关着的那段没有计量，沿用的话跨过重置日又改了日子时上个周期的用量带进新周期，
+        # 超额的人一开就被停。订阅记成待重建：放回的人、改回的 UUID 不重建就还是关着时的样子。旧的 apiPort 被别人占了就换一个
+        state=$(carpoolSubscribeStaleMark "$(carpoolResetUsageState "$(jq -c '.enabled = true' <<<"${oldState}")")")
         if portListed "$(jq -r '.apiPort' <<<"${state}")" "$(listeningPorts tcp)"; then
             apiPort=$(carpoolPickApiPort) || { echoContent red " ---> $(t CARPOOL_API_PORT_FAILED)"; return 1; }
             state=$(jq -c --argjson p "${apiPort}" '.apiPort = $p' <<<"${state}")
@@ -9650,6 +9625,9 @@ carpoolEnable() {
     fi
     carpoolTick
     echoContent green " ---> $(t CARPOOL_ENABLED)"
+    if [[ -n "${oldState}" ]]; then
+        echoContent yellow " ---> $(t CARPOOL_REENABLE_USAGE_RESET)"
+    fi
     echoContent yellow " ---> $(t CARPOOL_ENABLED_HINT "${CARPOOL_MEMBERS_FILE}")"
 }
 
@@ -9726,6 +9704,7 @@ carpoolApply() {
     map=$(carpoolCurrentClientsMap) || return 1
     fileMembers=$(jq -c '{members: (.members // {})}' "${CARPOOL_MEMBERS_FILE}" 2>/dev/null) || fileMembers='{"members": {}}'
     state=$(carpoolReadState) || return 1
+    carpoolFixRequiredProtocols "${state}"
     if ! errors=$(carpoolValidateMembers "${CARPOOL_MEMBERS_FILE}" "${installed}" "$(carpoolForeignAccounts "${fileMembers}" "${map}")" "$(carpoolRetiredNames "${state}")" "$(carpoolMemberUuids "${state}")"); then
         echoContent red " ---> $(t CARPOOL_MEMBERS_INVALID "${CARPOOL_MEMBERS_FILE}")"
         echo "${errors}"
@@ -10159,6 +10138,7 @@ carpoolPageMenu() {
 carpoolMembersClean() {
     local state pending
     state=$(carpoolReadState) || return 1
+    carpoolFixRequiredProtocols "${state}"
     pending=$(carpoolPendingText "${state}")
     [[ -z "${pending}" ]] && return 0
     echoContent yellow " ---> ${pending}"
@@ -10661,6 +10641,11 @@ rollbackScript() {
     local sourcePath="${selected#*:}"
 
     echoContent yellow "\n选择: ${sourcePath}"
+    # 残缺的本地快照不回：换进去的只有它有的那几样，安装根成了新旧混搭
+    if [[ "${sourceType}" == "local" ]] && [[ ! -f "${sourcePath}/install.sh" || ! -d "${sourcePath}/lib" ]]; then
+        echoContent red " ---> $(t SCRIPT_ROLLBACK_INCOMPLETE "${sourcePath}")"
+        return 1
+    fi
 
     # 确认回退
     read -r -p "$(t SCRIPT_ROLLBACK_CONFIRM) [y/n]: " confirmRollback
@@ -10810,6 +10795,9 @@ scriptVersionMenu() {
         fi
         echoContent skyBlue "=============================================================="
         ;;
+    *)
+        menu
+        ;;
     esac
 }
 
@@ -10919,8 +10907,12 @@ enableBBR() {
     fi
     lines=("net.ipv4.tcp_congestion_control = bbr")
     [[ -n "${oldQdisc}" ]] && lines=("net.core.default_qdisc = fq" "${lines[@]}")
-    if ! printf '%s\n' "${lines[@]}" >"${file}" \
-        || ! sysctl -p "${file}" >/dev/null 2>&1 \
+    if ! printf '%s\n' "${lines[@]}" >"${file}"; then
+        rm -f "${file}"
+        echoContent red " ---> $(t BBR_WRITE_FAILED "${file}")"
+        return 1
+    fi
+    if ! sysctl -p "${file}" >/dev/null 2>&1 \
         || [[ "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)" != "bbr" ]]; then
         rm -f "${file}"
         [[ -n "${oldQdisc}" ]] && sysctl -w "net.core.default_qdisc=${oldQdisc}" >/dev/null 2>&1
@@ -11187,6 +11179,8 @@ aliasInstall() {
     local src="${_SCRIPT_DIR}/install.sh"
     [[ -f "${src}" && -d "${PROXY_AGENT_DIR}" ]] || return 0
     [[ "$(cd "${_SCRIPT_DIR}" && pwd -P)" == "$(cd "${PROXY_AGENT_DIR}" && pwd -P)" ]] && return 0
+    # 这次用的是安装根里上次装的 lib（见 _SCRIPT_STALE_LIB）：那里的旧脚本和它配套，留着；下次拉得到时整套换
+    [[ -n "${_SCRIPT_STALE_LIB}" && -f "${PROXY_AGENT_DIR}/install.sh" ]] && return 0
     if grep -Eq "作者[:：]Lynthar|Proxy-agent" "${src}"; then
         # 和更新、回滚走同一条落地的路（抄成 .new 再改名）：原地覆盖会改到定时任务正在读的那份脚本，抄到一半失败留下半新半旧的一套。
         # 同级的 lib/ 是这次加载的那份（clone 的目录）才整套换；不是的话只换脚本，那个目录未必是本项目的，整个换进去模块就没了
@@ -11728,7 +11722,7 @@ chainReleasePort() {
     removeOwnFirewallRules "$1/tcp"
     revokePort "$1" tcp "$2" && return 0
     [[ "$1" == "${3:-}" ]] && return 0
-    if { command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep "Status: active" >/dev/null; } ||
+    if { command -v ufw >/dev/null 2>&1 && LC_ALL=C LANGUAGE=C ufw status 2>/dev/null | grep "Status: active" >/dev/null; } ||
         systemctl is-active --quiet firewalld 2>/dev/null; then
         echoContent yellow " ---> $(t CHAIN_PORT_RULE_NOT_FOUND "$1")"
     fi
@@ -13215,32 +13209,42 @@ setupMultiChainEntry() {
     if [[ "${configMode}" == "2" ]] && ! chainRefuseRemoteOnExit; then
         return 1
     fi
+    # Xray 那一跳跟旧表一起拆、路由当场重新生成：向导被 Ctrl-C 或掉线打断时到不了下面的收尾，
+    # 线留着的话下次重载 Xray 把所有人交给一条已经删掉的桥。新表配成时由 finalizeMultiChainConfig 重新接上
+    local xrayWasWired=
     if [[ -n "${reconfigure}" ]]; then
         rm -f ${CHAIN_MULTI_INFO}
         rm -f ${SINGBOX_FRAGMENT_DIR}/chain_outbound_*.json
         rm -f ${SINGBOX_FRAGMENT_DIR}/chain_route.json
         rm -f ${SINGBOX_FRAGMENT_DIR}/chain_ruleset.json
         rm -f ${SINGBOX_FRAGMENT_DIR}/chain_bridge_inbound.json
+        if [[ -f "${XRAY_CONF_DIR}/chain_outbound.json" ]]; then
+            rm -f "${XRAY_CONF_DIR}/chain_outbound.json"
+            writeXrayRouting
+            xrayWasWired=1
+        fi
     fi
     if [[ "${configMode}" == "1" ]]; then
         setupMultiChainInteractive || rc=$?
     else
         setupMultiChainBatch || rc=$?
     fi
-    # 旧出口表清了、新的一条都没配成：Xray 还接着那条已经不在的桥，拆掉；留着的话下次重启它所有人断线。
+    # 旧出口表清了、新的一条都没配成：在跑的内核还按旧配置把流量交给旧出口（Xray 还接着那条桥），重载换成清过的那份。
     # 出口机清表时把收链路流量的 chain_route.json 也删了，重新生成：没有它那一路少了 sniff、地址族策略和解析器
     local settle=
     if [[ ${rc} -ne 0 && ! -f "${CHAIN_MULTI_INFO}" ]]; then
-        if [[ -f "${XRAY_CONF_DIR}/chain_outbound.json" ]]; then
+        if [[ -n "${xrayWasWired}" || -f "${XRAY_CONF_DIR}/chain_outbound.json" ]]; then
             rm -f "${XRAY_CONF_DIR}/chain_outbound.json"
             echoContent yellow " ---> $(t CHAIN_REMOVE_XRAY_DONE)"
             settle=1
         fi
-        if [[ -n "${reconfigure}" ]] && chainIsExitMachine; then
-            if ! generateMultiChainRouteConfig || ! singBoxMergeConfig; then
-                echoContent yellow " ---> $(t CHAIN_EXIT_ROUTE_REBUILD_WARN)"
-            fi
+        if [[ -n "${reconfigure}" ]]; then
             settle=1
+            if chainIsExitMachine; then
+                if ! generateMultiChainRouteConfig || ! singBoxMergeConfig; then
+                    echoContent yellow " ---> $(t CHAIN_EXIT_ROUTE_REBUILD_WARN)"
+                fi
+            fi
         fi
     fi
     if [[ -n "${settle}" ]]; then
@@ -15175,9 +15179,10 @@ _linkQueryGet() {
     done <<<"$1&"
 }
 
-# _linkRefuse FIELD VALUE → 说明这个节点用不了，返回 1。走 stderr：调用方用 $() 只收节点 JSON
+# _linkRefuse FIELD VALUE → 说明这个节点用不了，返回 1。走 stderr：调用方用 $() 只收节点 JSON。
+# VALUE 来自链接，去掉控制字符与反斜杠再打印：echo -e 会把 \033 当控制序列、遇到 \c 截掉后半句
 _linkRefuse() {
-    echoContent red " ---> $(t EXT_LINK_REFUSED "$1" "$2")" >&2
+    echoContent red " ---> $(t EXT_LINK_REFUSED "$1" "$(printf '%s' "$2" | tr -d '[:cntrl:]\\')")" >&2
     return 1
 }
 
@@ -15829,6 +15834,14 @@ sidecarBlocksReload() {
     [[ "${coreKind}" == "1" ]] && xrayDaemonRunning && singBoxDaemonRunning && singBoxWanted && ! singBoxMergeConfig
 }
 
+# sidecarReloadGuard → 只改 Xray 配置、随后 reloadCore 的入口在落盘之前调，返回 1 就别改：旁挂的片段合并不出来时 reloadCore 一个内核都不动，
+# 改动留在盘上、在跑的还是旧的，下次 Xray 重启才单边生效（15 换了加密、Reality 换了密钥的话，手里的客户端全断）
+sidecarReloadGuard() {
+    sidecarBlocksReload || return 0
+    echoContent red " ---> $(t SIDECAR_MERGE_BLOCKS_CHANGE)"
+    return 1
+}
+
 reloadCore() {
     readInstallType
     # Xray 内核上 sing-box 是旁挂：片段里还有入站就跟着重启，一个都不剩就停掉并关掉自启——链式拆掉后不能留一条通到出口的桥
@@ -16038,21 +16051,13 @@ customXrayInstall() {
         totalProgress=12
         installAbortArm
         installTools 1
-        if [[ -n "${btDomain}" ]]; then
-            echoContent skyBlue "\n进度  3/${totalProgress} : 检测到宝塔面板/1Panel，跳过申请TLS步骤"
+        # 申请tls
+        if anyProtocolRequiresTLS "${selectCustomInstallType}"; then
+            initTLSNginxConfig 2
             handleXray stop
-            if anyProtocolRequiresTLS "${selectCustomInstallType}"; then
-                customPortFunction
-            fi
+            installTLS 3
         else
-            # 申请tls
-            if anyProtocolRequiresTLS "${selectCustomInstallType}"; then
-                initTLSNginxConfig 2
-                handleXray stop
-                installTLS 3
-            else
-                echoContent skyBlue "\n进度  2/${totalProgress} : 检测到仅安装Reality，跳过TLS证书步骤"
-            fi
+            echoContent skyBlue "\n进度  2/${totalProgress} : 检测到仅安装Reality，跳过TLS证书步骤"
         fi
 
         handleNginx stop
@@ -16060,11 +16065,7 @@ customXrayInstall() {
         if echo "${selectCustomInstallType}" | grep -qE ",1,|,2,|,3,|,5,|,12,|,15,"; then
             randomPathFunction 4
         fi
-        if [[ -n "${btDomain}" ]]; then
-            echoContent skyBlue "\n进度  6/${totalProgress} : 检测到宝塔面板/1Panel，跳过伪装网站"
-        else
-            nginxBlog 6
-        fi
+        nginxBlog 6
         if anyProtocolRequiresTLS "${selectCustomInstallType}"; then
             updateRedirectNginxConf
         fi
@@ -16223,16 +16224,10 @@ xrayCoreInstall() {
     totalProgress=12
     installAbortArm
     installTools 2
-    if [[ -n "${btDomain}" ]]; then
-        echoContent skyBlue "\n进度  3/${totalProgress} : 检测到宝塔面板/1Panel，跳过申请TLS步骤"
-        handleXray stop
-        customPortFunction
-    else
-        # 申请tls
-        initTLSNginxConfig 3
-        handleXray stop
-        installTLS 4
-    fi
+    # 申请tls
+    initTLSNginxConfig 3
+    handleXray stop
+    installTLS 4
 
     handleNginx stop
     randomPathFunction 5
@@ -16245,11 +16240,7 @@ xrayCoreInstall() {
     cleanUp singBoxProtocolsDel "${previousCoreKind}"
     syncSidecarTlsDomain
     installCronTLS 9
-    if [[ -n "${btDomain}" ]]; then
-        echoContent skyBlue "\n进度  11/${totalProgress} : 检测到宝塔面板/1Panel，跳过伪装网站"
-    else
-        nginxBlog 10
-    fi
+    nginxBlog 10
     updateRedirectNginxConf all
     # 端口自检停过旁挂的 sing-box（链式、6 / 9），重启要连它一起按片段拉回来，只起 Xray 会让它一直停着
     reloadCore
@@ -16270,16 +16261,10 @@ singBoxInstall() {
     installAbortArm
     installTools 2
 
-    if [[ -n "${btDomain}" ]]; then
-        echoContent skyBlue "\n进度  3/${totalProgress} : 检测到宝塔面板/1Panel，跳过申请TLS步骤"
-        handleXray stop
-        customPortFunction
-    else
-        # 申请tls
-        initTLSNginxConfig 3
-        handleXray stop
-        installTLS 4
-    fi
+    # 申请tls
+    initTLSNginxConfig 3
+    handleXray stop
+    installTLS 4
 
     handleNginx stop
 
@@ -17695,10 +17680,12 @@ subscribe() {
         if [[ -f "${CARPOOL_STATE_FILE}" ]]; then
             carpoolWritePlaceholders "$(carpoolReadState)"
         fi
-        # sing-box 那份没全建成（模板没拉到、哪个人没合成）就不记版本：留着的旧文件可能是新内核不认的写法，下次还要再建
-        if [[ -z "${singBoxSkipped}" ]]; then
-            echo "${SCRIPT_VERSION}" >"${SUBSCRIBE_BUILT_VERSION_FILE}"
+        # sing-box 那份没全建成（模板没拉到、哪个人没合成）就不记版本、返回 1：留着的旧文件可能是新内核不认的写法，
+        # 拼车里刚恢复的人那份还是占位，都要下次再建
+        if [[ -n "${singBoxSkipped}" ]]; then
+            return 1
         fi
+        echo "${SCRIPT_VERSION}" >"${SUBSCRIBE_BUILT_VERSION_FILE}"
     else
         echoContent red " ---> 未安装伪装站点，无法使用订阅服务"
     fi
@@ -17722,14 +17709,14 @@ remoteSubscribeCachePrune() {
 }
 
 # remoteSubscribeTake FORMAT BASEURL MD5 NAME ALIAS CACHE → 打印其他机器上这个人该并进来的节点（FORMAT 是 clashMeta / default / sing-box，已按别名改名）。
-# 返回 0：拉到了，存进 CACHE；1：对方答了但没有可用的（4xx、空、不是订阅），删掉 CACHE、不打印；
-# 2：没连上或对方出错（5xx），打印 CACHE 里上次拉到的；3：同 2，但没有 CACHE
+# 返回 0：拉到了，存进 CACHE；1：对方答了但没有可用的（404 即那台没有这个人，或 2xx 但空、不是订阅），删掉 CACHE、不打印；
+# 2：没拉到（没连上，或 2xx、404 以外的状态码，如 5xx、CDN / WAF / 限速给的 403、429），打印 CACHE 里上次拉到的；3：同 2，但没有 CACHE
 remoteSubscribeTake() {
     local format=$1 baseUrl=$2 emailMD5=$3 email=$4 alias=$5 cache=$6 path=$1 body code nodes=
     [[ "${format}" != "sing-box" ]] || path=sing-box_profiles
     body=$(mktemp) || return 3
     code=$(curl -s --connect-timeout 5 -m 20 -o "${body}" -w '%{http_code}' "${baseUrl}/s/${path}/${emailMD5}") || code=
-    if [[ "${code}" != [1-4]?? ]]; then
+    if [[ "${code}" != 2?? && "${code}" != 404 ]]; then
         rm -f "${body}"
         [[ -f "${cache}" ]] || return 3
         cat "${cache}"
@@ -17737,12 +17724,22 @@ remoteSubscribeTake() {
     fi
     if [[ "${code}" == 2?? && -s "${body}" ]] && ! grep -q nginx "${body}"; then
         case "${format}" in
-            clashMeta) nodes=$(sed -e '/proxies:/d' -e "s/\"${email}/\"${email}_${alias}/g" "${body}") ;;
+            # 只改节点的 name：账号名是 UUID 时，16 的 plugin-opts.password 也以它开头，改了就连不上
+            clashMeta) nodes=$(sed -e '/proxies:/d' -e "s/^\(  - name: \"\)${email}/\1${email}_${alias}/" "${body}") ;;
             default) nodes=$(base64 -d <"${body}" | sed "s/#${email}/#${email}_${alias}/g") || nodes= ;;
             sing-box)
-                nodes=$(<"${body}")
-                nodes=${nodes//tag\": \"${email}/tag\": \"${email}_${alias}}
-                jq -e 'type == "array"' <<<"${nodes}" >/dev/null 2>&1 || nodes=
+                # 每个标签都带上别名、detour 跟着改：只改账号名开头的话，16 的 st-<标签> 与停用成员的占位标签原样并进来，
+                # 和本机或另一台的重名，sing-box 整份配置拒收（改了名的 16 节点还会经本机那条 st- 出站去连）
+                nodes=$(jq -c --arg e "${email}" --arg a "${alias}" '
+                    def renamed: if startswith($e) then $e + "_" + $a + .[($e | length):]
+                        elif startswith("st-" + $e) then "st-" + $e + "_" + $a + .[(($e | length) + 3):]
+                        else . + "_" + $a end;
+                    if type != "array" then error("not a node list") else . end
+                    | ([.[] | objects | .tag | strings] | map({key: ., value: renamed}) | from_entries) as $names
+                    | map(if type != "object" then . else
+                        (if (.tag | type) == "string" then .tag = $names[.tag] else . end)
+                        | .detour as $d | if ($d | type) == "string" and ($names | has($d)) then .detour = $names[$d] else . end end)' \
+                    "${body}" 2>/dev/null) || nodes=
                 ;;
         esac
     fi
@@ -17794,49 +17791,6 @@ updateRemoteSubscribe() {
             esac
         done
     done < <(grep -v '^$' <"${SUBSCRIBE_REMOTE_DIR}/remoteSubscribeUrl")
-}
-
-# 切换alpn
-switchAlpn() {
-    echoContent skyBlue "\n功能 1/${totalProgress} : 切换alpn"
-    if [[ -z ${currentAlpn} ]]; then
-        echoContent red " ---> 无法读取alpn，请检查是否安装"
-        exit 1
-    fi
-
-    echoContent red "\n=============================================================="
-    echoContent green "当前alpn首位为:${currentAlpn}"
-    echoContent yellow "  1.当http/1.1首位时，trojan可用，gRPC部分客户端可用【客户端支持手动选择alpn的可用】"
-    echoContent yellow "  2.当h2首位时，gRPC可用，trojan部分客户端可用【客户端支持手动选择alpn的可用】"
-    echoContent yellow "  3.如客户端不支持手动更换alpn，建议使用此功能更改服务端alpn顺序，来使用相应的协议"
-    echoContent red "=============================================================="
-
-    if [[ "${currentAlpn}" == "http/1.1" ]]; then
-        echoContent yellow "1.切换alpn h2 首位"
-    elif [[ "${currentAlpn}" == "h2" ]]; then
-        echoContent yellow "1.切换alpn http/1.1 首位"
-    else
-        echoContent red '不符合'
-    fi
-
-    echoContent red "=============================================================="
-
-    read -r -p "请选择:" selectSwitchAlpnType
-    if [[ "${selectSwitchAlpnType}" == "1" && "${currentAlpn}" == "http/1.1" ]]; then
-
-        local frontingTypeJSON
-        frontingTypeJSON=$(jq -r ".inbounds[0].streamSettings.tlsSettings.alpn = [\"h2\",\"http/1.1\"]" ${configPath}${frontingType}.json)
-        echo "${frontingTypeJSON}" | jq . >${configPath}${frontingType}.json
-
-    elif [[ "${selectSwitchAlpnType}" == "1" && "${currentAlpn}" == "h2" ]]; then
-        local frontingTypeJSON
-        frontingTypeJSON=$(jq -r ".inbounds[0].streamSettings.tlsSettings.alpn =[\"http/1.1\",\"h2\"]" ${configPath}${frontingType}.json)
-        echo "${frontingTypeJSON}" | jq . >${configPath}${frontingType}.json
-    else
-        echoContent red " ---> 选择错误"
-        exit 1
-    fi
-    reloadCore
 }
 
 # 初始化realityKey
@@ -18128,6 +18082,7 @@ manageReality() {
         echoContent red "\n ---> 请先安装Reality协议，并确认已配置可用的 serverName/公钥。"
         exit 1
     fi
+    sidecarReloadGuard || exit 1
     # 本机有域名（TLS 入站的证书，或上次自偷的目标）就和安装流程一样问要不要拿它当目标；不问的话，自偷的机器走一次菜单 5 就回不去了
     domain=${currentHost}
     if [[ -z "${domain}" && -n "${realityDestHost}" ]]; then
@@ -18368,6 +18323,7 @@ xhttpTlsClientEncryption() {
 # 之后静默重建订阅；写入或校验不过就整份还原
 xhttpTlsSetEncryption() {
     local file="${XRAY_CONF_DIR}/15_VLESS_XHTTP_TLS_inbounds.json" settings key
+    sidecarReloadGuard || return 1
     if [[ "$1" == "on" ]]; then
         key=$(${XRAY_BIN} x25519 2>/dev/null | grep 'Private' | awk '{print $NF}')
         if [[ ! "${key}" =~ ^[A-Za-z0-9_-]{43}$ ]]; then
@@ -18453,7 +18409,8 @@ EOF
 # sing-box 版本管理
 singBoxVersionManageMenu() {
     echoContent skyBlue "\n进度  $1/${totalProgress} : sing-box 版本管理"
-    if [[ -z "${singBoxConfigPath}" ]]; then
+    # Xray 机上只为链式与分流跑的 sing-box 没有 6 / 9，singBoxConfigPath 是空的：看片段里有没有入站
+    if [[ -z "${singBoxConfigPath}" ]] && ! singBoxFragmentsHaveInbounds; then
         echoContent red " ---> 没有检测到安装程序，请执行脚本安装内容"
         menu
         exit 1
@@ -18465,7 +18422,7 @@ singBoxVersionManageMenu() {
     echoContent yellow "4.重启 sing-box"
     echoContent yellow "=============================================================="
     local logStatus=
-    if [[ -n "${singBoxConfigPath}" && -f "${singBoxConfigPath}log.json" && "$(jq -r .log.disabled "${singBoxConfigPath}log.json")" == "false" ]]; then
+    if [[ -f "${SINGBOX_FRAGMENT_DIR}/log.json" && "$(jq -r .log.disabled "${SINGBOX_FRAGMENT_DIR}/log.json")" == "false" ]]; then
         echoContent yellow "5.关闭日志"
         logStatus=true
     else
@@ -18477,8 +18434,8 @@ singBoxVersionManageMenu() {
     echoContent red "=============================================================="
 
     read -r -p "请选择:" selectSingBoxType
-    if [[ ! -f "${singBoxConfigPath}../box.log" ]]; then
-        touch "${singBoxConfigPath}../box.log" >/dev/null 2>&1
+    if [[ ! -f "${SINGBOX_CONF_DIR}/box.log" ]]; then
+        touch "${SINGBOX_CONF_DIR}/box.log" >/dev/null 2>&1
     fi
     if [[ "${selectSingBoxType}" == "1" ]]; then
         # 升级了的话 installSingBox 已在新版本上起过，没升级就不动
@@ -18492,10 +18449,10 @@ singBoxVersionManageMenu() {
     elif [[ "${selectSingBoxType}" == "5" ]]; then
         singBoxLog ${logStatus}
         if [[ "${logStatus}" == "false" ]]; then
-            tail -f "${singBoxConfigPath}../box.log"
+            tail -f "${SINGBOX_CONF_DIR}/box.log"
         fi
     elif [[ "${selectSingBoxType}" == "6" ]]; then
-        tail -f "${singBoxConfigPath}../box.log"
+        tail -f "${SINGBOX_CONF_DIR}/box.log"
     fi
 }
 
@@ -19271,10 +19228,10 @@ _doctorCheckFirewallPorts() {
 }
 
 # _doctorCheckNginxUpdate → nginx.org 源装的 nginx 不在系统自动安全更新的范围里：按本机现有的软件包索引比已装版本与可装的最新版。
-# 索引 7 天没刷新时「已是最新」不可信，改报索引旧了：这个源的 Release 文件每次 apt update 都换 ctime（内容没变也换）
+# 索引 7 天没刷新或根本没有时「已是最新」不可信，改报看不出来：这个源的 Release 文件每次 apt update 都换 ctime（内容没变也换）
 _doctorCheckNginxUpdate() {
     [[ -f /etc/apt/sources.list.d/nginx.list ]] && command -v apt-cache >/dev/null 2>&1 || return 0
-    local policy installed candidate stamp ageDays=0
+    local policy installed candidate stamp ageDays=
     policy=$(LC_ALL=C apt-cache policy nginx 2>/dev/null)
     installed=$(awk '$1 == "Installed:" {print $2}' <<<"${policy}")
     candidate=$(awk '$1 == "Candidate:" {print $2}' <<<"${policy}")
@@ -19287,7 +19244,9 @@ _doctorCheckNginxUpdate() {
         if [[ "${stamp}" =~ ^[0-9]+$ ]]; then
             ageDays=$((($(date +%s) - stamp) / 86400))
         fi
-        if [[ ${ageDays} -ge 7 ]]; then
+        if [[ -z "${ageDays}" ]]; then
+            _doctorRow "$(t DOCTOR_CHECK_NGINX_UPDATE)" warn "$(t DOCTOR_DETAIL_NGINX_INDEX_MISSING "${installed}")"
+        elif [[ ${ageDays} -ge 7 ]]; then
             _doctorRow "$(t DOCTOR_CHECK_NGINX_UPDATE)" warn "$(t DOCTOR_DETAIL_NGINX_INDEX_STALE "${installed}" "${ageDays}")"
         else
             _doctorRow "$(t DOCTOR_CHECK_NGINX_UPDATE)" pass "${installed}"
@@ -19422,9 +19381,6 @@ menu() {
         ;;
     12)
         addCorePort 1
-        ;;
-    14)
-        switchAlpn 1
         ;;
     16)
         coreVersionManageMenu 1
@@ -19860,6 +19816,7 @@ esac
 checkSystem
 checkCPUVendor
 
+[[ -n "${1:-}" ]] || coreUpgradeRecover
 readInstallType
 readInstallProtocolType
 readConfigHostPathUUID
