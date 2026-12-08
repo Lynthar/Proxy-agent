@@ -5009,12 +5009,11 @@ localBlockInject() {
     jsonWriteFile "${merged}" "${out}" false
 }
 
-# chainExitSourceInject MERGED → 出口设了只允许入口 IP 时，别的来源连进 chain_inbound 一律 reject，TCP / UDP 都管，不靠防火墙。
-# 中继也有 chain_inbound：中继状态在就不注入。出口状态读不懂让合并失败——跳过等于对所有人放开
-chainExitSourceInject() {
+# chainInboundSourceInject MERGED → 出口或中继限了来源时，别的来源连进 chain_inbound 一律 reject，TCP / UDP 都管，不靠防火墙。
+# 状态读不懂让合并失败——跳过等于对所有人放开
+chainInboundSourceInject() {
     local merged=$1 allowed out
-    [[ -f "${CHAIN_EXIT_INFO}" && ! -f "${CHAIN_RELAY_INFO}" ]] || return 0
-    allowed=$(jq -r '.allowed_ip // "" | strings' "${CHAIN_EXIT_INFO}") || return 1
+    allowed=$(chainInboundAllowedIP) || return 1
     [[ -n "${allowed}" ]] || return 0
     jq -e 'any(.inbounds[]?; .tag == "chain_inbound")' "${merged}" >/dev/null || return 0
     out=$(jq --arg ip "${allowed}" '.route.rules = [{type: "logical", mode: "and",
@@ -6390,8 +6389,8 @@ singBoxMergeConfig() {
         rm -f "${tmpFile}"
         return 1
     fi
-    if ! chainExitSourceInject "${tmpFile}"; then
-        echoContent red " ---> $(t CHAIN_EXIT_SOURCE_INJECT_FAILED "${CHAIN_EXIT_INFO}")"
+    if ! chainInboundSourceInject "${tmpFile}"; then
+        echoContent red " ---> $(t CHAIN_SOURCE_INJECT_FAILED "$(chainRoleInfoFile)")"
         rm -f "${tmpFile}"
         return 1
     fi
@@ -11591,6 +11590,7 @@ chainProxyWizard() {
     echoContent yellow "3.$(t CHAIN_WIZARD_ENTRY)"
     echoContent yellow "  └─ $(t CHAIN_WIZARD_ENTRY_1)"
     echoContent yellow "  └─ $(t CHAIN_WIZARD_ENTRY_2)"
+    echoContent yellow "\n$(t CHAIN_WIZARD_ORDER)"
 
     read -r -p "$(t PROMPT_SELECT):" selectType
 
@@ -11792,25 +11792,8 @@ setupChainExit() {
     echoContent green "\n ---> $(t CHAIN_KEY_GENERATED)"
 
     chainReadPublicIP || return 1
-
-    # 询问是否限制入口IP
-    echoContent yellow "\n$(t CHAIN_EXIT_LIMIT_ASK)"
-    echoContent yellow "1.$(t CHAIN_EXIT_LIMIT_NONE)"
-    echoContent yellow "2.$(t CHAIN_EXIT_LIMIT_IP)"
-    read -r -p "$(t PROMPT_SELECT):" limitIPChoice
-
-    local allowedIP=""
-    if [[ "${limitIPChoice}" == "2" ]]; then
-        read -r -p "$(t CHAIN_EXIT_LIMIT_PROMPT)" allowedIP
-        if [[ -z "${allowedIP}" ]]; then
-            echoContent red " ---> $(t CHAIN_IP_EMPTY)"
-            return 1
-        fi
-        if ! isValidIP "${allowedIP}"; then
-            echoContent red " ---> $(t ERR_IP_INVALID)"
-            return 1
-        fi
-    fi
+    local allowedIP
+    chainReadAllowedIP || return 1
 
     # 询问网络策略（IPv4/IPv6）
     echoContent yellow "\n$(t CHAIN_EXIT_STRATEGY_ASK)"
@@ -11852,7 +11835,7 @@ setupChainExit() {
         --arg allowed "${allowedIP}" --arg strategy "${domainStrategy}" \
         '{schema_version: 1, role: "exit", ip: $ip, port: $port, method: $method, password: $key, allowed_ip: $allowed, domain_strategy: $strategy}') || { chainSetupUndo; return 1; }
     writeChainInfoAtomic "${CHAIN_EXIT_INFO}" "${__chainExitInfo}" || { chainSetupUndo; return 1; }
-    # 中继状态还在的话 chainExitSourceInject 不注入来源限制（分不清哪份是覆盖前留下的）
+    # 中继状态留着的话两份都在，来源限制就不注入（chainRoleInfoFile）
     rm -f "${CHAIN_RELAY_INFO}" "${SINGBOX_FRAGMENT_DIR}/chain_outbound.json" || { chainSetupUndo; return 1; }
     # 路由由统一的生成器写：经链路进来的流量走本机的出口表与规则，没有就全部直连。要在出口状态写好之后调
     if ! generateMultiChainRouteConfig; then
@@ -11861,14 +11844,7 @@ setupChainExit() {
         return 1
     fi
     chainSetupStart "${oldPort}" "${oldSource}" "${chainPort}" "${allowedIP}" || return 1
-    if [[ -n "${allowedIP}" ]]; then
-        echoContent green " ---> $(t CHAIN_EXIT_SOURCE_LIMITED "${chainPort}" "${allowedIP}")"
-        if ! firewallDefaultDenies; then
-            echoContent yellow " ---> $(t CHAIN_EXIT_PORT_VISIBLE "${chainPort}")"
-        fi
-    else
-        echoContent green " ---> $(t CHAIN_PORT_OPENED "${chainPort}")"
-    fi
+    chainReportPortOpened "${chainPort}" "${allowedIP}"
 
     echoContent green "\n=============================================================="
     echoContent green "$(t CHAIN_EXIT_SETUP_DONE)"
@@ -11900,6 +11876,38 @@ chainReadPublicIP() {
         fi
     fi
     echoContent green " ---> $(t CHAIN_LOCAL_PUBLIC_IP): ${publicIP}"
+}
+
+# chainReadAllowedIP → 问链路入站只收哪个上游 IP，放进 allowedIP（不限是空串）。选了限制却没填或填的不是 IP 返回 1
+chainReadAllowedIP() {
+    local limitChoice
+    allowedIP=""
+    echoContent yellow "\n$(t CHAIN_LIMIT_ASK)"
+    echoContent yellow "1.$(t CHAIN_LIMIT_NONE)"
+    echoContent yellow "2.$(t CHAIN_LIMIT_IP)"
+    read -r -p "$(t PROMPT_SELECT):" limitChoice
+    [[ "${limitChoice}" == "2" ]] || return 0
+    read -r -p "$(t CHAIN_LIMIT_PROMPT)" allowedIP
+    if [[ -z "${allowedIP}" ]]; then
+        echoContent red " ---> $(t CHAIN_IP_EMPTY)"
+        return 1
+    fi
+    if ! isValidIP "${allowedIP}"; then
+        echoContent red " ---> $(t ERR_IP_INVALID)"
+        return 1
+    fi
+}
+
+# chainReportPortOpened PORT SOURCE → 向导收尾报链路端口的放行；限了来源而防火墙不拦入站时，提示端口仍对外可见
+chainReportPortOpened() {
+    if [[ -z "$2" ]]; then
+        echoContent green " ---> $(t CHAIN_PORT_OPENED "$1")"
+        return 0
+    fi
+    echoContent green " ---> $(t CHAIN_SOURCE_LIMITED "$1" "$2")"
+    if ! firewallDefaultDenies; then
+        echoContent yellow " ---> $(t CHAIN_PORT_VISIBLE "$1")"
+    fi
 }
 
 # writeChainInbound PORT METHOD KEY → sing-box 片段 chain_inbound.json：出口与中继收链路流量的 SS2022 入站。入站不带 sniff：
@@ -12006,10 +12014,21 @@ chainSetupStart() {
     fi
 }
 
-# chainInboundAllowedIP → chain_inbound 放行时限定的来源：出口限了入口 IP 就打印它。中继状态在时入站是中继的，不限来源（同 chainExitSourceInject）
+# chainRoleInfoFile → 本机出口或中继的状态文件。两份都在时（旧版重配留下的）分不清哪份是现在的，什么都不打印
+chainRoleInfoFile() {
+    if [[ -f "${CHAIN_EXIT_INFO}" && ! -f "${CHAIN_RELAY_INFO}" ]]; then
+        printf '%s\n' "${CHAIN_EXIT_INFO}"
+    elif [[ -f "${CHAIN_RELAY_INFO}" && ! -f "${CHAIN_EXIT_INFO}" ]]; then
+        printf '%s\n' "${CHAIN_RELAY_INFO}"
+    fi
+}
+
+# chainInboundAllowedIP → chain_inbound 限定的来源：出口或中继状态里的 allowed_ip，不限就什么都不打印；状态读不懂返回 1
 chainInboundAllowedIP() {
-    [[ -f "${CHAIN_EXIT_INFO}" && ! -f "${CHAIN_RELAY_INFO}" ]] || return 0
-    jq -r '.allowed_ip // "" | strings' "${CHAIN_EXIT_INFO}" 2>/dev/null
+    local info
+    info=$(chainRoleInfoFile)
+    [[ -n "${info}" ]] || return 0
+    jq -r '.allowed_ip // "" | strings' "${info}" 2>/dev/null
 }
 
 # chainReleasePort PORT SOURCE_IP [NEW_PORT] → 收回出口 / 中继入站在 PORT 上的放行：带标记的（removeOwnFirewallRules），
@@ -12435,6 +12454,7 @@ setupChainRelay() {
 
     # 步骤1: 导入下游配置码
     echoContent yellow "$(t CHAIN_RELAY_STEP_1)"
+    echoContent yellow "$(t CHAIN_RELAY_PASTE_HINT)"
     echoContent yellow "$(t CHAIN_RELAY_PASTE)"
     read -r -p "$(t CHAIN_CODE):" downstreamCode
 
@@ -12465,6 +12485,8 @@ setupChainRelay() {
     portAvailable "${chainPort}" both "$(jq -r '.inbounds[0].listen_port // empty' "${SINGBOX_FRAGMENT_DIR}/chain_inbound.json" 2>/dev/null)" || return 1
     chainKey=$(generateChainKey)
     chainReadPublicIP || return 1
+    local allowedIP
+    chainReadAllowedIP || return 1
 
     # 步骤3: 生成配置。下游出站与路由都算出来了才动入站：先换入站的话，后面失败时上游手里的旧密钥已经失效
     echoContent yellow "\n$(t CHAIN_RELAY_STEP_3)"
@@ -12497,12 +12519,13 @@ setupChainRelay() {
     # 中继状态：配置码按它拼（本机这一跳加下游各跳）
     local __chainRelayInfo
     __chainRelayInfo=$(jq -n --arg ip "${publicIP}" --argjson port "${chainPort}" --arg method "${chainMethod}" --arg key "${chainKey}" \
-        --argjson hops "${chainHops}" --argjson total "$((chainHopCount + 1))" \
-        '{schema_version: 1, role: "relay", ip: $ip, port: $port, method: $method, password: $key, downstream_hops: $hops, total_hops: $total}') || { chainSetupUndo; return 1; }
+        --argjson hops "${chainHops}" --argjson total "$((chainHopCount + 1))" --arg allowed "${allowedIP}" \
+        '{schema_version: 1, role: "relay", ip: $ip, port: $port, method: $method, password: $key, allowed_ip: $allowed,
+          downstream_hops: $hops, total_hops: $total}') || { chainSetupUndo; return 1; }
     writeChainInfoAtomic "${CHAIN_RELAY_INFO}" "${__chainRelayInfo}" || { chainSetupUndo; return 1; }
     rm -f "${CHAIN_EXIT_INFO}" || { chainSetupUndo; return 1; }
-    chainSetupStart "${oldPort}" "${oldSource}" "${chainPort}" "" || return 1
-    echoContent green " ---> $(t CHAIN_PORT_OPENED "${chainPort}")"
+    chainSetupStart "${oldPort}" "${oldSource}" "${chainPort}" "${allowedIP}" || return 1
+    chainReportPortOpened "${chainPort}" "${allowedIP}"
 
     echoContent green "\n=============================================================="
     echoContent green "$(t CHAIN_RELAY_SETUP_DONE)"
@@ -12787,24 +12810,20 @@ showChainStatus() {
         chainIsExitMachine || return 0
     fi
 
-    # 出口与中继的框只差一行：出口写允许的来源，中继写总跳数并列出下游
-    local infoFile role extraLabel extraValue status
+    # 出口与中继的框只差末尾一段：中继写总跳数并列出下游
+    local infoFile role allowed status
     if [[ -f "${CHAIN_EXIT_INFO}" ]]; then
         infoFile="${CHAIN_EXIT_INFO}"
         role="$(t CHAIN_ROLE_EXIT)"
-        extraLabel="$(t CHAIN_STATUS_ALLOWED)"
-        extraValue=$(jq -r '.allowed_ip // ""' "${infoFile}")
-        extraValue=${extraValue:-$(t CHAIN_STATUS_ALLOW_ALL)}
     elif [[ -f "${CHAIN_RELAY_INFO}" ]]; then
         infoFile="${CHAIN_RELAY_INFO}"
         role="$(t CHAIN_ROLE_RELAY)"
-        extraLabel="$(t CHAIN_STATUS_TOTAL_HOPS)"
-        extraValue=$(jq -r '.total_hops' "${infoFile}")
     else
         echoContent yellow "$(t CHAIN_NOTHING_CONFIGURED)"
         echoContent yellow "$(t CHAIN_USE_WIZARD "$(t CHAIN_MENU_WIZARD)")"
         return 0
     fi
+    allowed=$(chainInboundAllowedIP)
     status="❌ $(t CHAIN_STATUS_STOPPED)"
     if singBoxDaemonRunning; then
         status="✅ $(t CHAIN_STATUS_RUNNING)"
@@ -12816,10 +12835,11 @@ showChainStatus() {
     echoContent yellow "  $(t CHAIN_STATUS_ROLE): ${role}"
     echoContent yellow "  $(t CHAIN_STATUS_LISTEN_PORT): $(jq -r '.port' "${infoFile}")"
     echoContent yellow "  $(t CHAIN_STATUS_LOCAL_IP): $(jq -r '.ip' "${infoFile}")"
-    echoContent yellow "  ${extraLabel}: ${extraValue}"
+    echoContent yellow "  $(t CHAIN_STATUS_ALLOWED): ${allowed:-$(t CHAIN_STATUS_ALLOW_ALL)}"
     echoContent yellow "  $(t CHAIN_STATUS_RUN): ${status}"
     if [[ "${infoFile}" == "${CHAIN_RELAY_INFO}" ]]; then
         echoContent green "╠══════════════════════════════════════════════════════════════╣"
+        echoContent yellow "  $(t CHAIN_STATUS_TOTAL_HOPS): $(jq -r '.total_hops' "${infoFile}")"
         echoContent yellow "  $(t CHAIN_STATUS_DOWNSTREAM):"
         chainPrintHops "$(jq -c '.downstream_hops' "${infoFile}")" yellow "    "
     fi
@@ -13073,8 +13093,8 @@ updateChainPort() {
 
     local oldPort newPort allowedIP
     oldPort=$(jq -r '.port' "${infoFile}")
-    # 出口的来源限制跟着端口走，中继没有这一项
-    allowedIP=$(jq -r '.allowed_ip // ""' "${infoFile}")
+    # 来源限制跟着端口走
+    allowedIP=$(chainInboundAllowedIP) || return 1
 
     readValidPort "$(t CHAIN_PORT_NEW_PROMPT "${oldPort}")" newPort "${oldPort}" || return 1
     portAvailable "${newPort}" both "${oldPort}" || return 1

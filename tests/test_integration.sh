@@ -1523,7 +1523,7 @@ echo ""
 
 echo -e "${BLUE}[真机修复] 链式、安装路径、订阅${NC}"
 
-VPS_FN_NAMES="corePortExtras chainHopOutbounds chainRelayRouteJson chainExitSourceInject isValidRedirectUrl _linkBase64Decode _linkPercentDecode _linkSplit _linkQueryGet _linkRefuse _linkCheckEndpoint _linkTlsJson _linkTransportJson parseVlessLink _vmessField parseVmessLink isValidDomain isValidIP parseSSLink parseTrojanLink parseSOCKS5Link _chainTCPProbe cleanUp chainRefuseCoreSwitch singBoxFragmentsHaveInbounds configuredPorts portsTakenFor customUserEmail initRealityShortIds"
+VPS_FN_NAMES="corePortExtras chainHopOutbounds chainRelayRouteJson chainInboundSourceInject chainInboundAllowedIP chainRoleInfoFile isValidRedirectUrl _linkBase64Decode _linkPercentDecode _linkSplit _linkQueryGet _linkRefuse _linkCheckEndpoint _linkTlsJson _linkTransportJson parseVlessLink _vmessField parseVmessLink isValidDomain isValidIP parseSSLink parseTrojanLink parseSOCKS5Link _chainTCPProbe cleanUp chainRefuseCoreSwitch singBoxFragmentsHaveInbounds configuredPorts portsTakenFor customUserEmail initRealityShortIds"
 VPS_FNS=$(sed -n "$(for _f in ${VPS_FN_NAMES}; do printf '/^%s() {/,/^}/p\n' "${_f}"; done)" install.sh)
 assert_equals "$(wc -w <<<"${VPS_FN_NAMES}" | tr -d ' ')" "$(grep -c '^[a-zA-Z0-9_]*() {$' <<<"${VPS_FNS}")" "真机修复：每个函数都抽到了"
 VPS_FNS+=$'\n'"$(sed -n '/^corePortEntries() {/,/^}/p' install.sh)"
@@ -1574,20 +1574,31 @@ assert_equals "us-hop-1|192.0.2.1|- us|192.0.2.2|us-hop-1" "$(jq -r '[.outbounds
 vps_reset
 printf '%s\n' '{"inbounds":[{"type":"shadowsocks","tag":"chain_inbound"}],"route":{"rules":[{"inbound":["chain_inbound"],"outbound":"direct"}]}}' >"${VPS_ROOT}/merged.json"
 printf '%s\n' '{"role":"exit","allowed_ip":"198.51.100.4"}' >"${VPS_ROOT}/sing-box/conf/chain_exit_info.json"
-run_vps "chainExitSourceInject ${VPS_ROOT}/merged.json" >/dev/null 2>&1
+run_vps "chainInboundSourceInject ${VPS_ROOT}/merged.json" >/dev/null 2>&1
 assert_equals '{"type":"logical","mode":"and","rules":[{"inbound":["chain_inbound"]},{"source_ip_cidr":["198.51.100.4"],"invert":true}],"action":"reject"}' \
     "$(jq -c '.route.rules[0]' "${VPS_ROOT}/merged.json")" "出口限源：别的来源连进 chain_inbound 一律 reject（只管 chain_inbound，旁挂的 6 / 9 不受影响）"
 assert_equals "2" "$(jq '.route.rules | length' "${VPS_ROOT}/merged.json")" "出口限源：原有规则留着"
 printf '%s\n' '{"inbounds":[{"type":"shadowsocks","tag":"chain_inbound"}],"route":{"rules":[]}}' >"${VPS_ROOT}/merged.json"
 : >"${VPS_ROOT}/sing-box/conf/chain_relay_info.json"
-run_vps "chainExitSourceInject ${VPS_ROOT}/merged.json" >/dev/null 2>&1
-assert_equals "0" "$(jq '.route.rules | length' "${VPS_ROOT}/merged.json")" "出口限源：中继状态在（出口状态是覆盖前留下的）就不注入，中继不会被错拦"
+run_vps "chainInboundSourceInject ${VPS_ROOT}/merged.json" >/dev/null 2>&1
+assert_equals "0" "$(jq '.route.rules | length' "${VPS_ROOT}/merged.json")" "限源：出口、中继两份状态都在（分不清哪份是覆盖前留下的）就不注入"
+rm -f "${VPS_ROOT}/sing-box/conf/chain_exit_info.json"
+printf '%s\n' '{"role":"relay","allowed_ip":"2001:db8::4"}' >"${VPS_ROOT}/sing-box/conf/chain_relay_info.json"
+run_vps "chainInboundSourceInject ${VPS_ROOT}/merged.json" >/dev/null 2>&1
+assert_equals '[{"inbound":["chain_inbound"]},{"source_ip_cidr":["2001:db8::4"],"invert":true}]|reject' \
+    "$(jq -r '.route.rules[0] | "\(.rules | tojson)|\(.action)"' "${VPS_ROOT}/merged.json")" "中继限源：只有中继状态时按它的 allowed_ip 拒绝别的来源"
+printf '%s\n' '{"inbounds":[{"type":"shadowsocks","tag":"chain_inbound"}],"route":{"rules":[]}}' >"${VPS_ROOT}/merged.json"
+printf '%s\n' '{"role":"relay"}' >"${VPS_ROOT}/sing-box/conf/chain_relay_info.json"
+run_vps "chainInboundSourceInject ${VPS_ROOT}/merged.json" >/dev/null 2>&1
+assert_equals "0" "$(jq '.route.rules | length' "${VPS_ROOT}/merged.json")" "中继限源：旧版中继状态没有 allowed_ip，照旧不限"
+printf '%s\n' '{not json' >"${VPS_ROOT}/sing-box/conf/chain_relay_info.json"
+assert_equals "1" "$(run_vps "chainInboundSourceInject ${VPS_ROOT}/merged.json" >/dev/null 2>&1; echo $?)" "中继限源：中继状态读不懂让合并失败"
 rm -f "${VPS_ROOT}/sing-box/conf/chain_relay_info.json"
 printf '%s\n' '{"role":"exit","allowed_ip":""}' >"${VPS_ROOT}/sing-box/conf/chain_exit_info.json"
-run_vps "chainExitSourceInject ${VPS_ROOT}/merged.json" >/dev/null 2>&1
+run_vps "chainInboundSourceInject ${VPS_ROOT}/merged.json" >/dev/null 2>&1
 assert_equals "0" "$(jq '.route.rules | length' "${VPS_ROOT}/merged.json")" "出口限源：没设只允许入口 IP 就不注入"
 printf '%s\n' '{not json' >"${VPS_ROOT}/sing-box/conf/chain_exit_info.json"
-assert_equals "1" "$(run_vps "chainExitSourceInject ${VPS_ROOT}/merged.json" >/dev/null 2>&1; echo $?)" \
+assert_equals "1" "$(run_vps "chainInboundSourceInject ${VPS_ROOT}/merged.json" >/dev/null 2>&1; echo $?)" \
     "出口限源：出口状态读不懂让合并失败（跳过等于对所有人放开）"
 
 # --- 换内核：已是 Xray 时不碰 sing-box；从 sing-box 切过来只删协议入站，出口 / 中继留着 ---
@@ -5157,7 +5168,7 @@ echo ""
 
 echo -e "${YELLOW}=== 测试按账号选出口 ===${NC}"
 
-CA_FN_NAMES="singBoxProbeExitIP localBlockApiPort singBoxDaemonPid singBoxDaemonRunning localGlobalAddrs writeXrayRouting localBlockInject chainAccountReadState chainAccountBridges chainAccountAssignPorts chainXrayWired xrayChainSync chainBridgeSync chainWiringSync configureXrayForMultiChain chainAccountInject chainAccountApply xrayConfigTest chainAccountSave chainAccountForget accountAllNames chainAccountExitLabel chainAccountExitMenu writeChainInfoAtomic chainFileModify chainReadName chainReadFirstRule chainLinkBuild chainStoreExit chainFinishAdd addExternalNodeAsChain addChainToConfig chainPickExit chainRestartSingBox chainSetupBegin chainSetupTrack chainSetupUndo chainSetupRecover chainSetupStart chainSetupAllow chainSetupCommit chainReadPublicIP writeChainInbound chainInboundAllowedIP chainExitCode chainRelayCode chainPrintHops chainInitEntryState validateChainName removeMultiChainOutbound xrayChainUnwire chainReadRule chainRuleLabel getPresetDisplayName validateIpCidrs updateChainKey showMultiChainSummary multiChainAddChain testMultiChainConnection testExternalNodeConnection selectSSMethod generateExternalOutboundConfig getExternalNodeById initExternalNodeFile getPresetRulesets multiChainRuleSetUrl multiChainRuleSetsAvailable multiChainRuleSetStatus legacyRoutingClear addXrayOutbound isValidIP isLocalBlockedIP ipv6Hex xrayChainUnwired multiChainEnsureXrayWired externalNodeUsers deleteExternalNode getExternalNodeCount removeExternalNodeFromFile finalizeMultiChainConfig chainRouteLazyResolve migrateChainRouteResolve migrateChainHopMultiplex chainExitDefs chainExitTarget chainExitIsSni chainWarpEnsureRegistered chainWarpFragment chainLocalExitFragment addLocalExitAsChain multiChainAddOne singBoxProbeEndpointIP migrateChainEntryState chainHopOutbounds chainReadManualExit addSingleChainOutbound chainIsExitMachine chainRefuseRemoteOnExit _linkCheckEndpoint _linkRefuse isValidDomain _chainTCPProbe chainCleanDomains chainRevertTable chainCommitTable chainDeleteRule"
+CA_FN_NAMES="singBoxProbeExitIP localBlockApiPort singBoxDaemonPid singBoxDaemonRunning localGlobalAddrs writeXrayRouting localBlockInject chainAccountReadState chainAccountBridges chainAccountAssignPorts chainXrayWired xrayChainSync chainBridgeSync chainWiringSync configureXrayForMultiChain chainAccountInject chainAccountApply xrayConfigTest chainAccountSave chainAccountForget accountAllNames chainAccountExitLabel chainAccountExitMenu writeChainInfoAtomic chainFileModify chainReadName chainReadFirstRule chainLinkBuild chainStoreExit chainFinishAdd addExternalNodeAsChain addChainToConfig chainPickExit chainRestartSingBox chainSetupBegin chainSetupTrack chainSetupUndo chainSetupRecover chainSetupStart chainSetupAllow chainSetupCommit chainReadPublicIP chainReadAllowedIP chainReportPortOpened chainRoleInfoFile writeChainInbound chainInboundAllowedIP chainExitCode chainRelayCode chainPrintHops chainInitEntryState validateChainName removeMultiChainOutbound xrayChainUnwire chainReadRule chainRuleLabel getPresetDisplayName validateIpCidrs updateChainKey showMultiChainSummary multiChainAddChain testMultiChainConnection testExternalNodeConnection selectSSMethod generateExternalOutboundConfig getExternalNodeById initExternalNodeFile getPresetRulesets multiChainRuleSetUrl multiChainRuleSetsAvailable multiChainRuleSetStatus legacyRoutingClear addXrayOutbound isValidIP isLocalBlockedIP ipv6Hex xrayChainUnwired multiChainEnsureXrayWired externalNodeUsers deleteExternalNode getExternalNodeCount removeExternalNodeFromFile finalizeMultiChainConfig chainRouteLazyResolve migrateChainRouteResolve migrateChainHopMultiplex chainExitDefs chainExitTarget chainExitIsSni chainWarpEnsureRegistered chainWarpFragment chainLocalExitFragment addLocalExitAsChain multiChainAddOne singBoxProbeEndpointIP migrateChainEntryState chainHopOutbounds chainReadManualExit addSingleChainOutbound chainIsExitMachine chainRefuseRemoteOnExit _linkCheckEndpoint _linkRefuse isValidDomain _chainTCPProbe chainCleanDomains chainRevertTable chainCommitTable chainDeleteRule"
 CA_FNS=$(sed -n "$(for _f in ${CA_FN_NAMES}; do printf '/^%s() {/,/^}/p\n' "${_f}"; done)" install.sh)
 assert_equals "$(wc -w <<<"${CA_FN_NAMES}" | tr -d ' ')" "$(grep -c '^[a-zA-Z0-9_]*() {$' <<<"${CA_FNS}")" "按账号选出口：每个函数都抽到了"
 CA_FNS+=$'\n'"${XRAY_RESTART_FN}"
@@ -5909,7 +5920,8 @@ assert_equals "chain_inbound|chain_outbound|203.0.113.5|merge allow 23456 tcp me
     "配中继：入站、出站、路由三个片段都写了，合并过了才放行端口，再重启 sing-box"
 assert_contains "${_out}" "→ 出口(203.0.113.5:23456) → 互联网" "配中继：收尾列出下游路径"
 _out=$(_caSetupRun 'singBoxDaemonRunning() { return 0; }; showChainStatus')
-assert_equals "1|1" "$(grep -c '→ 出口(203.0.113.5:23456) → 互联网' <<<"${_out}")|$(grep -cxF "${_caRelayCode}" <<<"${_out}")" "中继的状态页：列出下游，配置码与向导给的一样"
+assert_equals "1|1|1|1" "$(grep -c '→ 出口(203.0.113.5:23456) → 互联网' <<<"${_out}")|$(grep -cxF "${_caRelayCode}" <<<"${_out}")|$(grep -c '允许连接: 所有IP' <<<"${_out}")|$(grep -c '链路总跳数: 2' <<<"${_out}")" \
+    "中继的状态页：列出下游与总跳数，没限来源写成所有 IP，配置码与向导给的一样"
 _out=$(printf '%s\n\n' "${_caRelayCode}" | CA_PUBIP=192.0.2.88 _caSetupRun 'rm -f "${CHAIN_RELAY_INFO}" "${SINGBOX_FRAGMENT_DIR}"/chain_*.json; setupChainRelay; echo rc=$?')
 assert_equals "rc=0|3|192.0.2.77:23456,203.0.113.5:23456" "$(tail -n 1 <<<"${_out}")|$(jq -r '.total_hops' "${CA_RELAY}")|$(jq -r '[.downstream_hops[] | "\(.ip):\(.port)"] | join(",")' "${CA_RELAY}")" \
     "配中继（下游本身是中继）：新格式的中继码能被再上一级读进去"
@@ -5926,6 +5938,23 @@ assert_equals "rc=1 ip=" "$(tail -n 1 <<<"${_out}")" "链式公网 IP（探测�
 _out=$(printf 'y\n\n1\n1\n' | CA_PUBIP=203.0.113.5 _caSetupRun 'chainReleasePort() { :; }; setupChainExit; echo rc=$?')
 assert_equals "rc=0|no|no" "$(tail -n 1 <<<"${_out}")|$([[ -e "${CA_RELAY}" ]] && echo yes || echo no)|$([[ -e "${CA_F}/chain_outbound.json" ]] && echo yes || echo no)" \
     "中继改成出口：中继状态与它的下游出站片段都收掉"
+# 中继也能限来源：状态记下 allowed_ip，防火墙只放行它；重配时旧端口按原来的来源收回
+ca_reset
+_out=$(printf '%s\n40001\n2\n198.51.100.9\n' "${_caExitCode}" | CA_PUBIP=192.0.2.77 _caSetupRun 'setupChainRelay; echo rc=$?')
+assert_equals "rc=0|198.51.100.9|allow 40001 tcp 198.51.100.9|1" \
+    "$(tail -n 1 <<<"${_out}")|$(jq -r '.allowed_ip' "${CA_RELAY}")|$(grep '^allow' "${CA_CALLS}")|$(grep -c '只接受来自 198.51.100.9 的链路连接' <<<"${_out}")" \
+    "配中继（限来源）：中继状态记下来源，防火墙只放行它"
+_out=$(_caSetupRun 'singBoxDaemonRunning() { return 0; }; showChainStatus')
+assert_equals "1" "$(grep -c '允许连接: 198.51.100.9' <<<"${_out}")" "中继的状态页：写出限定的来源"
+: >"${CA_CALLS}"
+_out=$(printf 'y\n%s\n\n1\n' "${_caExitCode}" | CA_PUBIP=192.0.2.77 _caSetupRun 'chainReleasePort() { echo "release $1 ${2:-any} $3" >>"${CA_CALLS}"; }; setupChainRelay; echo rc=$?')
+assert_equals "rc=0||allow 23456 tcp release 40001 198.51.100.9 23456" \
+    "$(tail -n 1 <<<"${_out}")|$(jq -r '.allowed_ip' "${CA_RELAY}")|$(grep -E '^(release|allow)' "${CA_CALLS}" | paste -sd ' ' -)" \
+    "重配中继（换端口、不再限来源）：新端口对所有来源放行，旧端口按原来的来源收回"
+ca_reset
+_out=$(printf '%s\n\n2\n203.0.113.300\n' "${_caExitCode}" | CA_PUBIP=192.0.2.77 _caSetupRun 'setupChainRelay; echo rc=$?')
+assert_equals "rc=1|no|" "$(tail -n 1 <<<"${_out}")|$([[ -e "${CA_RELAY}" ]] && echo yes || echo no)|$(cat "${CA_CALLS}")" \
+    "配中继（限来源填的不是 IP）：返回 1，什么都没写"
 # 路由生成不出来：出口不往下配，不合并、不重启
 ca_reset
 _out=$(printf '\n1\n1\n' | CA_PUBIP=203.0.113.5 _caSetupRun 'generateMultiChainRouteConfig() { return 1; }; setupChainExit; echo rc=$?')
@@ -11512,7 +11541,7 @@ ${US_PORT_FNS}" US_TTY="${US_TTY:-}" V2RAY_LANG=zh_CN bash -c '
         eval "${US_FNS}"
         for f in removeProtocolPortHopping singBoxAutostart migrateChainEntryState legacyRoutingClear ensureSingBoxLogLevel \
             migrateRetiredRuleSets migrateChainRouteResolve migrateChainHopMultiplex normalizeSingBoxRuleSetHttpClient \
-            chainAccountInject chainExitSourceInject defaultDomainResolverInject localBlockInject subscribeConfPort; do eval "$f() { :; }"; done
+            chainAccountInject chainInboundSourceInject defaultDomainResolverInject localBlockInject subscribeConfPort; do eval "$f() { :; }"; done
         rm() { local a=() x; for x in "$@"; do a+=("${x/#\/etc\//${PROXY_AGENT_DIR}/etc/}"); done; command rm "${a[@]}"; }
         stdinIsTty() { [[ -n "${US_TTY}" ]]; }
         handleSingBox() { if [[ "$1" == start ]]; then singBoxMergeConfig || exit 1; fi; }
