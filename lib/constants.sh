@@ -51,6 +51,10 @@ readonly XHTTP_TLS_ENCRYPTION_PREFIX="mlkem768x25519plus.native.0rtt."
 readonly SUBSCRIBE_BUILT_VERSION_FILE="${SUBSCRIBE_LOCAL_DIR}/built_version"
 # 伪装站目录是不是本脚本铺的、用的哪个模板。不放进站点目录：那里的文件对外取得到
 readonly BLOG_SITE_MARK_FILE="${PROXY_AGENT_DIR}/blog_site"
+# 屏蔽大陆网站的开关：文件在就开，两个内核启动前按它生成封锁规则
+readonly MAINLAND_BLOCK_FILE="${PROXY_AGENT_DIR}/mainland_block"
+# 屏蔽大陆网站时放行的 Google 域名：大陆清单收了整个 .cn 和 gvt2-cn.com，客户端却按 Google 走代理（Play 商店连 services.googleapis.cn）
+readonly MAINLAND_BLOCK_EXEMPT='["googleapis.cn","google.cn","g.cn","gstatic.cn","ggpht.cn","gkecnapps.cn","googlecnapps.cn","gstaticcnapps.cn","gvt2-cn.com"]'
 # 装机守卫的配置快照：装机流程开工时取，新内核起来后删；留着说明上一次装机没走完也没恢复成
 readonly INSTALL_GUARD_DIR="${PROXY_AGENT_DIR}/backup/.install-guard"
 # 伪装站模板的来源与名单（仓库里的目录名，英文版在 en/ 下同名），菜单里的序号按这个顺序

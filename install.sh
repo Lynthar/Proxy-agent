@@ -4010,7 +4010,7 @@ resolveXrayVersion() {
 # xrayFetch VERSION DIR → VERSION 的发行包与摘要下到 DIR（空的暂存目录）、校验、解在里面，成了 DIR/xray 是新二进制。
 # 返回 0 成，1 没下到，2 摘要里没有这份包的哈希，3 校验不过，4 解不出二进制；摘要缺或不符时不解包。失败的提示由调用方按返回码说
 xrayFetch() {
-    local version=$1 dir=$2 expectedHash
+    local version=$1 dir=$2 expectedHash file
     local zip="${dir}/${xrayCoreCPUVendor}.zip"
     local url="https://github.com/XTLS/Xray-core/releases/download/${version}/${xrayCoreCPUVendor}.zip"
     if [[ "${release}" == "alpine" ]]; then
@@ -4030,6 +4030,10 @@ xrayFetch() {
         return 4
     fi
     rm -f "${zip}" "${zip}.dgst"
+    # 包里带一份 v2fly 的 geo 文件：机器上已有的由 fetchGeoFiles 管（与 sing-box 同源），换内核不能把它盖回去
+    for file in geosite.dat geoip.dat; do
+        [[ ! -e "${XRAY_DIR}/${file}" ]] || rm -f "${dir}/${file}"
+    done
     chmod 755 "${dir}/xray"
 }
 
@@ -4104,7 +4108,7 @@ installXray() {
         return 1
     fi
     rm -rf "${stage}"
-    # 默认配置不读 geo 文件，只有 geosite 分流才用：下载失败不值得中止安装（服务这时已停），但要说出来，不然配分流时 Xray 才起不来
+    # 只有屏蔽大陆网站与手写的 geo 规则读这两个文件：下载失败不值得中止安装（服务这时已停），但要说出来，不然用到时 Xray 才起不来
     if ! fetchGeoFiles "${XRAY_DIR}/"; then
         echoContent yellow " ---> $(t GEO_INSTALL_SKIPPED)"
     fi
@@ -4188,9 +4192,10 @@ xrayVersionManageMenu() {
 }
 
 # fetchGeoFiles DIR → 把 DIR 里的 geosite.dat、geoip.dat 换成最新版，失败返回 1（已打印原因）。两个都下到、校验过才换，中途失败时 DIR 里还是旧文件。
-# 走 releases/latest/download 的固定地址，不查 GitHub API：未认证额度按出口 IP 算，一小时 60 次，用完就取不到版本号
+# 与 sing-box 的规则集同源（MetaCubeX），屏蔽大陆网站时两个内核拦的才是同一份清单。走 releases/latest/download 的固定地址，
+# 不查 GitHub API：未认证额度按出口 IP 算，一小时 60 次，用完就取不到版本号
 fetchGeoFiles() {
-    local geoDir=$1 stagingDir file hash base="https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download"
+    local geoDir=$1 stagingDir file hash base="https://github.com/MetaCubeX/meta-rules-dat/releases/latest/download"
     stagingDir=$(mktemp -d "${geoDir}geo-update.XXXXXX") || return 1
     for file in geosite.dat geoip.dat; do
         if ! wget -q --timeout=30 --tries=3 ${wgetShowProgressStatus} -O "${stagingDir}/${file}" "${base}/${file}" \
@@ -4217,7 +4222,7 @@ fetchGeoFiles() {
     rm -rf "${stagingDir}"
 }
 
-# xrayConfigUsesGeo → 配置片段里有没有引用 geo 文件的规则（geosite: / geoip: / ext:）。脚本生成的配置不引用，手写的规则才会
+# xrayConfigUsesGeo → 配置片段里有没有引用 geo 文件的规则（geosite: / geoip: / ext:）：屏蔽大陆网站开着时的路由，或手写的规则
 xrayConfigUsesGeo() {
     grep -lE '["!](geosite|geoip|ext|ext-ip|ext-domain):' "${configPath}"*.json >/dev/null 2>&1
 }
@@ -4240,43 +4245,51 @@ restoreGeoFiles() {
     rm -rf "${backup}"
 }
 
+# geoFilesRefresh DIR → 把 DIR 里的 geo 文件换成最新版，不重载内核。配置引用 geo 时新文件先过 xrayConfigTest，不过就放回旧的、返回 1：
+# 上游可能删掉手写规则用的分类，换上去 Xray 下次启动就起不来
+geoFilesRefresh() {
+    local dir=$1 backup file
+    if ! xrayConfigUsesGeo; then
+        fetchGeoFiles "${dir}"
+        return
+    fi
+    if ! backup=$(mktemp -d "${dir}geo-backup.XXXXXX"); then
+        echoContent red " ---> $(t GEO_BACKUP_FAILED)"
+        return 1
+    fi
+    for file in geosite.dat geoip.dat; do
+        if [[ -e "${dir}${file}" || -L "${dir}${file}" ]] && ! cp -pP "${dir}${file}" "${backup}/${file}"; then
+            rm -rf "${backup}"
+            echoContent red " ---> $(t GEO_BACKUP_FAILED)"
+            return 1
+        fi
+    done
+    exitGuardPush restoreGeoFiles "${dir}" "${backup}"
+    if ! fetchGeoFiles "${dir}"; then
+        restoreGeoFiles "${dir}" "${backup}"
+        return 1
+    fi
+    if ! xrayConfigTest; then
+        restoreGeoFiles "${dir}" "${backup}" || return 1
+        echoContent red " ---> $(t GEO_CONFIG_REJECTED)"
+        return 1
+    fi
+    exitGuardPop restoreGeoFiles "${dir}" "${backup}"
+    rm -rf "${backup}"
+}
+
 # 更新 geosite、geoip。内核只在启动时读这两个文件：没有规则引用它们时不重启，重启换不来东西，却断掉所有人的连接
 # （开了每天自动更新的机器就是每天一次）
 updateGeoSite() {
-    echoContent yellow "\n来源 https://github.com/Loyalsoldier/v2ray-rules-dat"
+    echoContent yellow "\n来源 https://github.com/MetaCubeX/meta-rules-dat"
     if [[ -z "${configPath}" ]]; then
         echoContent red " ---> $(t GEO_NO_CORE)"
         return 1
     fi
-
-    local dir="${configPath}../" backup file
+    geoFilesRefresh "${configPath}../" || return 1
     if xrayConfigUsesGeo; then
-        if ! backup=$(mktemp -d "${dir}geo-backup.XXXXXX"); then
-            echoContent red " ---> $(t GEO_BACKUP_FAILED)"
-            return 1
-        fi
-        for file in geosite.dat geoip.dat; do
-            if [[ -e "${dir}${file}" || -L "${dir}${file}" ]] && ! cp -pP "${dir}${file}" "${backup}/${file}"; then
-                rm -rf "${backup}"
-                echoContent red " ---> $(t GEO_BACKUP_FAILED)"
-                return 1
-            fi
-        done
-        exitGuardPush restoreGeoFiles "${dir}" "${backup}"
-        if ! fetchGeoFiles "${dir}"; then
-            restoreGeoFiles "${dir}" "${backup}"
-            return 1
-        fi
-        if ! xrayConfigTest; then
-            restoreGeoFiles "${dir}" "${backup}" || return 1
-            echoContent red " ---> $(t GEO_CONFIG_REJECTED)"
-            return 1
-        fi
-        exitGuardPop restoreGeoFiles "${dir}" "${backup}"
-        rm -rf "${backup}"
         reloadCore || return 1
     else
-        fetchGeoFiles "${dir}" || return 1
         echoContent yellow " ---> $(t GEO_NO_RELOAD)"
     fi
     echoContent green " ---> 更新完毕"
@@ -4935,7 +4948,7 @@ isLocalBlockedIP() {
 # （user 正则只转义 . 和 +，Xray 静默丢弃写坏的正则）；没接只有默认规则
 writeXrayRouting() {
     local routing="${XRAY_CONF_DIR}/09_routing.json" outbound="${XRAY_CONF_DIR}/local_block_tail_outbound.json"
-    local outbounds apiPort hops current="" updated file addrs rules state
+    local outbounds apiPort hops current="" updated file addrs rules state mainland
     [[ -d "${XRAY_CONF_DIR}" ]] || return 0
     # 文件名必须带 tail：不带的出站会被插到最前，z_direct_outbound 不在时它就成了默认出站，全部流量进黑洞
     outbounds='{"outbounds":[{"tag":"local_block","protocol":"blackhole"},{"tag":"local_pass","protocol":"freedom"}]}'
@@ -4966,14 +4979,24 @@ writeXrayRouting() {
         fi
     fi
     addrs=$(localGlobalAddrs)
-    # ruleTag 各不相同、都以 local-block 开头：Xray 26.9.9 起启动时就查 ruleTag 重复，撞了直接起不来
-    updated=$(jq -n --arg ports "${CHAIN_BRIDGE_PORT}-${CHAIN_BRIDGE_PORT_LAST}${apiPort:+,${apiPort}}" --argjson hops "${hops}" --argjson addrs "${addrs}" --argjson rules "${rules}" '
+    mainland=false
+    [[ -f "${MAINLAND_BLOCK_FILE}" ]] && mainland=true
+    # ruleTag 各不相同、都以 local-block 开头：Xray 26.9.9 起启动时就查 ruleTag 重复，撞了直接起不来。
+    # 屏蔽大陆排在本机封锁之后；放行的 Google 域名照后面的规则走：后面每条各复制一份、条件加上这些域名，排在屏蔽之前。
+    # AsIs 下 geoip 只对客户端直接给的 IP 生效，与 sing-box 一侧相同
+    updated=$(jq -n --arg ports "${CHAIN_BRIDGE_PORT}-${CHAIN_BRIDGE_PORT_LAST}${apiPort:+,${apiPort}}" --argjson hops "${hops}" --argjson addrs "${addrs}" --argjson rules "${rules}" \
+        --argjson mainland "${mainland}" --argjson exempt "${MAINLAND_BLOCK_EXEMPT}" '
         {routing: {domainStrategy: "AsIs", rules: (
             (if ($hops | length) > 0 then [{type: "field", ruleTag: "local-block-pass", inboundTag: $hops, outboundTag: "local_pass"}] else [] end)
             + [{type: "field", ruleTag: "local-block-port", port: $ports, outboundTag: "local_block"},
                {type: "field", ruleTag: "local-block-ip", outboundTag: "local_block",
                 ip: (["0.0.0.0/8", "10.0.0.0/8", "127.0.0.0/8", "100.100.100.200/32", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/4",
                      "255.255.255.255/32", "::/128", "::1/128", "fc00::/7", "fe80::/10", "ff00::/8"] + $addrs)}]
+            + (if $mainland then
+                   [$rules[] + {domain: [$exempt[] | "domain:" + .]}]
+                   + [{type: "field", ruleTag: "local-block-mainland", domain: ["geosite:cn"], outboundTag: "local_block"},
+                      {type: "field", ruleTag: "local-block-mainland-ip", ip: ["geoip:cn"], outboundTag: "local_block"}]
+               else [] end)
             + $rules)}}') || return 1
     rm -f "${routing}.bak.chain"
     [[ -f "${routing}" ]] && current=$(jq -cS . "${routing}" 2>/dev/null)
@@ -5007,6 +5030,129 @@ localBlockInject() {
                | if (.action // "route") == "route" and ($direct | has($o)) then guard($o), $ipBlock[], . else . end]
             + (if $direct | has($final) then [$unresolved + resolveFor($final)] + $ipBlock else [] end)' "${merged}") || return 1
     jsonWriteFile "${merged}" "${out}" false
+}
+
+# mainlandBlockSync DIR → 合并前按开关落 geosite-cn / geoip-cn 的规则集片段（带 cache_file），关着就删；没变不写。
+# 定义走片段而不在合并后注入：http_client 按内核版本的改写（normalizeSingBoxRuleSetHttpClient）只看片段
+mainlandBlockSync() {
+    local file="${1}mainland_block.json" current=/dev/null fragment
+    if [[ ! -f "${MAINLAND_BLOCK_FILE}" ]]; then
+        rm -f "${file}"
+        return 0
+    fi
+    [[ -f "${file}" ]] && current=${file}
+    fragment=$(jq -cn --slurpfile old "${current}" --argjson site "$(multiChainRuleSetDef geosite-cn)" --argjson ip "$(multiChainRuleSetDef geoip-cn)" \
+        --arg cache "${SINGBOX_CONF_DIR}/cache.db" '
+        {route: {rule_set: [$site, $ip]}, experimental: {cache_file: {enabled: true, path: $cache}}} | select(. != $old[0])') || return 1
+    [[ -z "${fragment}" ]] || jsonWriteFile "${file}" "${fragment}" false
+}
+
+# mainlandBlockInject MERGED → 开着屏蔽大陆网站时，拒绝大陆域名（放行 MAINLAND_BLOCK_EXEMPT）与客户端直接给的大陆 IP，插到路由最前。
+# 这时还没解析，geoip 只认字面 IP。链式的规则里也用到这两个规则集时定义有两份，按 tag 去重
+mainlandBlockInject() {
+    local merged=$1 out
+    [[ -f "${MAINLAND_BLOCK_FILE}" ]] || return 0
+    out=$(jq --argjson exempt "${MAINLAND_BLOCK_EXEMPT}" '
+        .route.rule_set = ((.route.rule_set // []) | unique_by(.tag))
+        | .route.rules = [{type: "logical", mode: "and", rules: [{rule_set: ["geosite-cn"]}, {domain_suffix: $exempt, invert: true}], action: "reject"},
+                          {rule_set: ["geoip-cn"], action: "reject"}] + (.route.rules // [])' "${merged}") || return 1
+    jsonWriteFile "${merged}" "${out}" false
+}
+
+# mainlandBlockApply → 开关改过之后：Xray 路由重写并过 -test，sing-box 重新合并（合并自带 check），两边都过了才重载内核。
+# 重载放子 shell：起不来时它 exit 1，不隔开就到不了调用方的回滚（sing-box 首次下载规则集失败就会这样）
+mainlandBlockApply() {
+    if [[ "${coreKind}" == "1" ]]; then
+        xrayChainSync || return 1
+        xrayConfigTest || return 1
+    fi
+    if singBoxWanted; then
+        singBoxMergeConfig || return 1
+    fi
+    (reloadCore)
+}
+
+# mainlandBlockWrite on|off → 只改开关文件
+mainlandBlockWrite() {
+    if [[ "$1" == on ]]; then
+        : >"${MAINLAND_BLOCK_FILE}"
+    else
+        rm -f "${MAINLAND_BLOCK_FILE}"
+    fi
+}
+
+# mainlandBlockSave on|off → 改开关并生效；没能生效就改回原样再生效一次。sing-box 要跑时先查两个规则集取得到：
+# 它起步时有一个下载不到就整个退出
+mainlandBlockSave() {
+    local want=$1 was=off
+    [[ -f "${MAINLAND_BLOCK_FILE}" ]] && was=on
+    readInstallType
+    if [[ -z "${coreKind}" ]]; then
+        echoContent red " ---> $(t MAINLAND_BLOCK_NO_CORE)"
+        return 1
+    fi
+    if [[ "${want}" == on ]] && singBoxWanted && ! multiChainRuleSetsAvailable geosite-cn geoip-cn; then
+        return 1
+    fi
+    sidecarReloadGuard || return 1
+    # 老机器的 geo 文件是装机时从别处下的、不会自己换：先换成 MetaCubeX 的最新版，两个内核拦的才是同一份
+    if [[ "${want}" == on && "${coreKind}" == "1" ]] && ! geoFilesRefresh "${XRAY_DIR}/"; then
+        echoContent red " ---> $(t MAINLAND_BLOCK_GEO_FAILED)"
+        return 1
+    fi
+    if ! mainlandBlockWrite "${want}"; then
+        echoContent red " ---> $(t MAINLAND_BLOCK_WRITE_FAILED "${MAINLAND_BLOCK_FILE}")"
+        return 1
+    fi
+    if mainlandBlockApply; then
+        if [[ "${want}" == on ]]; then
+            echoContent green " ---> $(t MAINLAND_BLOCK_ENABLED)"
+            echoContent yellow " ---> $(t MAINLAND_BLOCK_MEMBER_HINT)"
+            # sing-box 的规则集每天自己更新，Xray 的 geo 只有定时任务会换：没开就说一声，开不开由机主定（开了每天重启一次 Xray）
+            if [[ "${coreKind}" == "1" ]] && ! crontabHas "${PROXY_AGENT_DIR}/install.sh UpdateGeo"; then
+                echoContent yellow " ---> $(t MAINLAND_BLOCK_GEO_CRON_HINT)"
+            fi
+        else
+            echoContent green " ---> $(t MAINLAND_BLOCK_DISABLED)"
+        fi
+        return 0
+    fi
+    mainlandBlockWrite "${was}" && mainlandBlockApply
+    echoContent red " ---> $(t MAINLAND_BLOCK_APPLY_FAILED)"
+    return 1
+}
+
+# mainlandBlockMenu → 菜单 3 里的开关：说明它拦什么、对成员有什么影响，再按当前状态问开还是关
+mainlandBlockMenu() {
+    local answer
+    echoContent skyBlue "\n$(t MAINLAND_BLOCK_TITLE)"
+    echoContent red "\n=============================================================="
+    echoContent yellow "$(t MAINLAND_BLOCK_INTRO)\n"
+    if [[ -f "${MAINLAND_BLOCK_FILE}" ]]; then
+        echoContent green "$(t MAINLAND_BLOCK_STATUS_ON)"
+        read -r -p "$(t MAINLAND_BLOCK_DISABLE_PROMPT)" answer
+        if isYesInput "${answer}"; then
+            mainlandBlockSave off
+        fi
+    else
+        echoContent yellow "$(t MAINLAND_BLOCK_STATUS_OFF)"
+        read -r -p "$(t MAINLAND_BLOCK_ENABLE_PROMPT)" answer || return 0
+        if [[ -z "${answer}" ]] || isYesInput "${answer}"; then
+            mainlandBlockSave on
+        fi
+    fi
+}
+
+# mainlandBlockOffer → 开拼车之后问一次要不要屏蔽大陆网站，回车即开；已经开着或不在终端上不问，读不到输入不开。
+# 总是返回 0：没开成的原因 mainlandBlockSave 已经打出，拼车照样算开好了
+mainlandBlockOffer() {
+    local answer
+    [[ ! -f "${MAINLAND_BLOCK_FILE}" ]] && stdinIsTty || return 0
+    echoContent yellow "\n$(t MAINLAND_BLOCK_CARPOOL_OFFER)"
+    read -r -p "$(t MAINLAND_BLOCK_ENABLE_PROMPT)" answer || return 0
+    if [[ -z "${answer}" ]] || isYesInput "${answer}"; then
+        mainlandBlockSave on || return 0
+    fi
 }
 
 # chainInboundSourceInject MERGED → 出口或中继限了来源时，别的来源连进 chain_inbound 一律 reject，TCP / UDP 都管，不靠防火墙。
@@ -6319,6 +6465,7 @@ singBoxMergeConfig() {
         fi
     fi
     chainBridgeSync || return 1
+    mainlandBlockSync "${fragmentDir}" || return 1
 
     # 一次性迁移：移除已下线的「菜单 15 域名黑名单」遗留片段。
     # block 类 outbound 是 sing-box 1.11 起弃用的旧写法（1.14.4 的 check 还认），这些文件没有菜单管了，留着也用不上。
@@ -6399,7 +6546,12 @@ singBoxMergeConfig() {
         rm -f "${tmpFile}"
         return 1
     fi
-    # 排在账号规则之后注入，插到最前，所以封锁规则在最前面
+    if ! mainlandBlockInject "${tmpFile}"; then
+        echoContent red " ---> $(t SINGBOX_MAINLAND_BLOCK_FAILED)"
+        rm -f "${tmpFile}"
+        return 1
+    fi
+    # 排在账号规则与屏蔽大陆之后注入，插到最前，所以本机封锁在最前面
     if ! localBlockInject "${tmpFile}"; then
         echoContent red " ---> $(t SINGBOX_LOCAL_BLOCK_FAILED)"
         rm -f "${tmpFile}"
@@ -9739,6 +9891,7 @@ carpoolEnable() {
         echoContent yellow " ---> $(t CARPOOL_REENABLE_USAGE_RESET)"
     fi
     echoContent yellow " ---> $(t CARPOOL_ENABLED_HINT "${CARPOOL_MEMBERS_FILE}")"
+    mainlandBlockOffer
 }
 
 # carpoolDisable → 关闭 = 不再计量：Xray 在跑就先采一次，超额停用者恢复、到期与手动停用者保持（可选一并恢复）；
@@ -11547,6 +11700,7 @@ chainProxyMenu() {
     echoContent yellow "5.$(t CHAIN_MENU_UNINSTALL)"
     echoContent yellow "6.$(t EXT_MENU_TITLE)"
     echoContent yellow "7.$(t CHAIN_MENU_ACCOUNT_EXIT)"
+    echoContent yellow "8.$(t MAINLAND_BLOCK_TITLE) [$(if [[ -f "${MAINLAND_BLOCK_FILE}" ]]; then t MAINLAND_BLOCK_ON_MARK; else t MAINLAND_BLOCK_OFF_MARK; fi)]"
 
     read -r -p "$(t PROMPT_SELECT):" selectType
 
@@ -11571,6 +11725,9 @@ chainProxyMenu() {
         ;;
     7)
         chainAccountExitMenu
+        ;;
+    8)
+        mainlandBlockMenu
         ;;
     esac
 }
@@ -13324,6 +13481,13 @@ multiChainRuleSetUrl() {
     esac
 }
 
+# multiChainRuleSetDef TAG → 这个远程规则集的定义（一行 JSON），链式路由与屏蔽大陆网站都用它
+multiChainRuleSetDef() {
+    local url
+    url=$(multiChainRuleSetUrl "$1") || return 1
+    jq -cn --arg tag "$1" --arg url "${url}" '{tag: $tag, type: "remote", format: "binary", url: $url, http_client: "rule_set_http", update_interval: "1d"}'
+}
+
 # multiChainRuleSetsAvailable TAG... → 逐个 HEAD 一遍，404 或连不上都打红返回 1：sing-box 起步时有一个远程规则集下载不到就整个退出
 multiChainRuleSetsAvailable() {
     local tag code
@@ -14545,18 +14709,7 @@ generateMultiChainRouteConfig() {
                 # 规则集只定义一次，按整名比：google 与 google-play 这类互为前缀
                 if [[ "${usedRuleSets}," != *",${ruleset},"* ]]; then
                     usedRuleSets="${usedRuleSets},${ruleset}"
-
-                    local rulesetUrl
-                    rulesetUrl=$(multiChainRuleSetUrl "${ruleset}")
-
-                    ruleSetDefs=$(echo "${ruleSetDefs}" | jq --arg tag "${ruleset}" --arg url "${rulesetUrl}" '. + [{
-                        "tag": $tag,
-                        "type": "remote",
-                        "format": "binary",
-                        "url": $url,
-                        "http_client": "rule_set_http",
-                        "update_interval": "1d"
-                    }]')
+                    ruleSetDefs=$(jq -c --argjson set "$(multiChainRuleSetDef "${ruleset}")" '. + [$set]' <<<"${ruleSetDefs}") || return 1
                 fi
             done
 
@@ -14595,18 +14748,7 @@ generateMultiChainRouteConfig() {
             # 如果规则集未添加，添加定义
             if [[ "${usedRuleSets}," != *",${geoipTag},"* ]]; then
                 usedRuleSets="${usedRuleSets},${geoipTag}"
-
-                local geoipUrl
-                geoipUrl=$(multiChainRuleSetUrl "${geoipTag}")
-
-                ruleSetDefs=$(echo "${ruleSetDefs}" | jq --arg tag "${geoipTag}" --arg url "${geoipUrl}" '. + [{
-                    "tag": $tag,
-                    "type": "remote",
-                    "format": "binary",
-                    "url": $url,
-                    "http_client": "rule_set_http",
-                    "update_interval": "1d"
-                }]')
+                ruleSetDefs=$(jq -c --argjson set "$(multiChainRuleSetDef "${geoipTag}")" '. + [$set]' <<<"${ruleSetDefs}") || return 1
             fi
 
             # 添加路由规则

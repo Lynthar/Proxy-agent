@@ -492,6 +492,46 @@ if ip addr add "${selfAddr}/32" dev lo 2>/dev/null; then
 fi
 
 # ============================================================================
+# 屏蔽大陆网站：菜单 3 → 8 开关。开着时经代理连大陆域名与大陆 IP 被拒，Google 的 .cn 与境外照通；关掉后恢复
+# ============================================================================
+
+echo ""
+echo -e "${YELLOW}=== 屏蔽大陆网站 ===${NC}"
+# mainlandCheck URL 000|ok DESC → 先不经代理连一次当对照，连得上（2xx / 3xx）才断言经代理的结果：本来就连不上的分不出是不是被拦
+mainlandCheck() {
+    local direct
+    direct=$(curl -sk -o /dev/null -w '%{http_code}' --max-time 10 "$1" 2>/dev/null)
+    if [[ ! "${direct}" =~ ^[23][0-9][0-9]$ ]]; then
+        echo "  - 跳过：不经代理连 $1 得到 ${direct}，分不出是不是被拦"
+        return 0
+    fi
+    assert_equals "$2" "$(viaProxyCode "$1" | sed -E 's/^[23][0-9][0-9]$/ok/')" "$3"
+}
+# 老机器上的 geo 文件是装机时下的旧库：换成读不了的占位，开关得先把它换成新的，下面的 -test 与拦截才过得去
+[[ "${E2E_CORE}" == "xray" ]] && printf 'stale' >"${INSTALL_ROOT}/xray/geosite.dat"
+mainlandOut=$(printf '3\n8\n\n' | V2RAY_LANG=en pasly 2>&1)
+assert_contains "${mainlandOut}" "Blocking of mainland China sites is on" "菜单 3 → 8：回车即开"
+if [[ "${E2E_CORE}" == "xray" ]]; then
+    assert_equals "yes" "$([[ "$(head -c 5 "${INSTALL_ROOT}/xray/geosite.dat")" != stale ]] && echo yes || echo no)" "开的时候 geo 文件换成了新的"
+    assert_contains "${mainlandOut}" "16 → 1 → 8" "开的时候没开 geo 每日更新：说明 Xray 的清单不会自己更新"
+fi
+if [[ "${E2E_CORE}" == "xray" ]]; then
+    mainlandRule=$(jq -c '[.routing.rules[] | select(.ruleTag == "local-block-mainland") | .domain[]]' "${XRAY_CONF_DIR}/09_routing.json" 2>/dev/null)
+else
+    mainlandRule=$(jq -c '[.route.rules[] | select(.action == "reject") | .rules[]?.rule_set[]?]' "${INSTALL_ROOT}/sing-box/conf/config.json" 2>/dev/null)
+fi
+assert_contains "${mainlandRule}" "cn" "开着时 ${CORE_LABEL} 的路由里有屏蔽大陆的规则"
+sleep 3
+mainlandCheck https://www.baidu.com/ 000 "开着时经代理连大陆网站被拒"
+mainlandCheck "https://223.5.5.5/resolve?name=example.com&type=A" 000 "开着时经代理直接连大陆 IP 被拒"
+mainlandCheck https://www.google.cn/generate_204 ok "开着时 Google 的 .cn 域名照通（Play 商店连 services.googleapis.cn）"
+mainlandCheck https://www.google.com/generate_204 ok "开着时境外网站照通"
+mainlandOut=$(printf '3\n8\ny\n' | V2RAY_LANG=en pasly 2>&1)
+assert_contains "${mainlandOut}" "Blocking of mainland China sites is off" "菜单 3 → 8：答 y 关掉"
+sleep 3
+mainlandCheck https://www.baidu.com/ ok "关掉后经代理连大陆网站恢复"
+
+# ============================================================================
 # 内核崩过之后服务管理器不再拉它（OpenRC 停在 crashed，systemd 连崩撞上启动上限），菜单「打开」照样起得来；systemd 上的 sing-box 隔 10 秒才重拉、撞不上，不跑
 # ============================================================================
 
@@ -578,6 +618,7 @@ if [[ "${E2E_CORE}" == "xray" ]]; then
     rm -f /tmp/proxy-agent-e2e-binmiss /tmp/proxy-agent-e2e-binstop
     ( while [[ ! -e /tmp/proxy-agent-e2e-binstop ]]; do [[ -e "${XRAY_BIN}" ]] || echo x >>/tmp/proxy-agent-e2e-binmiss; sleep 0.02; done ) &
     binWatchPid=$!
+    geoBefore=$(sha256sum "${INSTALL_ROOT}/xray/geosite.dat" | awk '{print $1}')
     coreUpOut=$(printf '16\n1\n1\ny\n' | V2RAY_LANG=en pasly 2>&1)
     coreUpRc=$?
     : >/tmp/proxy-agent-e2e-binstop
@@ -591,6 +632,7 @@ if [[ "${E2E_CORE}" == "xray" ]]; then
     assert_equals "yes" "$(pgrep -x xray >/dev/null && echo yes || echo no)" "重装内核后 Xray 在跑"
     assert_equals "no|0" "$([[ -e "${XRAY_BIN}.update-bak" ]] && echo yes || echo no)|$(find "${INSTALL_ROOT}/xray" -maxdepth 1 -name '.fetch.*' | wc -l | tr -d ' ')" \
         "重装内核后不留备份与暂存目录"
+    assert_equals "${geoBefore}" "$(sha256sum "${INSTALL_ROOT}/xray/geosite.dat" | awk '{print $1}')" "重装内核不拿包里带的 geo 文件盖掉机器上的"
     assert_equals "yes" "$([[ "${binMissed:-0}" -le 10 ]] && echo yes || echo no)" "下载、校验、解包的全程在用的二进制都在（缺席的采样 ${binMissed:-0} 次）"
 fi
 

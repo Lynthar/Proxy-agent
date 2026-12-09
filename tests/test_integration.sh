@@ -2861,7 +2861,7 @@ echo ""
 
 echo -e "${YELLOW}=== 测试拼车钩子与 tick ===${NC}"
 
-CP_FN_NAMES="subscribeIsMerged subscribeLocationsFile subscribeAuthority applyAccountChangeAllProtocols carpoolUserinfoUsageDropped carpoolSyncUserinfo nginxPids xrayConfigTest readInstallType readInstallProtocolType carpoolLock carpoolUnlock carpoolEnabled xrayDaemonPid xrayDaemonRunning singBoxDaemonPid singBoxDaemonRunning singBoxFragmentsHaveInbounds singBoxWanted sidecarBlocksReload sidecarReloadGuard carpoolCurrentClientsMap crontabHas crontabReplace ensureCarpoolCron ensureCarpoolXray carpoolReconcile carpoolCollect carpoolMachineStep carpoolCollectBeforeStop carpoolSubscribeMd5 carpoolMemberPageKey carpoolWritePlaceholders carpoolRefreshSubscribe carpoolJudgeAndWrite carpoolSetNotified carpoolSubscribeSettled carpoolSettle carpoolTick carpoolRefuseIfEnabled carpoolCheckPrerequisites xrayInstalledVersion carpoolPickApiPort carpoolApiReady carpoolAllAccounts carpoolFillUuids carpoolRemoveCron removeSubscriptionFiles carpoolFixRequiredProtocols carpoolConfirmReenable carpoolEnable carpoolDisable stdinIsTty carpoolApply carpoolResetUsage carpoolUsageHeader carpoolWritePage carpoolRemovePages carpoolReloadNginx carpoolInsertPageBlock carpoolEnsureNginxLocation carpoolPendingText carpoolRenderPages carpoolPageUrlBase carpoolShowPageLinks carpoolPageSetToken carpoolPageEnable carpoolPageDisable carpoolTelegramSend carpoolNotifyEvents carpoolTickExitTrap carpoolTelegramMask carpoolTelegramConfigure carpoolTelegramTest carpoolTelegramDisable carpoolPageMenu carpoolMembersClean carpoolMembersEditApply carpoolAsk carpoolShowProtocolChoices carpoolShowMemberLinks carpoolMemberAdd carpoolMemberEdit carpoolMenu addUser removeAccount cronFunction backupConfigSnapshot restoreConfigSnapshot installCronTLS removeOwnCronEntries chainAccountReadState chainAccountBridges chainXrayWired xrayChainSync writeXrayRouting localBlockApiPort localGlobalAddrs chainAccountForget accountAllNames accountListMenu accountMenu accountShowLinks subscribeSettingsMenu shareQrCode"
+CP_FN_NAMES="subscribeIsMerged subscribeLocationsFile subscribeAuthority applyAccountChangeAllProtocols carpoolUserinfoUsageDropped carpoolSyncUserinfo nginxPids xrayConfigTest readInstallType readInstallProtocolType carpoolLock carpoolUnlock carpoolEnabled xrayDaemonPid xrayDaemonRunning singBoxDaemonPid singBoxDaemonRunning singBoxFragmentsHaveInbounds singBoxWanted sidecarBlocksReload sidecarReloadGuard carpoolCurrentClientsMap crontabHas crontabReplace ensureCarpoolCron ensureCarpoolXray carpoolReconcile carpoolCollect carpoolMachineStep carpoolCollectBeforeStop carpoolSubscribeMd5 carpoolMemberPageKey carpoolWritePlaceholders carpoolRefreshSubscribe carpoolJudgeAndWrite carpoolSetNotified carpoolSubscribeSettled carpoolSettle carpoolTick carpoolRefuseIfEnabled carpoolCheckPrerequisites xrayInstalledVersion carpoolPickApiPort carpoolApiReady carpoolAllAccounts carpoolFillUuids carpoolRemoveCron removeSubscriptionFiles carpoolFixRequiredProtocols carpoolConfirmReenable carpoolEnable carpoolDisable stdinIsTty carpoolApply carpoolResetUsage carpoolUsageHeader carpoolWritePage carpoolRemovePages carpoolReloadNginx carpoolInsertPageBlock carpoolEnsureNginxLocation carpoolPendingText carpoolRenderPages carpoolPageUrlBase carpoolShowPageLinks carpoolPageSetToken carpoolPageEnable carpoolPageDisable carpoolTelegramSend carpoolNotifyEvents carpoolTickExitTrap carpoolTelegramMask mainlandBlockOffer carpoolTelegramConfigure carpoolTelegramTest carpoolTelegramDisable carpoolPageMenu carpoolMembersClean carpoolMembersEditApply carpoolAsk carpoolShowProtocolChoices carpoolShowMemberLinks carpoolMemberAdd carpoolMemberEdit carpoolMenu addUser removeAccount cronFunction backupConfigSnapshot restoreConfigSnapshot installCronTLS removeOwnCronEntries chainAccountReadState chainAccountBridges chainXrayWired xrayChainSync writeXrayRouting localBlockApiPort localGlobalAddrs chainAccountForget accountAllNames accountListMenu accountMenu accountShowLinks subscribeSettingsMenu shareQrCode"
 CP_FNS=$(sed -n "$(for _f in ${CP_FN_NAMES}; do printf '/^%s() {/,/^}/p\n' "${_f}"; done)" install.sh)
 assert_not_empty "${CP_FNS}" "拼车：抽到 install.sh 原文"
 assert_equals "$(wc -w <<<"${CP_FN_NAMES}" | tr -d ' ')" "$(grep -c '^[a-zA-Z0-9]*() {$' <<<"${CP_FNS}")" "拼车：每个函数都抽到了（抽不到说明函数体里出现了顶格的 }）"
@@ -4525,6 +4525,7 @@ rm -rf "${UX_ROOT}" && mkdir -p "${UX_ROOT}/xray/conf"
 echo '{"inbounds":[]}' >"${UX_ROOT}/xray/conf/02_VLESS_TCP_inbounds.json"
 printf '#!/bin/sh\necho "Xray 26.3.27 (Xray, Penetrates Everything.)"\n' >"${UX_ROOT}/xray/xray"
 chmod +x "${UX_ROOT}/xray/xray"
+printf managed >"${UX_ROOT}/xray/geosite.dat"
 _out=$(env PROXY_AGENT_DIR="${UX_ROOT}" UX_FN="${UX_FN}" V2RAY_LANG=zh_CN bash -c '
     source lib/i18n.sh; source lib/constants.sh; source lib/utils.sh; source lib/json-utils.sh
     eval "${UX_FN}"
@@ -4532,7 +4533,7 @@ _out=$(env PROXY_AGENT_DIR="${UX_ROOT}" UX_FN="${UX_FN}" V2RAY_LANG=zh_CN bash -
     wget() { local d= a=; while [[ $# -gt 0 ]]; do [[ "$1" != -P ]] || d=$2; a=$1; shift; done; echo x >"${d}${a##*/}"; }
     extractXrayHash() { echo deadbeef; }
     verifySHA256() { return 0; }
-    unzip() { printf "#!/bin/sh\necho Xray 26.11.9\n" >"${*: -1}/xray"; }
+    unzip() { printf "#!/bin/sh\necho Xray 26.11.9\n" >"${*: -1}/xray"; printf bundled >"${*: -1}/geosite.dat"; printf bundled >"${*: -1}/geoip.dat"; }
     handleXray() { echo "handleXray $1 coreKind=${coreKind}"; }
     subscribeRebuildAfterUpgrade() { echo "rebuild coreKind=${coreKind}"; }
     xrayCoreCPUVendor=Xray-linux-64 release=debian
@@ -4542,6 +4543,8 @@ assert_equals "handleXray start coreKind=1|rebuild coreKind=1" "$(grep -E '^(han
     "updateXray：纯 Xray 机换内核后重读安装态，起内核与订阅补建时 coreKind 是 1"
 assert_equals "Xray 26.11.9|absent" "$("${UX_ROOT}/xray/xray")|$([[ -e "${UX_ROOT}/xray/xray.update-bak" ]] && echo present || echo absent)" \
     "updateXray：换上的是新二进制，备份删掉"
+assert_equals "managed|bundled" "$(cat "${UX_ROOT}/xray/geosite.dat")|$(cat "${UX_ROOT}/xray/geoip.dat" 2>/dev/null)" \
+    "updateXray：包里带的 geo 文件不盖掉机器上已有的（屏蔽大陆网站靠它与 sing-box 同源），机器上没有的才留下"
 # 新内核起不来：换回备份再起旧的（刚崩过的服务状态由 handleXray 清），返回 1、不补建订阅。run_ux_fail [fail] → fail 时旧内核也起不来
 run_ux_fail() {
     rm -rf "${UX_ROOT}" && mkdir -p "${UX_ROOT}/xray/conf"
@@ -5168,7 +5171,7 @@ echo ""
 
 echo -e "${YELLOW}=== 测试按账号选出口 ===${NC}"
 
-CA_FN_NAMES="singBoxProbeExitIP localBlockApiPort singBoxDaemonPid singBoxDaemonRunning localGlobalAddrs writeXrayRouting localBlockInject chainAccountReadState chainAccountBridges chainAccountAssignPorts chainXrayWired xrayChainSync chainBridgeSync chainWiringSync configureXrayForMultiChain chainAccountInject chainAccountApply xrayConfigTest chainAccountSave chainAccountForget accountAllNames chainAccountExitLabel chainAccountExitMenu writeChainInfoAtomic chainFileModify chainReadName chainReadFirstRule chainLinkBuild chainStoreExit chainFinishAdd addExternalNodeAsChain addChainToConfig chainPickExit chainRestartSingBox chainSetupBegin chainSetupTrack chainSetupUndo chainSetupRecover chainSetupStart chainSetupAllow chainSetupCommit chainReadPublicIP chainReadAllowedIP chainReportPortOpened chainRoleInfoFile writeChainInbound chainInboundAllowedIP chainExitCode chainRelayCode chainPrintHops chainInitEntryState validateChainName removeMultiChainOutbound xrayChainUnwire chainReadRule chainRuleLabel getPresetDisplayName validateIpCidrs updateChainKey showMultiChainSummary multiChainAddChain testMultiChainConnection testExternalNodeConnection selectSSMethod generateExternalOutboundConfig getExternalNodeById initExternalNodeFile getPresetRulesets multiChainRuleSetUrl multiChainRuleSetsAvailable multiChainRuleSetStatus legacyRoutingClear addXrayOutbound isValidIP isLocalBlockedIP ipv6Hex xrayChainUnwired multiChainEnsureXrayWired externalNodeUsers deleteExternalNode getExternalNodeCount removeExternalNodeFromFile finalizeMultiChainConfig chainRouteLazyResolve migrateChainRouteResolve migrateChainHopMultiplex chainExitDefs chainExitTarget chainExitIsSni chainWarpEnsureRegistered chainWarpFragment chainLocalExitFragment addLocalExitAsChain multiChainAddOne singBoxProbeEndpointIP migrateChainEntryState chainHopOutbounds chainReadManualExit addSingleChainOutbound chainIsExitMachine chainRefuseRemoteOnExit _linkCheckEndpoint _linkRefuse isValidDomain _chainTCPProbe chainCleanDomains chainRevertTable chainCommitTable chainDeleteRule"
+CA_FN_NAMES="singBoxProbeExitIP localBlockApiPort singBoxDaemonPid singBoxDaemonRunning localGlobalAddrs writeXrayRouting localBlockInject mainlandBlockSync mainlandBlockInject mainlandBlockApply mainlandBlockWrite mainlandBlockSave mainlandBlockMenu mainlandBlockOffer multiChainRuleSetDef chainAccountReadState chainAccountBridges chainAccountAssignPorts chainXrayWired xrayChainSync chainBridgeSync chainWiringSync configureXrayForMultiChain chainAccountInject chainAccountApply xrayConfigTest chainAccountSave chainAccountForget accountAllNames chainAccountExitLabel chainAccountExitMenu writeChainInfoAtomic chainFileModify chainReadName chainReadFirstRule chainLinkBuild chainStoreExit chainFinishAdd addExternalNodeAsChain addChainToConfig chainPickExit chainRestartSingBox chainSetupBegin chainSetupTrack chainSetupUndo chainSetupRecover chainSetupStart chainSetupAllow chainSetupCommit chainReadPublicIP chainReadAllowedIP chainReportPortOpened chainRoleInfoFile writeChainInbound chainInboundAllowedIP chainExitCode chainRelayCode chainPrintHops chainInitEntryState validateChainName removeMultiChainOutbound xrayChainUnwire chainReadRule chainRuleLabel getPresetDisplayName validateIpCidrs updateChainKey showMultiChainSummary multiChainAddChain testMultiChainConnection testExternalNodeConnection selectSSMethod generateExternalOutboundConfig getExternalNodeById initExternalNodeFile getPresetRulesets multiChainRuleSetUrl multiChainRuleSetsAvailable multiChainRuleSetStatus legacyRoutingClear addXrayOutbound isValidIP isLocalBlockedIP ipv6Hex xrayChainUnwired multiChainEnsureXrayWired externalNodeUsers deleteExternalNode getExternalNodeCount removeExternalNodeFromFile finalizeMultiChainConfig chainRouteLazyResolve migrateChainRouteResolve migrateChainHopMultiplex chainExitDefs chainExitTarget chainExitIsSni chainWarpEnsureRegistered chainWarpFragment chainLocalExitFragment addLocalExitAsChain multiChainAddOne singBoxProbeEndpointIP migrateChainEntryState chainHopOutbounds chainReadManualExit addSingleChainOutbound chainIsExitMachine chainRefuseRemoteOnExit _linkCheckEndpoint _linkRefuse isValidDomain _chainTCPProbe chainCleanDomains chainRevertTable chainCommitTable chainDeleteRule"
 CA_FNS=$(sed -n "$(for _f in ${CA_FN_NAMES}; do printf '/^%s() {/,/^}/p\n' "${_f}"; done)" install.sh)
 assert_equals "$(wc -w <<<"${CA_FN_NAMES}" | tr -d ' ')" "$(grep -c '^[a-zA-Z0-9_]*() {$' <<<"${CA_FNS}")" "按账号选出口：每个函数都抽到了"
 CA_FNS+=$'\n'"${XRAY_RESTART_FN}"
@@ -6721,6 +6724,130 @@ run_ca "localBlockInject ${CA_MERGED}" >/dev/null 2>&1
 assert_equals '["0.0.0.0/8","100.100.100.200/32","::ffff:0:0/96","203.0.113.5"]' "$(jq -c '.route.rules[1].ip_cidr' "${CA_MERGED}")" "本机地址（sing-box）：并进 ip_cidr"
 CA_ADDRS=
 
+# --- 屏蔽大陆网站：开关文件在时，两个内核紧跟本机封锁拒绝大陆域名与客户端直接给的大陆 IP；Google 在 .cn 下的域名照后面的规则走 ---
+CA_MAINLAND="${CA_ROOT}/mainland_block"
+ca_reset
+printf '%s\n' '{"outbounds":[]}' >"${CA_X}/z_direct_outbound.json"
+: >"${CA_MAINLAND}"
+run_ca 'writeXrayRouting' >/dev/null 2>&1
+assert_equals '["local-block-port","local-block-ip",null,"local-block-mainland","local-block-mainland-ip",null]' "$(ca_rules '[.routing.rules[].ruleTag]')" \
+    "屏蔽大陆（Xray，没接链式）：紧跟本机封锁，排在默认规则之前"
+assert_equals 'true|z_direct_outbound|["geosite:cn"]|["geoip:cn"]|local_block|local_block' \
+    "$(ca_rules '.routing.rules as $r | "\($r[2].domain | index("domain:googleapis.cn") != null)|\($r[2].outboundTag)|\($r[3].domain | tojson)|\($r[4].ip | tojson)|\($r[3].outboundTag)|\($r[4].outboundTag)"' | jq -r .)" \
+    "屏蔽大陆（Xray）：Google 的 .cn 域名照默认规则走直连，其余大陆域名与 IP 进黑洞"
+ca_single '{"accounts": {"bob": "chain_1"}}'
+run_ca 'writeXrayRouting' >/dev/null 2>&1
+assert_equals '[["chain_proxy_chain_1",true,true],["chain_proxy",false,true],["local_block",false,false],["local_block",false,false],["chain_proxy_chain_1",true,false],["chain_proxy",false,false]]' \
+    "$(ca_rules '[.routing.rules[2:][] | [.outboundTag, has("user"), ((.domain // []) | index("domain:google.cn") != null)]]')" \
+    "屏蔽大陆（Xray，接了链式）：按账号与兜底的规则各复制一份、只认放行的域名，排在屏蔽之前；原规则照旧跟在后面"
+rm -f "${CA_MAINLAND}"
+run_ca 'writeXrayRouting' >/dev/null 2>&1
+assert_equals '["local-block-port","local-block-ip",null,null]' "$(ca_rules '[.routing.rules[].ruleTag]')" "屏蔽大陆（Xray）：关掉后屏蔽与复制的规则都不留"
+
+ca_reset
+: >"${CA_MAINLAND}"
+run_ca "mainlandBlockSync ${CA_F}/" >/dev/null 2>&1
+assert_equals "[\"geosite-cn\",\"geoip-cn\"]|rule_set_http|https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/cn.srs|true|${CA_ROOT}/sing-box/conf/cache.db" \
+    "$(jq -r '"\([.route.rule_set[].tag] | tojson)|\(.route.rule_set[0].http_client)|\(.route.rule_set[0].url)|\(.experimental.cache_file.enabled)|\(.experimental.cache_file.path)"' "${CA_F}/mainland_block.json")" \
+    "屏蔽大陆（sing-box）：合并前落规则集片段，定义与链式规则的同一形状，带 cache_file"
+_caInode=$(ls -i "${CA_F}/mainland_block.json" | awk '{print $1}')
+run_ca "mainlandBlockSync ${CA_F}/" >/dev/null 2>&1
+assert_equals "${_caInode}" "$(ls -i "${CA_F}/mainland_block.json" | awk '{print $1}')" "屏蔽大陆（sing-box）：片段没变就不重写"
+rm -f "${CA_MAINLAND}"
+run_ca "mainlandBlockSync ${CA_F}/" >/dev/null 2>&1
+assert_equals "gone" "$([[ -e "${CA_F}/mainland_block.json" ]] && echo kept || echo gone)" "屏蔽大陆（sing-box）：关掉后片段删掉"
+
+CA_MAINLAND_MERGED='{"route":{"rule_set":[{"tag":"geoip-cn","url":"a"},{"tag":"geosite-x","url":"b"},{"tag":"geoip-cn","url":"a"}],"rules":[{"inbound":"x","outbound":"direct"}]}}'
+printf '%s\n' "${CA_MAINLAND_MERGED}" >"${CA_MERGED}"
+run_ca "mainlandBlockInject ${CA_MERGED}" >/dev/null 2>&1
+assert_equals "$(jq -c . <<<"${CA_MAINLAND_MERGED}")" "$(jq -c . "${CA_MERGED}")" "屏蔽大陆（sing-box，关着）：合并结果不动"
+: >"${CA_MAINLAND}"
+run_ca "mainlandBlockInject ${CA_MERGED}; localBlockInject ${CA_MERGED}" >/dev/null 2>&1
+assert_equals 'true|["geosite-cn"]|true|true|{"rule_set":["geoip-cn"],"action":"reject"}|{"inbound":"x","outbound":"direct"}|["geoip-cn","geosite-x"]' \
+    "$(jq -c '.route.rules as $r | "\($r[0].ip_is_private)|\($r[3].rules[0].rule_set | tojson)|\($r[3].rules[1].invert)|\($r[3].rules[1].domain_suffix | index("googleapis.cn") != null)|\($r[4] | tojson)|\($r[5] | tojson)|\([.route.rule_set[].tag] | tojson)"' "${CA_MERGED}" | jq -r .)" \
+    "屏蔽大陆（sing-box）：本机封锁之后拒绝大陆域名（放行 Google 的 .cn）与字面 IP，原规则跟在后面；两份同名规则集定义只留一份"
+_caMerge=$(sed -n '/^singBoxMergeConfig() {/,/^}/p' install.sh)
+assert_equals "yes|yes" "$(awk '/mainlandBlockSync/ {s = NR} /normalizeSingBoxRuleSetHttpClient/ {n = NR} /mainlandBlockInject/ {m = NR} /localBlockInject/ {l = NR} END {print (s && s < n ? "yes" : "no") "|" (m && m < l ? "yes" : "no")}' <<<"${_caMerge}")" \
+    "屏蔽大陆（合并）：片段在 http_client 改写之前落；规则在本机封锁之前注入（本机封锁插到最前，所以排第一）"
+
+# 开关：查得到规则集、两边配置都过了才重载；没生效就改回原样
+ca_reset
+_caSave='readInstallType() { coreKind="${CA_CORE-1}"; }; singBoxWanted() { [[ -n "${CA_SB:-}" ]]; }; sidecarReloadGuard() { :; }
+    geoFilesRefresh() { echo "geo $1" >>"${CA_CALLS}"; [[ -z "${CA_GEO_FAIL:-}" ]]; }; crontabHas() { [[ -n "${CA_GEO_CRON:-}" ]]; }'
+_out=$(run_ca "${_caSave}; mainlandBlockSave on; echo rc=\$?" 2>&1)
+assert_equals "rc=0|on|geo ${CA_ROOT}/xray/ reloadCore" "$(grep -o 'rc=[0-9]' <<<"${_out}")|$([[ -f "${CA_MAINLAND}" ]] && echo on || echo off)|$(paste -sd ' ' - <"${CA_CALLS}")" \
+    "开关（Xray 机）：先把 geo 文件换成最新版（老机器上是装机时下的旧库），再开上、重载一次"
+assert_contains "${_out}" "规则模式" "开关：开上后提醒成员用规则模式"
+assert_contains "${_out}" "16 → 1 → 8" "开关（Xray 机、没开 geo 每日更新）：说明 Xray 的清单不会自己更新、到哪开"
+assert_equals '["geosite:cn"]' "$(ca_rules '.routing.rules[] | select(.ruleTag == "local-block-mainland") | .domain')" "开关：重载前 Xray 路由已按开关重写"
+: >"${CA_CALLS}"
+_out=$(run_ca "${_caSave}; mainlandBlockSave off; echo rc=\$?" 2>&1)
+assert_equals "rc=0|off|reloadCore" "$(grep -o 'rc=[0-9]' <<<"${_out}")|$([[ -f "${CA_MAINLAND}" ]] && echo on || echo off)|$(paste -sd ' ' - <"${CA_CALLS}")" "开关：关掉、重载一次"
+cat >"${CA_ROOT}/xray/xray" <<'EOF'
+#!/usr/bin/env bash
+case "$1 $2" in
+    "help run") echo "  -test" ;;
+    "run -test") echo xraytest >>"${CA_CALLS}"
+        if [[ "${XRAY_TEST_FAIL}" == once && "$(grep -c xraytest "${CA_CALLS}")" == 1 ]]; then echo "failed to load geosite: CN"; exit 1; fi ;;
+esac
+EOF
+chmod +x "${CA_ROOT}/xray/xray"
+: >"${CA_CALLS}"
+_out=$(XRAY_TEST_FAIL=once run_ca "${_caSave}; mainlandBlockSave on; echo rc=\$?" 2>&1)
+assert_equals "rc=1|off|geo ${CA_ROOT}/xray/ xraytest xraytest reloadCore|0" "$(grep -o 'rc=[0-9]' <<<"${_out}")|$([[ -f "${CA_MAINLAND}" ]] && echo on || echo off)|$(paste -sd ' ' - <"${CA_CALLS}")|$(ca_rules '[.routing.rules[] | select(.ruleTag == "local-block-mainland")] | length')" \
+    "开关（Xray -test 不过）：坏配置不重载，开关与路由改回原样、过了 -test 再重载"
+assert_contains "${_out}" "failed to load geosite: CN" "开关（Xray -test 不过）：打出 -test 的原因"
+assert_contains "${_out}" "改回原样" "开关（Xray -test 不过）：说明没生效"
+: >"${CA_ROOT}/xray/xray"
+: >"${CA_CALLS}"
+_out=$(CA_SB=1 CA_HTTP=404 run_ca "${_caSave}; mainlandBlockSave on; echo rc=\$?" 2>&1)
+assert_equals "rc=1|off|0" "$(grep -o 'rc=[0-9]' <<<"${_out}")|$([[ -f "${CA_MAINLAND}" ]] && echo on || echo off)|$(grep -c -e '^geo ' -e merge -e reloadCore "${CA_CALLS}")" \
+    "开关（sing-box 要跑、规则集取不到）：不开、不下 geo、不合并不重载"
+: >"${CA_CALLS}"
+_out=$(CA_SB=1 run_ca "${_caSave}; mainlandBlockSave on; echo rc=\$?" 2>&1)
+assert_equals "rc=0|on|geo ${CA_ROOT}/xray/ merge reloadCore" "$(grep -o 'rc=[0-9]' <<<"${_out}")|$([[ -f "${CA_MAINLAND}" ]] && echo on || echo off)|$(grep -v '^curl' "${CA_CALLS}" | paste -sd ' ' -)" \
+    "开关（Xray 机、旁挂 sing-box 要跑）：查过两个规则集、换过 geo、合并过了才重载"
+rm -f "${CA_MAINLAND}"
+: >"${CA_CALLS}"
+_out=$(CA_CORE=2 CA_SB=1 run_ca "${_caSave}; mainlandBlockSave on; echo rc=\$?" 2>&1)
+assert_equals "rc=0|on|merge reloadCore" "$(grep -o 'rc=[0-9]' <<<"${_out}")|$([[ -f "${CA_MAINLAND}" ]] && echo on || echo off)|$(grep -v '^curl' "${CA_CALLS}" | paste -sd ' ' -)" \
+    "开关（sing-box 内核）：没有 Xray，不动 geo 文件"
+assert_equals "no" "$(grep -q '16 → 1 → 8' <<<"${_out}" && echo yes || echo no)" "开关（sing-box 内核）：不提 geo 每日更新"
+rm -f "${CA_MAINLAND}"
+_out=$(CA_GEO_CRON=1 run_ca "${_caSave}; mainlandBlockSave on; echo rc=\$?" 2>&1)
+assert_equals "rc=0|no" "$(grep -o 'rc=[0-9]' <<<"${_out}")|$(grep -q '16 → 1 → 8' <<<"${_out}" && echo yes || echo no)" "开关（Xray 机、geo 每日更新已开）：不再提"
+rm -f "${CA_MAINLAND}"
+: >"${CA_CALLS}"
+_out=$(CA_GEO_FAIL=1 run_ca "${_caSave}; mainlandBlockSave on; echo rc=\$?" 2>&1)
+assert_equals "rc=1|off|geo ${CA_ROOT}/xray/" "$(grep -o 'rc=[0-9]' <<<"${_out}")|$([[ -f "${CA_MAINLAND}" ]] && echo on || echo off)|$(paste -sd ' ' - <"${CA_CALLS}")" \
+    "开关（Xray 机、geo 文件没换成）：不开、不重写路由不重载"
+assert_contains "${_out}" "没能换成 MetaCubeX" "开关（geo 文件没换成）：说明没开"
+rm -f "${CA_MAINLAND}"
+: >"${CA_CALLS}"
+_out=$(run_ca "${_caSave}; reloadCore() { echo reloadCore >>\"\${CA_CALLS}\"; [[ ! -f \"\${MAINLAND_BLOCK_FILE}\" ]] || exit 1; }; mainlandBlockSave on; echo rc=\$?" 2>&1)
+assert_equals "rc=1|off|geo ${CA_ROOT}/xray/ reloadCore reloadCore" "$(grep -o 'rc=[0-9]' <<<"${_out}")|$([[ -f "${CA_MAINLAND}" ]] && echo on || echo off)|$(paste -sd ' ' - <"${CA_CALLS}")" \
+    "开关（新配置下内核起不来，比如 sing-box 首次下载规则集失败）：重载的 exit 不越过回滚，开关改回原样再重载一次"
+rm -f "${CA_MAINLAND}"
+_out=$(CA_CORE= run_ca "${_caSave}; mainlandBlockSave on; echo rc=\$?" 2>&1)
+assert_equals "rc=1|off" "$(grep -o 'rc=[0-9]' <<<"${_out}")|$([[ -f "${CA_MAINLAND}" ]] && echo on || echo off)" "开关（没装内核）：不开"
+
+# 菜单与开拼车时的询问：回车即开，关要答 y；读不到输入、不在终端上、已经开着都不动
+_caAsk='mainlandBlockSave() { echo "save $1" >>"${CA_CALLS}"; }'
+: >"${CA_CALLS}"
+printf '\n' | run_ca "${_caAsk}; mainlandBlockMenu" >/dev/null 2>&1
+run_ca "${_caAsk}; mainlandBlockMenu" >/dev/null 2>&1 </dev/null
+: >"${CA_MAINLAND}"
+printf '\n' | run_ca "${_caAsk}; mainlandBlockMenu" >/dev/null 2>&1
+printf 'y\n' | run_ca "${_caAsk}; mainlandBlockMenu" >/dev/null 2>&1
+assert_equals "save on|save off" "$(paste -sd '|' - <"${CA_CALLS}")" "菜单：关着时回车即开、读不到输入不开；开着时回车不关、答 y 才关"
+: >"${CA_CALLS}"
+printf '\n' | run_ca "${_caAsk}; stdinIsTty() { return 0; }; mainlandBlockOffer" >/dev/null 2>&1
+rm -f "${CA_MAINLAND}"
+printf '\n' | run_ca "${_caAsk}; stdinIsTty() { return 1; }; mainlandBlockOffer" >/dev/null 2>&1
+_out=$(printf '\n' | run_ca "${_caAsk}; stdinIsTty() { return 0; }; mainlandBlockOffer; echo rc=\$?" 2>&1)
+assert_equals "save on|rc=0" "$(paste -sd '|' - <"${CA_CALLS}")|$(grep -o 'rc=[0-9]' <<<"${_out}")" "开拼车时的询问：已经开着、不在终端上都不问；终端上回车即开"
+assert_contains "${_out}" "实名账号" "开拼车时的询问：说清为什么建议开"
+
 # --- 卸载链式：Xray 重启时按「没接链式」重新生成路由。默认规则只在直连出站还在时才写：规则指向不存在的出站，Xray 会直接断连接 ---
 run_remove_nobak() {
     ca_reset
@@ -7164,7 +7291,7 @@ echo ""
 
 echo -e "${YELLOW}=== 测试 updateGeoSite 失败语义 ===${NC}"
 
-GEO_FN=$(sed -n '/^verifySHA256() {/,/^}/p;/^fetchGeoFiles() {/,/^}/p;/^xrayConfigUsesGeo() {/,/^}/p;/^restoreGeoFiles() {/,/^}/p;/^updateGeoSite() {/,/^}/p' install.sh)
+GEO_FN=$(sed -n '/^verifySHA256() {/,/^}/p;/^fetchGeoFiles() {/,/^}/p;/^xrayConfigUsesGeo() {/,/^}/p;/^restoreGeoFiles() {/,/^}/p;/^geoFilesRefresh() {/,/^}/p;/^updateGeoSite() {/,/^}/p' install.sh)
 GEO_NEW_SUM=$(printf new | { sha256sum 2>/dev/null || shasum -a 256; } | awk '{print $1}')
 assert_not_empty "${GEO_FN}" "updateGeoSite：抽到函数原文"
 GEO_DIR="${MOCK_ROOT}/geo/xray/"
@@ -7289,11 +7416,11 @@ run_update_geo ok
 assert_equals "0" "$?" "updateGeoSite：两个文件都下到后返回 0"
 assert_equals "new new" "$(geo_files)" "updateGeoSite：两个文件都换成了新的"
 assert_equals "no" "$([[ -e "${GEO_DIR}curl-called" ]] && echo yes || echo no)" "updateGeoSite：不查 GitHub API（未认证额度按出口 IP 算，用完就取不到版本号）"
-_geoBase=https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download
+_geoBase=https://github.com/MetaCubeX/meta-rules-dat/releases/latest/download
 assert_equals "${_geoBase}/geosite.dat|${_geoBase}/geosite.dat.sha256sum|${_geoBase}/geoip.dat|${_geoBase}/geoip.dat.sha256sum" \
     "$(paste -sd'|' - <"${GEO_DIR}wget-urls")" "updateGeoSite：文件与它的 .sha256sum 都走 releases/latest/download 的固定地址"
 
-# installXray：默认配置不读 geo，下载失败不中止安装（服务这时已停），但要说出来
+# installXray：只有屏蔽大陆网站与手写规则读 geo，下载失败不中止安装（服务这时已停），但要说出来
 IX_FN=$(sed -n '/^verifySHA256() {/,/^}/p;/^fetchGeoFiles() {/,/^}/p;/^coreStageNew() {/,/^}/p;/^xrayFetch() {/,/^}/p;/^installXray() {/,/^}/p' install.sh)
 IX_DIR="${MOCK_ROOT}/installxray/xray"
 # run_ix GEO_MODE [DGST] → 新装 Xray：桩掉版本解析、下载、解压；GEO_MODE 是 ok 或 fail，DGST 是 .dgst 里取到的哈希（给空串就是没取到），
@@ -11541,7 +11668,7 @@ ${US_PORT_FNS}" US_TTY="${US_TTY:-}" V2RAY_LANG=zh_CN bash -c '
         eval "${US_FNS}"
         for f in removeProtocolPortHopping singBoxAutostart migrateChainEntryState legacyRoutingClear ensureSingBoxLogLevel \
             migrateRetiredRuleSets migrateChainRouteResolve migrateChainHopMultiplex normalizeSingBoxRuleSetHttpClient \
-            chainAccountInject chainInboundSourceInject defaultDomainResolverInject localBlockInject subscribeConfPort; do eval "$f() { :; }"; done
+            chainAccountInject chainInboundSourceInject defaultDomainResolverInject localBlockInject mainlandBlockSync mainlandBlockInject subscribeConfPort; do eval "$f() { :; }"; done
         rm() { local a=() x; for x in "$@"; do a+=("${x/#\/etc\//${PROXY_AGENT_DIR}/etc/}"); done; command rm "${a[@]}"; }
         stdinIsTty() { [[ -n "${US_TTY}" ]]; }
         handleSingBox() { if [[ "$1" == start ]]; then singBoxMergeConfig || exit 1; fi; }
