@@ -6837,8 +6837,30 @@ assert_equals 'rc=1|{"old":true}|0' "$(grep -o 'rc=[0-9]' <<<"${_out}")|$(jq -c 
 assert_contains "${_out}" "校验不过" "取清单（sha256 对不上）：说明原因"
 rm -f "${CA_WGET_DIR}/dlc.dat_plain.yml.sha256sum"
 _out=$(ca_fetch)
+assert_equals 'rc=1|{"old":true}|0' "$(grep -o 'rc=[0-9]' <<<"${_out}")|$(jq -c . "${CA_LIST}")|$(ca_left)" "取清单（取不到 .sha256sum）：不换，不留暂存目录"
+assert_equals "yes|no" "$(grep -q '校验不过' <<<"${_out}" && echo yes || echo no)|$(grep -q '下载大陆清单失败' <<<"${_out}" && echo yes || echo no)" \
+    "取清单（取不到 .sha256sum）：按校验不过报，不把下载成了的清单地址报成失败"
+rm -f "${CA_WGET_DIR}/dlc.dat_plain.yml"
+_out=$(ca_fetch)
 assert_equals 'rc=1|{"old":true}|0' "$(grep -o 'rc=[0-9]' <<<"${_out}")|$(jq -c . "${CA_LIST}")|$(ca_left)" "取清单（下载失败）：不换，不留暂存目录"
 assert_contains "${_out}" "下载大陆清单失败" "取清单（下载失败）：说明原因"
+
+# 开着屏蔽、清单第一次落地：清掉两个内核的启动版本标记，进菜单时才会问要不要重启；已有清单、或开关正在打开（还没写开关）时不动
+ca_reset
+mkdir -p "${CA_ROOT}/sing-box"
+ca_marks() { printf 1.0 | tee "${CA_ROOT}/xray/started_version" >"${CA_ROOT}/sing-box/started_version"; }
+ca_marks_left() { find "${CA_ROOT}/xray" "${CA_ROOT}/sing-box" -maxdepth 1 -name started_version | wc -l | tr -d ' '; }
+ca_yml 1 '"domain:qq.com"'
+ca_marks
+ca_fetch >/dev/null
+_caMarks=$(ca_marks_left)
+rm -f "${CA_LIST}"
+: >"${CA_MAINLAND}"
+ca_fetch >/dev/null
+_caMarks+="|$(ca_marks_left)"
+ca_marks
+ca_fetch >/dev/null
+assert_equals "2|0|2" "${_caMarks}|$(ca_marks_left)" "取清单：开着屏蔽时第一次落地才清掉两个启动版本标记（正在打开、已有清单都不动）"
 
 # 每天换清单的定时任务：开上加一行、重复加不叠、关掉撤掉，别的行不动
 ca_reset
@@ -6849,6 +6871,14 @@ assert_equals "0 0 * * * /usr/local/bin/backup.sh|20 1 * * * PROXY_AGENT_DIR=${C
     "$(paste -sd '|' - <"${CA_ROOT}/table")" "定时任务：每天 01:20，带安装根前缀，加两次只有一行，原有的行保留"
 run_ca "${_caCron}; mainlandCronSet off" >/dev/null 2>&1
 assert_equals "0 0 * * * /usr/local/bin/backup.sh" "$(cat "${CA_ROOT}/table")" "定时任务：关掉后撤掉自己的行"
+_caOther="20 1 * * * PROXY_AGENT_DIR=/mnt${CA_ROOT} /bin/bash /mnt${CA_ROOT}/install.sh UpdateMainland >> /mnt${CA_ROOT}/crontab_tls.log 2>&1"
+printf '%s\n' "${_caOther}" >"${CA_ROOT}/table"
+: >"${CA_MAINLAND}"
+: >"${CA_LIST}"
+run_ca "${_caCron}; mainlandBlockRecover" >/dev/null 2>&1
+_caOwn=$(grep -c " ${CA_ROOT}/install.sh UpdateMainland" "${CA_ROOT}/table")
+run_ca "${_caCron}; mainlandCronSet off" >/dev/null 2>&1
+assert_equals "1|${_caOther}" "${_caOwn}|$(cat "${CA_ROOT}/table")" "定时任务：路径以本安装根结尾的另一个根的任务不算自己的，进菜单照样补上自己的，撤的时候不动它"
 _caCases=$(sed -n '/^case "\${1:-}" in$/,/^esac$/p' install.sh | grep -E '^    ("" \| )?doctor \|')
 for _name in $(grep -oE 'install\.sh [A-Z][A-Za-z]+ >>' install.sh | awk '{print $2}' | sort -u); do
     assert_equals "2" "$(grep -cw "${_name}" <<<"${_caCases}")" "定时任务 ${_name}：在参数白名单与 SELinux 放行两处都列着"
@@ -6864,7 +6894,7 @@ assert_equals "rc=0|cron on list" "$(grep -o 'rc=[0-9]' <<<"${_out}")|$(paste -s
 : >"${CA_CALLS}"
 _out=$(CA_HAS_CRON=1 run_ca "${_caRecover}; mainlandBlockRecover; echo rc=\$?" 2>&1)
 assert_equals "rc=0|list" "$(grep -o 'rc=[0-9]' <<<"${_out}")|$(paste -sd ' ' - <"${CA_CALLS}")" "进菜单补齐：定时任务在，只取清单"
-assert_contains "${_out}" "下次由脚本重启" "进菜单补齐：说明内核下次由脚本重启时用上"
+assert_contains "${_out}" "重启内核后用上" "进菜单补齐：说明重启内核后用上"
 : >"${CA_CALLS}"
 CA_HAS_CRON=1 run_ca "${_caRecover}; mainlandBlockRecover" >/dev/null 2>&1
 assert_equals "" "$(cat "${CA_CALLS}")" "进菜单补齐：清单与定时任务都在，不动"

@@ -551,6 +551,7 @@ rm -f "${mainlandList}"
 crontab -l 2>/dev/null | grep -vF "install.sh UpdateMainland" | crontab -
 mainlandOut=$(: | V2RAY_LANG=en pasly 2>&1)
 assert_equals "yes|yes" "$([[ -s "${mainlandList}" ]] && echo yes || echo no)|$([[ -n "$(mainlandCron)" ]] && echo yes || echo no)" "进菜单时补取清单、补上定时任务"
+assert_contains "${mainlandOut}" "started by an older version" "补取到清单后提示重启内核（在跑的规则不是按这份清单生成的）"
 mainlandOut=$(printf '3\n8\ny\n' | V2RAY_LANG=en pasly 2>&1)
 assert_contains "${mainlandOut}" "Blocking of mainland China sites is off" "菜单 3 → 8：答 y 关掉"
 assert_equals "" "$(mainlandCron)" "关掉后撤掉每天换清单的定时任务"

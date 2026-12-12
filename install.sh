@@ -5039,15 +5039,17 @@ localBlockInject() {
 # mainlandListFetch → 取 v2fly 最新发布的 cn 清单（dlc.dat 的纯文本版，与它逐条相同），sha256 对上、条数对上它自己写的 length、
 # 每条都认得，才转成 sing-box 的规则集换进 MAINLAND_BLOCK_LIST；失败返回 1（已打印原因），原来的清单不动。走固定地址，不查 GitHub API
 mainlandListFetch() {
-    local base="https://github.com/v2fly/domain-list-community/releases/latest/download" name="dlc.dat_plain.yml" stage hash lines list
+    local base="https://github.com/v2fly/domain-list-community/releases/latest/download" name="dlc.dat_plain.yml" stage hash lines list stale=false
+    [[ -f "${MAINLAND_BLOCK_FILE}" && ! -f "${MAINLAND_BLOCK_LIST}" ]] && stale=true
     stage=$(mktemp -d "${PROXY_AGENT_DIR}/mainland-list.XXXXXX") || return 1
-    if ! wget -q --timeout=30 --tries=3 -O "${stage}/${name}" "${base}/${name}" \
-        || ! wget -q --timeout=30 --tries=3 -O "${stage}/${name}.sha256sum" "${base}/${name}.sha256sum"; then
+    if ! wget -q --timeout=30 --tries=3 -O "${stage}/${name}" "${base}/${name}"; then
         rm -rf "${stage}"
         echoContent red " ---> $(t MAINLAND_LIST_DOWNLOAD_FAILED "${base}/${name}")"
         return 1
     fi
-    hash=$(awk 'NR == 1 {print $1}' "${stage}/${name}.sha256sum")
+    hash=
+    wget -q --timeout=30 --tries=3 -O "${stage}/${name}.sha256sum" "${base}/${name}.sha256sum" &&
+        hash=$(awk 'NR == 1 {print $1}' "${stage}/${name}.sha256sum")
     if [[ ! "${hash}" =~ ^[0-9a-fA-F]{64}$ ]] || ! verifySHA256 "${stage}/${name}" "${hash}"; then
         rm -rf "${stage}"
         echoContent red " ---> $(t MAINLAND_LIST_VERIFY_FAILED)"
@@ -5070,6 +5072,11 @@ mainlandListFetch() {
     if ! jsonWriteFile "${MAINLAND_BLOCK_LIST}" "${list}" false; then
         echoContent red " ---> $(t MAINLAND_LIST_WRITE_FAILED "${MAINLAND_BLOCK_LIST}")"
         return 1
+    fi
+    # 开着屏蔽、清单第一次落地：在跑的内核都不是按它生成的规则（新版脚本在它到之前也可能重启过它们，只拦补充名单）。
+    # 清掉启动版本标记，进菜单时 offerCoreRestart 就会问要不要重启，答 n 下次再问
+    if [[ "${stale}" == true ]]; then
+        rm -f "${XRAY_STARTED_VERSION_FILE}" "${SINGBOX_STARTED_VERSION_FILE}"
     fi
 }
 
@@ -5221,14 +5228,14 @@ mainlandCronSet() {
     if [[ "$1" == on ]]; then
         line="20 1 * * * PROXY_AGENT_DIR=${PROXY_AGENT_DIR} /bin/bash ${PROXY_AGENT_DIR}/install.sh UpdateMainland >> ${PROXY_AGENT_DIR}/crontab_tls.log 2>&1"
     fi
-    crontabReplace "${line}" "${PROXY_AGENT_DIR}/install.sh UpdateMainland"
+    crontabReplace "${line}" " ${PROXY_AGENT_DIR}/install.sh UpdateMainland"
 }
 
 # mainlandBlockRecover → 开着屏蔽时进菜单补齐：没有每天换清单的定时任务就加上，没有清单（开关是只用 geo 规则集的版本开的）就取一次，
-# 内核下次由脚本重启时用上。取不到的话定时任务与下次进菜单都会再取
+# 紧接着的 offerCoreRestart 问要不要重启。取不到的话定时任务与下次进菜单都会再取
 mainlandBlockRecover() {
     [[ -f "${MAINLAND_BLOCK_FILE}" ]] || return 0
-    crontabHas "${PROXY_AGENT_DIR}/install.sh UpdateMainland" || mainlandCronSet on || echoContent yellow " ---> $(t CRON_ADD_FAILED)"
+    crontabHas " ${PROXY_AGENT_DIR}/install.sh UpdateMainland" || mainlandCronSet on || echoContent yellow " ---> $(t CRON_ADD_FAILED)"
     [[ -f "${MAINLAND_BLOCK_LIST}" ]] && return 0
     echoContent yellow "\n ---> $(t MAINLAND_LIST_RECOVERING)"
     mainlandListFetch || return 0
