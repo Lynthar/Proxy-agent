@@ -492,42 +492,68 @@ if ip addr add "${selfAddr}/32" dev lo 2>/dev/null; then
 fi
 
 # ============================================================================
-# 屏蔽大陆网站：菜单 3 → 8 开关。开着时经代理连大陆域名与大陆 IP 被拒，Google 的 .cn 与境外照通；关掉后恢复
+# 屏蔽大陆网站：菜单 3 → 8 开关。开着时经代理连清单与补充名单里的域名、大陆 IP 被拒，Google 的 .cn、境外和在大陆有节点的境外服务照通；关掉后恢复
 # ============================================================================
 
 echo ""
 echo -e "${YELLOW}=== 屏蔽大陆网站 ===${NC}"
-# mainlandCheck URL 000|ok DESC → 先不经代理连一次当对照，连得上（2xx / 3xx）才断言经代理的结果：本来就连不上的分不出是不是被拦
+# mainlandCheck URL 000|ok DESC [CURL_ARG...] → 先不经代理连一次当对照，连得上（2xx / 3xx）才断言经代理的结果：本来就连不上的分不出是不是被拦
 mainlandCheck() {
     local direct
-    direct=$(curl -sk -o /dev/null -w '%{http_code}' --max-time 10 "$1" 2>/dev/null)
+    direct=$(curl -sk -o /dev/null -w '%{http_code}' --max-time 10 "${@:4}" "$1" 2>/dev/null)
     if [[ ! "${direct}" =~ ^[23][0-9][0-9]$ ]]; then
         echo "  - 跳过：不经代理连 $1 得到 ${direct}，分不出是不是被拦"
         return 0
     fi
-    assert_equals "$2" "$(viaProxyCode "$1" | sed -E 's/^[23][0-9][0-9]$/ok/')" "$3"
+    assert_equals "$2" "$(viaProxyCode "${@:4}" "$1" | sed -E 's/^[23][0-9][0-9]$/ok/')" "$3"
 }
+mainlandList="${INSTALL_ROOT}/mainland_block_list.json"
+mainlandCron() { crontab -l 2>/dev/null | grep -F "${INSTALL_ROOT}/install.sh UpdateMainland"; }
 # 老机器上的 geo 文件是装机时下的旧库：换成读不了的占位，开关得先把它换成新的，下面的 -test 与拦截才过得去
 [[ "${E2E_CORE}" == "xray" ]] && printf 'stale' >"${INSTALL_ROOT}/xray/geosite.dat"
 mainlandOut=$(printf '3\n8\n\n' | V2RAY_LANG=en pasly 2>&1)
 assert_contains "${mainlandOut}" "Blocking of mainland China sites is on" "菜单 3 → 8：回车即开"
+assert_equals "yes" "$([[ "$(jq '[.rules[].domain_suffix[]?] | length' "${mainlandList}" 2>/dev/null)" -gt 1000 ]] && echo yes || echo no)" "开的时候取到了 v2fly 的清单"
+assert_equals "20 1 * * * PROXY_AGENT_DIR=${INSTALL_ROOT} /bin/bash ${INSTALL_ROOT}/install.sh UpdateMainland >> ${INSTALL_ROOT}/crontab_tls.log 2>&1" \
+    "$(mainlandCron)" "开的时候加上每天换清单的定时任务"
 if [[ "${E2E_CORE}" == "xray" ]]; then
     assert_equals "yes" "$([[ "$(head -c 5 "${INSTALL_ROOT}/xray/geosite.dat")" != stale ]] && echo yes || echo no)" "开的时候 geo 文件换成了新的"
-    assert_contains "${mainlandOut}" "16 → 1 → 8" "开的时候没开 geo 每日更新：说明 Xray 的清单不会自己更新"
-fi
-if [[ "${E2E_CORE}" == "xray" ]]; then
-    mainlandRule=$(jq -c '[.routing.rules[] | select(.ruleTag == "local-block-mainland") | .domain[]]' "${XRAY_CONF_DIR}/09_routing.json" 2>/dev/null)
+    assert_contains "${mainlandOut}" "16 → 1 → 8" "开的时候没开 geo 每日更新：说明 Xray 要等重启才用上新清单"
+    mainlandRule=$(jq -c '.routing.rules[] | select(.ruleTag == "local-block-mainland") | [(.domain | index("domain:qq.com") != null), (.domain | index("domain:steamchina.com") != null), (.domain | index("domain:m-team.cc") != null)]' "${XRAY_CONF_DIR}/09_routing.json" 2>/dev/null)
 else
-    mainlandRule=$(jq -c '[.route.rules[] | select(.action == "reject") | .rules[]?.rule_set[]?]' "${INSTALL_ROOT}/sing-box/conf/config.json" 2>/dev/null)
+    mainlandRule=$(jq -c --arg list "${mainlandList}" '[(.route.rules[] | select(.action == "reject") | .rules[]?.rule_set? // empty | index("mainland-site") != null),
+        any(.route.rule_set[]; .tag == "mainland-site" and .type == "local" and .path == $list), any(.route.rule_set[]; .tag == "mainland-extra" and (.rules | length) > 0)]' \
+        "${INSTALL_ROOT}/sing-box/conf/config.json" 2>/dev/null)
 fi
-assert_contains "${mainlandRule}" "cn" "开着时 ${CORE_LABEL} 的路由里有屏蔽大陆的规则"
+assert_equals "$([[ "${E2E_CORE}" == "xray" ]] && echo '[true,true,false]' || echo '[true,true,true]')" "${mainlandRule}" "开着时 ${CORE_LABEL} 的路由按清单加补充名单拦"
 sleep 3
 mainlandCheck https://www.baidu.com/ 000 "开着时经代理连大陆网站被拒"
 mainlandCheck "https://223.5.5.5/resolve?name=example.com&type=A" 000 "开着时经代理直接连大陆 IP 被拒"
+mainlandCheck https://store.steamchina.com/ 000 "开着时补充名单里的外企中国区站点被拒"
 mainlandCheck https://www.google.cn/generate_204 ok "开着时 Google 的 .cn 域名照通（Play 商店连 services.googleapis.cn）"
 mainlandCheck https://www.google.com/generate_204 ok "开着时境外网站照通"
+mainlandCheck https://officecdn.microsoft.com/pr/wsus/setup.exe ok "开着时在大陆有节点的境外服务照通（以前的大陆清单收了它）" -r 0-0
+if [[ "${E2E_CORE}" == "singbox" ]]; then
+    # 清单文件一换 sing-box 当场重载、不用重启：照脚本的写法（同目录临时文件再改名）加一个域名，过一会儿就拦
+    cp "${mainlandList}" "${mainlandList}.e2e"
+    jq '.rules[0].domain_suffix += ["example.com"]' "${mainlandList}.e2e" >"${mainlandList}.tmp" && mv -f "${mainlandList}.tmp" "${mainlandList}"
+    sleep 3
+    mainlandCheck https://example.com/ 000 "sing-box：清单文件换掉后不重启就按新清单拦"
+    mv -f "${mainlandList}.e2e" "${mainlandList}"
+    sleep 3
+    mainlandCheck https://example.com/ ok "sing-box：换回原来的清单后放行"
+fi
+mainlandCronOut=$(V2RAY_LANG=en PROXY_AGENT_DIR="${INSTALL_ROOT}" /bin/bash "${INSTALL_ROOT}/install.sh" UpdateMainland 2>&1)
+assert_equals "0" "$?" "定时任务 UpdateMainland 照 crontab 里的写法跑得通"
+assert_contains "${mainlandCronOut}" "Mainland list updated" "定时任务 UpdateMainland：换上了新清单"
+# 开关是只用 geo 规则集的版本开的：没有清单也没有定时任务，进菜单时补上
+rm -f "${mainlandList}"
+crontab -l 2>/dev/null | grep -vF "install.sh UpdateMainland" | crontab -
+mainlandOut=$(: | V2RAY_LANG=en pasly 2>&1)
+assert_equals "yes|yes" "$([[ -s "${mainlandList}" ]] && echo yes || echo no)|$([[ -n "$(mainlandCron)" ]] && echo yes || echo no)" "进菜单时补取清单、补上定时任务"
 mainlandOut=$(printf '3\n8\ny\n' | V2RAY_LANG=en pasly 2>&1)
 assert_contains "${mainlandOut}" "Blocking of mainland China sites is off" "菜单 3 → 8：答 y 关掉"
+assert_equals "" "$(mainlandCron)" "关掉后撤掉每天换清单的定时任务"
 sleep 3
 mainlandCheck https://www.baidu.com/ ok "关掉后经代理连大陆网站恢复"
 

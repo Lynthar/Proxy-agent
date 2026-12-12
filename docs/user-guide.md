@@ -779,13 +779,15 @@ chain://ss2022@1.2.3.4:12345?key=BASE64_ENCODED_KEY&method=2022-blake3-aes-128-g
 
 拦什么、放什么：
 
-- 域名按 MetaCubeX 的 `geosite-cn` 清单拦，整个 `.cn` 都在里面。Google 在 `.cn` 下的几个域名放行（`googleapis.cn`、`gstatic.cn`、`google.cn` 等）：Play 商店连的是 `services.googleapis.cn`，客户端的规则一般把它们交给代理。
+- 域名按 v2fly 的 `cn` 清单拦。大陆公司的网站按公司收（QQ、微信、淘宝、支付宝、B 站、抖音、京东等）；整个 `.cn` 也在里面，外企的中国区站点（`apple.com.cn`、`microsoft.cn`、`amazon.cn` 这类）因此一并拦下。不在 `.cn` 下的外企中国区站点，脚本自己补了一份：Steam 中国、世纪互联运营的 Azure 与 Office 365、必应中国、三星中国、上海迪士尼等。
+- 境外公司的服务在大陆有节点、大陆能直连的，照常放行，比如 Windows 与 Office 的更新、微软商店、Bing 的图片。中资公司只在境外运营的服务（TikTok、阿里云国际站、bilibili.tv 等）也放行。
+- Google 的大陆域名放行（`googleapis.cn`、`gstatic.cn`、`google.cn` 等）：Play 商店连的是 `services.googleapis.cn`，客户端的规则一般把它们交给代理。
 - IP 按 `geoip-cn` 拦，只管客户端直接给出 IP 的连接，比如直接连 IP 的聊天 App。客户端给的是域名、清单里又没有的，服务端不去解析，照常放行。
-- 两个内核拦的是同一份清单：sing-box 用 MetaCubeX 的规则集，Xray 的 `geosite.dat` / `geoip.dat` 也从 MetaCubeX 下载。sing-box 的规则集每天自己更新；Xray 的两个文件在打开开关时更新一次，之后要开 geo 每日更新（**16 → 1 → 8**，Xray 每天 01:35 重启一次）才跟得上，没开时打开开关会提示。
+- 两个内核读同一份清单，每天 01:20 从 v2fly 的发布更新一次：打开开关时加上这个定时任务，关掉时撤掉。sing-box 换上新清单不用重启；Xray 要等脚本下次重启它才用上（用 `systemctl` 直接重启或重启机器不算），要它每天跟上，开 geo 每日更新（**16 → 1 → 8**，脚本每天 01:35 重启一次 Xray），没开时打开开关会提示。
 
 对客户端的影响：用规则模式的客户端，大陆流量本来就直连，碰不到这个开关。全局模式下大陆网站和 App 都打不开，看上去像节点坏了，开之前告诉成员把客户端切到规则模式。DNS 设成国内服务器、又让 DNS 查询也走代理的配置，解析会整个失败。
 
-开关时脚本先检查新配置：要跑 sing-box 时（sing-box 内核，或 Xray 机上有旁挂的 6、9 或链式），先确认两个规则集下载得到，下载不到就不开；下载过的规则集存在缓存里，之后连不上 GitHub 也能启动。Xray 机上打开时，先把 `geosite.dat`、`geoip.dat` 更新成 MetaCubeX 的最新版，下载不到就不开；再用新路由跑一遍 `xray run -test`，不过就不开，开关改回原样。检查通过后两个内核各重启一次，在线连接会断开几秒。
+开关时脚本先检查新配置。打开时，要跑 sing-box 的（sing-box 内核，或 Xray 机上有旁挂的 6、9 或链式）先确认大陆 IP 的规则集下载得到，下载不到就不开；下载过的规则集存在缓存里，之后连不上 GitHub 也能启动。再下载清单，下载不到或校验不过就不开。Xray 机上打开时，先把 `geosite.dat`、`geoip.dat` 更新成 MetaCubeX 的最新版，下载不到就不开；再用新路由跑一遍 `xray run -test`，不过就不开，开关改回原样。检查通过后两个内核各重启一次，在线连接会断开几秒。
 
 ### 外部节点管理
 
@@ -921,6 +923,16 @@ tar -czvf proxy-backup.tar.gz /etc/Proxy-agent/
 
 **要不要处理**：回车或答 y 重启，在线的连接断几秒，客户端会自己重连。暂时不想断线可以答 n，下次打开菜单还会问；`pasly doctor` 的内核一节也会报这一条。
 
+#### 屏蔽大陆网站换了清单
+
+**适用对象**：开着[屏蔽大陆网站](#屏蔽大陆网站)的机器。
+
+**现象**：更新后第一次打开菜单时，脚本下载新清单、加上每天 01:20 的更新任务。内核重启之后，Windows 与 Office 的更新、微软商店、Bing 的图片和一些 PT 站经这台机器又能打开了。
+
+**原因**：原来的清单收的是「大陆能直连的域名」，在大陆有节点的境外服务也算在里面。现在按网站由谁运营来拦：大陆公司的网站与外企的中国区站点。
+
+**要不要处理**：不用。升级后打开菜单时脚本会下载新清单、加上每天的定时任务，问要不要重启内核时答应即可，重启后用上新清单。没下载成的话，下次打开菜单和每天 01:20 的定时任务都会再下载；下载到之前由脚本重启的内核只拦脚本补的外企中国区站点与大陆 IP。
+
 #### 链式入口改成把域名交给出口解析
 
 **适用对象**：更新前就配了链式入口的用户。
@@ -994,7 +1006,7 @@ tar -czvf proxy-backup.tar.gz /etc/Proxy-agent/
 
 **现象**：下一次更新 geo 文件（手动、每天的自动更新，或打开屏蔽大陆网站时）起，`geosite.dat`、`geoip.dat` 换成 MetaCubeX 的版本，原来是 Loyalsoldier 的。
 
-**原因**：[屏蔽大陆网站](#屏蔽大陆网站)要两个内核拦同一份清单，sing-box 的规则集本来就来自 MetaCubeX。
+**原因**：[屏蔽大陆网站](#屏蔽大陆网站)拦大陆 IP 时两个内核要用同一份 IP 库，sing-box 的规则集本来就来自 MetaCubeX。
 
 **要不要处理**：一般不用。MetaCubeX 的库包含原来所有的分类，只少了 `china-list`，用到它的手写规则改成 `cn`。更新时新库让配置校验不过，脚本会恢复旧库、不重启。
 
@@ -1289,6 +1301,7 @@ apt-key del <fingerprint>
 | `V2RAY_LANG=en pasly` | 这一次用英文界面（`zh` 为中文） |
 | `pasly CarpoolApply` | 应用拼车配置文件（删除成员或换 UUID 时要在终端里逐项确认） |
 | `pasly CarpoolTick` | 立即做一次拼车统计与判定（cron 每 5 分钟跑的就是它） |
+| `pasly UpdateMainland` | 立即更新一次屏蔽大陆网站的清单（开着时 cron 每天 01:20 跑的就是它；关着时它撤掉自己的定时任务） |
 | `cat /etc/Proxy-agent/VERSION` | 查看当前已装版本号 |
 | `systemctl status xray`、`systemctl status sing-box` | 查看服务状态（Alpine：`rc-service xray status`、`rc-service sing-box status`） |
 | `systemctl restart xray`、`systemctl restart sing-box` | 重启服务（Alpine：`rc-service xray restart`、`rc-service sing-box restart`） |

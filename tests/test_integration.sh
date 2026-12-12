@@ -5171,7 +5171,7 @@ echo ""
 
 echo -e "${YELLOW}=== 测试按账号选出口 ===${NC}"
 
-CA_FN_NAMES="singBoxProbeExitIP localBlockApiPort singBoxDaemonPid singBoxDaemonRunning localGlobalAddrs writeXrayRouting localBlockInject mainlandBlockSync mainlandBlockInject mainlandBlockApply mainlandBlockWrite mainlandBlockSave mainlandBlockMenu mainlandBlockOffer multiChainRuleSetDef chainAccountReadState chainAccountBridges chainAccountAssignPorts chainXrayWired xrayChainSync chainBridgeSync chainWiringSync configureXrayForMultiChain chainAccountInject chainAccountApply xrayConfigTest chainAccountSave chainAccountForget accountAllNames chainAccountExitLabel chainAccountExitMenu writeChainInfoAtomic chainFileModify chainReadName chainReadFirstRule chainLinkBuild chainStoreExit chainFinishAdd addExternalNodeAsChain addChainToConfig chainPickExit chainRestartSingBox chainSetupBegin chainSetupTrack chainSetupUndo chainSetupRecover chainSetupStart chainSetupAllow chainSetupCommit chainReadPublicIP chainReadAllowedIP chainReportPortOpened chainRoleInfoFile writeChainInbound chainInboundAllowedIP chainExitCode chainRelayCode chainPrintHops chainInitEntryState validateChainName removeMultiChainOutbound xrayChainUnwire chainReadRule chainRuleLabel getPresetDisplayName validateIpCidrs updateChainKey showMultiChainSummary multiChainAddChain testMultiChainConnection testExternalNodeConnection selectSSMethod generateExternalOutboundConfig getExternalNodeById initExternalNodeFile getPresetRulesets multiChainRuleSetUrl multiChainRuleSetsAvailable multiChainRuleSetStatus legacyRoutingClear addXrayOutbound isValidIP isLocalBlockedIP ipv6Hex xrayChainUnwired multiChainEnsureXrayWired externalNodeUsers deleteExternalNode getExternalNodeCount removeExternalNodeFromFile finalizeMultiChainConfig chainRouteLazyResolve migrateChainRouteResolve migrateChainHopMultiplex chainExitDefs chainExitTarget chainExitIsSni chainWarpEnsureRegistered chainWarpFragment chainLocalExitFragment addLocalExitAsChain multiChainAddOne singBoxProbeEndpointIP migrateChainEntryState chainHopOutbounds chainReadManualExit addSingleChainOutbound chainIsExitMachine chainRefuseRemoteOnExit _linkCheckEndpoint _linkRefuse isValidDomain _chainTCPProbe chainCleanDomains chainRevertTable chainCommitTable chainDeleteRule"
+CA_FN_NAMES="singBoxProbeExitIP localBlockApiPort singBoxDaemonPid singBoxDaemonRunning localGlobalAddrs writeXrayRouting localBlockInject mainlandListFetch mainlandListReady mainlandBlockSync mainlandBlockInject mainlandBlockApply mainlandBlockWrite mainlandBlockSave mainlandBlockMenu mainlandBlockOffer mainlandCronSet mainlandBlockRecover verifySHA256 crontabHas crontabReplace multiChainRuleSetDef chainAccountReadState chainAccountBridges chainAccountAssignPorts chainXrayWired xrayChainSync chainBridgeSync chainWiringSync configureXrayForMultiChain chainAccountInject chainAccountApply xrayConfigTest chainAccountSave chainAccountForget accountAllNames chainAccountExitLabel chainAccountExitMenu writeChainInfoAtomic chainFileModify chainReadName chainReadFirstRule chainLinkBuild chainStoreExit chainFinishAdd addExternalNodeAsChain addChainToConfig chainPickExit chainRestartSingBox chainSetupBegin chainSetupTrack chainSetupUndo chainSetupRecover chainSetupStart chainSetupAllow chainSetupCommit chainReadPublicIP chainReadAllowedIP chainReportPortOpened chainRoleInfoFile writeChainInbound chainInboundAllowedIP chainExitCode chainRelayCode chainPrintHops chainInitEntryState validateChainName removeMultiChainOutbound xrayChainUnwire chainReadRule chainRuleLabel getPresetDisplayName validateIpCidrs updateChainKey showMultiChainSummary multiChainAddChain testMultiChainConnection testExternalNodeConnection selectSSMethod generateExternalOutboundConfig getExternalNodeById initExternalNodeFile getPresetRulesets multiChainRuleSetUrl multiChainRuleSetsAvailable multiChainRuleSetStatus legacyRoutingClear addXrayOutbound isValidIP isLocalBlockedIP ipv6Hex xrayChainUnwired multiChainEnsureXrayWired externalNodeUsers deleteExternalNode getExternalNodeCount removeExternalNodeFromFile finalizeMultiChainConfig chainRouteLazyResolve migrateChainRouteResolve migrateChainHopMultiplex chainExitDefs chainExitTarget chainExitIsSni chainWarpEnsureRegistered chainWarpFragment chainLocalExitFragment addLocalExitAsChain multiChainAddOne singBoxProbeEndpointIP migrateChainEntryState chainHopOutbounds chainReadManualExit addSingleChainOutbound chainIsExitMachine chainRefuseRemoteOnExit _linkCheckEndpoint _linkRefuse isValidDomain _chainTCPProbe chainCleanDomains chainRevertTable chainCommitTable chainDeleteRule"
 CA_FNS=$(sed -n "$(for _f in ${CA_FN_NAMES}; do printf '/^%s() {/,/^}/p\n' "${_f}"; done)" install.sh)
 assert_equals "$(wc -w <<<"${CA_FN_NAMES}" | tr -d ' ')" "$(grep -c '^[a-zA-Z0-9_]*() {$' <<<"${CA_FNS}")" "按账号选出口：每个函数都抽到了"
 CA_FNS+=$'\n'"${XRAY_RESTART_FN}"
@@ -6724,93 +6724,206 @@ run_ca "localBlockInject ${CA_MERGED}" >/dev/null 2>&1
 assert_equals '["0.0.0.0/8","100.100.100.200/32","::ffff:0:0/96","203.0.113.5"]' "$(jq -c '.route.rules[1].ip_cidr' "${CA_MERGED}")" "本机地址（sing-box）：并进 ip_cidr"
 CA_ADDRS=
 
-# --- 屏蔽大陆网站：开关文件在时，两个内核紧跟本机封锁拒绝大陆域名与客户端直接给的大陆 IP；Google 在 .cn 下的域名照后面的规则走 ---
+# --- 屏蔽大陆网站：开关文件在时，两个内核紧跟本机封锁拒绝清单加补充名单里的域名与客户端直接给的大陆 IP；Google 的大陆域名照后面的规则走 ---
 CA_MAINLAND="${CA_ROOT}/mainland_block"
+CA_LIST="${CA_ROOT}/mainland_block_list.json"
+CA_LIST_FIXTURE="${MOCK_ROOT}/mainland_list_fixture.json"
+printf '%s\n' '{"version":1,"rules":[{"domain":["full.example.cn"],"domain_suffix":["qq.com","cn"],"domain_keyword":["kw"],"domain_regex":["^r\\.example$"]}]}' >"${CA_LIST_FIXTURE}"
+CA_EXTRA_COUNT=$(env PROXY_AGENT_DIR=/x bash -c 'source lib/constants.sh; jq length <<<"${MAINLAND_BLOCK_EXTRA}"')
 ca_reset
 printf '%s\n' '{"outbounds":[]}' >"${CA_X}/z_direct_outbound.json"
 : >"${CA_MAINLAND}"
+cp "${CA_LIST_FIXTURE}" "${CA_LIST}"
 run_ca 'writeXrayRouting' >/dev/null 2>&1
 assert_equals '["local-block-port","local-block-ip",null,"local-block-mainland","local-block-mainland-ip",null]' "$(ca_rules '[.routing.rules[].ruleTag]')" \
     "屏蔽大陆（Xray，没接链式）：紧跟本机封锁，排在默认规则之前"
-assert_equals 'true|z_direct_outbound|["geosite:cn"]|["geoip:cn"]|local_block|local_block' \
-    "$(ca_rules '.routing.rules as $r | "\($r[2].domain | index("domain:googleapis.cn") != null)|\($r[2].outboundTag)|\($r[3].domain | tojson)|\($r[4].ip | tojson)|\($r[3].outboundTag)|\($r[4].outboundTag)"' | jq -r .)" \
+assert_equals 'true|z_direct_outbound|["geoip:cn"]|local_block|local_block' \
+    "$(ca_rules '.routing.rules as $r | "\($r[2].domain | index("domain:googleapis.cn") != null)|\($r[2].outboundTag)|\($r[4].ip | tojson)|\($r[3].outboundTag)|\($r[4].outboundTag)"' | jq -r .)" \
     "屏蔽大陆（Xray）：Google 的 .cn 域名照默认规则走直连，其余大陆域名与 IP 进黑洞"
+assert_equals "[\"domain:qq.com\",\"domain:cn\",\"full:full.example.cn\",\"keyword:kw\",\"regexp:^r\\\\.example\$\"]|$((5 + CA_EXTRA_COUNT))|true" \
+    "$(ca_rules '.routing.rules[3].domain | "\(.[0:5] | tojson)|\(length)|\(index("domain:steamchina.com") != null)"' | jq -r .)" \
+    "屏蔽大陆（Xray）：域名是清单按类型换成 Xray 的写法（后缀、完整、关键字、正则），后面接补充名单"
 ca_single '{"accounts": {"bob": "chain_1"}}'
 run_ca 'writeXrayRouting' >/dev/null 2>&1
 assert_equals '[["chain_proxy_chain_1",true,true],["chain_proxy",false,true],["local_block",false,false],["local_block",false,false],["chain_proxy_chain_1",true,false],["chain_proxy",false,false]]' \
     "$(ca_rules '[.routing.rules[2:][] | [.outboundTag, has("user"), ((.domain // []) | index("domain:google.cn") != null)]]')" \
     "屏蔽大陆（Xray，接了链式）：按账号与兜底的规则各复制一份、只认放行的域名，排在屏蔽之前；原规则照旧跟在后面"
+rm -f "${CA_LIST}"
+_out=$(run_ca 'writeXrayRouting; echo rc=$?' 2>&1)
+assert_equals "rc=0|${CA_EXTRA_COUNT}|domain:steamchina.com" \
+    "$(grep -o 'rc=[0-9]' <<<"${_out}")|$(ca_rules '.routing.rules[] | select(.ruleTag == "local-block-mainland") | "\(.domain | length)|\(.domain[0])"' | jq -r .)" \
+    "屏蔽大陆（Xray，清单还没取到）：照常生成，只拦补充名单，不让 Xray 起不来"
+assert_contains "${_out}" "清单还没取到" "屏蔽大陆（Xray，清单还没取到）：说一声"
 rm -f "${CA_MAINLAND}"
 run_ca 'writeXrayRouting' >/dev/null 2>&1
 assert_equals '["local-block-port","local-block-ip",null,null]' "$(ca_rules '[.routing.rules[].ruleTag]')" "屏蔽大陆（Xray）：关掉后屏蔽与复制的规则都不留"
 
 ca_reset
 : >"${CA_MAINLAND}"
+cp "${CA_LIST_FIXTURE}" "${CA_LIST}"
 run_ca "mainlandBlockSync ${CA_F}/" >/dev/null 2>&1
-assert_equals "[\"geosite-cn\",\"geoip-cn\"]|rule_set_http|https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/cn.srs|true|${CA_ROOT}/sing-box/conf/cache.db" \
-    "$(jq -r '"\([.route.rule_set[].tag] | tojson)|\(.route.rule_set[0].http_client)|\(.route.rule_set[0].url)|\(.experimental.cache_file.enabled)|\(.experimental.cache_file.path)"' "${CA_F}/mainland_block.json")" \
-    "屏蔽大陆（sing-box）：合并前落规则集片段，定义与链式规则的同一形状，带 cache_file"
+assert_equals "[\"mainland-site:local\",\"mainland-extra:inline\",\"geoip-cn:remote\"]|source|${CA_LIST}|${CA_EXTRA_COUNT}|rule_set_http|https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip/cn.srs|true|${CA_ROOT}/sing-box/conf/cache.db" \
+    "$(jq -r '.route.rule_set as $s | "\([$s[] | "\(.tag):\(.type)"] | tojson)|\($s[0].format)|\($s[0].path)|\($s[1].rules[0].domain_suffix | length)|\($s[2].http_client)|\($s[2].url)|\(.experimental.cache_file.enabled)|\(.experimental.cache_file.path)"' "${CA_F}/mainland_block.json")" \
+    "屏蔽大陆（sing-box）：清单是本地规则集、补充名单内联、大陆 IP 是远程规则集（与链式规则同一形状，带 cache_file）"
 _caInode=$(ls -i "${CA_F}/mainland_block.json" | awk '{print $1}')
 run_ca "mainlandBlockSync ${CA_F}/" >/dev/null 2>&1
 assert_equals "${_caInode}" "$(ls -i "${CA_F}/mainland_block.json" | awk '{print $1}')" "屏蔽大陆（sing-box）：片段没变就不重写"
+rm -f "${CA_LIST}"
+_out=$(run_ca "mainlandBlockSync ${CA_F}/; echo rc=\$?" 2>&1)
+assert_equals 'rc=0|["mainland-extra","geoip-cn"]' "$(grep -o 'rc=[0-9]' <<<"${_out}")|$(jq -c '[.route.rule_set[].tag]' "${CA_F}/mainland_block.json")" \
+    "屏蔽大陆（sing-box，清单还没取到）：不写指向不存在文件的本地规则集（sing-box 会整个起不来），只留补充名单与大陆 IP"
+assert_contains "${_out}" "清单还没取到" "屏蔽大陆（sing-box，清单还没取到）：说一声"
 rm -f "${CA_MAINLAND}"
 run_ca "mainlandBlockSync ${CA_F}/" >/dev/null 2>&1
 assert_equals "gone" "$([[ -e "${CA_F}/mainland_block.json" ]] && echo kept || echo gone)" "屏蔽大陆（sing-box）：关掉后片段删掉"
 
-CA_MAINLAND_MERGED='{"route":{"rule_set":[{"tag":"geoip-cn","url":"a"},{"tag":"geosite-x","url":"b"},{"tag":"geoip-cn","url":"a"}],"rules":[{"inbound":"x","outbound":"direct"}]}}'
+CA_MAINLAND_MERGED='{"route":{"rule_set":[{"tag":"geoip-cn","url":"a"},{"tag":"mainland-site","type":"local"},{"tag":"mainland-extra","type":"inline"},{"tag":"geosite-x","url":"b"},{"tag":"geoip-cn","url":"a"}],"rules":[{"inbound":"x","outbound":"direct"}]}}'
 printf '%s\n' "${CA_MAINLAND_MERGED}" >"${CA_MERGED}"
 run_ca "mainlandBlockInject ${CA_MERGED}" >/dev/null 2>&1
 assert_equals "$(jq -c . <<<"${CA_MAINLAND_MERGED}")" "$(jq -c . "${CA_MERGED}")" "屏蔽大陆（sing-box，关着）：合并结果不动"
 : >"${CA_MAINLAND}"
 run_ca "mainlandBlockInject ${CA_MERGED}; localBlockInject ${CA_MERGED}" >/dev/null 2>&1
-assert_equals 'true|["geosite-cn"]|true|true|{"rule_set":["geoip-cn"],"action":"reject"}|{"inbound":"x","outbound":"direct"}|["geoip-cn","geosite-x"]' \
+assert_equals 'true|["mainland-extra","mainland-site"]|true|true|{"rule_set":["geoip-cn"],"action":"reject"}|{"inbound":"x","outbound":"direct"}|["geoip-cn","geosite-x","mainland-extra","mainland-site"]' \
     "$(jq -c '.route.rules as $r | "\($r[0].ip_is_private)|\($r[3].rules[0].rule_set | tojson)|\($r[3].rules[1].invert)|\($r[3].rules[1].domain_suffix | index("googleapis.cn") != null)|\($r[4] | tojson)|\($r[5] | tojson)|\([.route.rule_set[].tag] | tojson)"' "${CA_MERGED}" | jq -r .)" \
-    "屏蔽大陆（sing-box）：本机封锁之后拒绝大陆域名（放行 Google 的 .cn）与字面 IP，原规则跟在后面；两份同名规则集定义只留一份"
+    "屏蔽大陆（sing-box）：本机封锁之后拒绝清单与补充名单里的域名（放行 Google 的 .cn）与字面 IP，原规则跟在后面；两份同名规则集定义只留一份"
+printf '%s\n' '{"route":{"rule_set":[{"tag":"mainland-extra","type":"inline"},{"tag":"geoip-cn","url":"a"}],"rules":[]}}' >"${CA_MERGED}"
+run_ca "mainlandBlockInject ${CA_MERGED}" >/dev/null 2>&1
+assert_equals '["mainland-extra"]' "$(jq -c '.route.rules[0].rules[0].rule_set' "${CA_MERGED}")" "屏蔽大陆（sing-box，清单还没取到）：只引用片段里有的规则集"
 _caMerge=$(sed -n '/^singBoxMergeConfig() {/,/^}/p' install.sh)
 assert_equals "yes|yes" "$(awk '/mainlandBlockSync/ {s = NR} /normalizeSingBoxRuleSetHttpClient/ {n = NR} /mainlandBlockInject/ {m = NR} /localBlockInject/ {l = NR} END {print (s && s < n ? "yes" : "no") "|" (m && m < l ? "yes" : "no")}' <<<"${_caMerge}")" \
     "屏蔽大陆（合并）：片段在 http_client 改写之前落；规则在本机封锁之前注入（本机封锁插到最前，所以排第一）"
 
-# 开关：查得到规则集、两边配置都过了才重载；没生效就改回原样
+# 取清单：v2fly 发布的纯文本版，只认 cn 那一段，属性去掉、按类型分组；sha256、条数、条目类型有一样不对就不换
+CA_WGET_DIR="${MOCK_ROOT}/mainland_wget"
+mkdir -p "${CA_WGET_DIR}"
+_caWget='wget() { local o u; while [[ $# -gt 0 ]]; do case $1 in -O) o=$2; shift 2 ;; -*) shift ;; *) u=$1; shift ;; esac; done
+    [[ -f "${CA_WGET_DIR}/${u##*/}" ]] || return 8; cp "${CA_WGET_DIR}/${u##*/}" "$o"; }'
+# ca_yml CN_LENGTH RULE... → 前后各夹一段别的清单（一段名字以 cn 开头）的发布文件，带对得上的 .sha256sum
+ca_yml() {
+    local len=$1 f="${CA_WGET_DIR}/dlc.dat_plain.yml"
+    shift
+    {
+        printf '%s\n' 'lists:' '  - name: "geolocation-cn"' '    length: 1' '    rules:' '      - "domain:before.example"' '  - name: "cn"' "    length: ${len}" '    rules:'
+        printf '      - %s\n' "$@"
+        printf '%s\n' '  - name: "cn-later"' '    length: 1' '    rules:' '      - "domain:after.example"'
+    } >"${f}"
+    printf '%s  dlc.dat_plain.yml\n' "$( (sha256sum "${f}" 2>/dev/null || shasum -a 256 "${f}") | awk '{print $1}')" >"${f}.sha256sum"
+}
+ca_fetch() { CA_WGET_DIR="${CA_WGET_DIR}" run_ca "${_caWget}"$'\n''mainlandListFetch; echo rc=$?' 2>&1; }
+ca_left() { find "${CA_ROOT}" -maxdepth 1 -name 'mainland-list.*' | wc -l | tr -d ' '; }
+ca_reset
+ca_yml 5 '"domain:qq.com"' '"domain:4008-517-517.cn:@cn"' '"full:ntp.aliyun.com:@ads,@telemetry"' '"keyword:kw"' '"regexp:^.+-mihayo\\.akamaized\\.net$:@cn"'
+_out=$(ca_fetch)
+assert_equals 'rc=0|{"version":1,"rules":[{"domain":["ntp.aliyun.com"],"domain_suffix":["qq.com","4008-517-517.cn"],"domain_keyword":["kw"],"domain_regex":["^.+-mihayo\\.akamaized\\.net$"]}]}|0' \
+    "$(grep -o 'rc=[0-9]' <<<"${_out}")|$(jq -c . "${CA_LIST}")|$(ca_left)" \
+    "取清单：只取 cn 那一段，属性去掉，按类型分进 sing-box 的四个字段，正则的转义还原；不留暂存目录"
+printf '%s\n' '{"old":true}' >"${CA_LIST}"
+ca_yml 6 '"domain:qq.com"' '"domain:a.cn"' '"full:b.example"' '"keyword:kw"' '"regexp:^r$"'
+_out=$(ca_fetch)
+assert_equals 'rc=1|{"old":true}|0' "$(grep -o 'rc=[0-9]' <<<"${_out}")|$(jq -c . "${CA_LIST}")|$(ca_left)" "取清单（条数与 length 对不上）：不换，不留暂存目录"
+assert_contains "${_out}" "格式认不出来" "取清单（条数对不上）：说明原因"
+ca_yml 2 '"domain:qq.com"' '"dotless:abc"'
+_out=$(ca_fetch)
+assert_equals 'rc=1|{"old":true}' "$(grep -o 'rc=[0-9]' <<<"${_out}")|$(jq -c . "${CA_LIST}")" "取清单（有不认识的条目类型）：不换"
+ca_yml 1 '"domain:qq.com"'
+sed -i.orig 's/name: "cn"$/name: "cn-renamed"/' "${CA_WGET_DIR}/dlc.dat_plain.yml"
+printf '%s  dlc.dat_plain.yml\n' "$( (sha256sum "${CA_WGET_DIR}/dlc.dat_plain.yml" 2>/dev/null || shasum -a 256 "${CA_WGET_DIR}/dlc.dat_plain.yml") | awk '{print $1}')" >"${CA_WGET_DIR}/dlc.dat_plain.yml.sha256sum"
+_out=$(ca_fetch)
+assert_equals 'rc=1|{"old":true}' "$(grep -o 'rc=[0-9]' <<<"${_out}")|$(jq -c . "${CA_LIST}")" "取清单（发布里没有 cn 这一段）：不换"
+ca_yml 1 '"domain:qq.com"'
+printf '%064d  dlc.dat_plain.yml\n' 0 >"${CA_WGET_DIR}/dlc.dat_plain.yml.sha256sum"
+_out=$(ca_fetch)
+assert_equals 'rc=1|{"old":true}|0' "$(grep -o 'rc=[0-9]' <<<"${_out}")|$(jq -c . "${CA_LIST}")|$(ca_left)" "取清单（sha256 对不上）：不换，不留暂存目录"
+assert_contains "${_out}" "校验不过" "取清单（sha256 对不上）：说明原因"
+rm -f "${CA_WGET_DIR}/dlc.dat_plain.yml.sha256sum"
+_out=$(ca_fetch)
+assert_equals 'rc=1|{"old":true}|0' "$(grep -o 'rc=[0-9]' <<<"${_out}")|$(jq -c . "${CA_LIST}")|$(ca_left)" "取清单（下载失败）：不换，不留暂存目录"
+assert_contains "${_out}" "下载大陆清单失败" "取清单（下载失败）：说明原因"
+
+# 每天换清单的定时任务：开上加一行、重复加不叠、关掉撤掉，别的行不动
+ca_reset
+_caCron='crontab() { case "$1" in -l) cat "${PROXY_AGENT_DIR}/table" 2>/dev/null ;; -) cat >"${PROXY_AGENT_DIR}/table" ;; esac; }'
+printf '%s\n' "0 0 * * * /usr/local/bin/backup.sh" >"${CA_ROOT}/table"
+run_ca "${_caCron}; mainlandCronSet on; mainlandCronSet on" >/dev/null 2>&1
+assert_equals "0 0 * * * /usr/local/bin/backup.sh|20 1 * * * PROXY_AGENT_DIR=${CA_ROOT} /bin/bash ${CA_ROOT}/install.sh UpdateMainland >> ${CA_ROOT}/crontab_tls.log 2>&1" \
+    "$(paste -sd '|' - <"${CA_ROOT}/table")" "定时任务：每天 01:20，带安装根前缀，加两次只有一行，原有的行保留"
+run_ca "${_caCron}; mainlandCronSet off" >/dev/null 2>&1
+assert_equals "0 0 * * * /usr/local/bin/backup.sh" "$(cat "${CA_ROOT}/table")" "定时任务：关掉后撤掉自己的行"
+_caCases=$(sed -n '/^case "\${1:-}" in$/,/^esac$/p' install.sh | grep -E '^    ("" \| )?doctor \|')
+for _name in $(grep -oE 'install\.sh [A-Z][A-Za-z]+ >>' install.sh | awk '{print $2}' | sort -u); do
+    assert_equals "2" "$(grep -cw "${_name}" <<<"${_caCases}")" "定时任务 ${_name}：在参数白名单与 SELinux 放行两处都列着"
+done
+
+# 进菜单时补齐：开着屏蔽时缺定时任务就加，缺清单（开关是只用 geo 规则集的版本开的）就取；取不到照常进菜单
+_caRecover='mainlandListFetch() { echo list >>"${CA_CALLS}"; [[ -z "${CA_LIST_FAIL:-}" ]] || return 1; : >"${MAINLAND_BLOCK_LIST}"; }
+    mainlandCronSet() { echo "cron $1" >>"${CA_CALLS}"; }; crontabHas() { [[ -n "${CA_HAS_CRON:-}" ]]; }'
+ca_reset
+: >"${CA_MAINLAND}"
+_out=$(CA_LIST_FAIL=1 run_ca "${_caRecover}; mainlandBlockRecover; echo rc=\$?" 2>&1)
+assert_equals "rc=0|cron on list" "$(grep -o 'rc=[0-9]' <<<"${_out}")|$(paste -sd ' ' - <"${CA_CALLS}")" "进菜单补齐（取不到清单）：照样加上定时任务，照常进菜单"
+: >"${CA_CALLS}"
+_out=$(CA_HAS_CRON=1 run_ca "${_caRecover}; mainlandBlockRecover; echo rc=\$?" 2>&1)
+assert_equals "rc=0|list" "$(grep -o 'rc=[0-9]' <<<"${_out}")|$(paste -sd ' ' - <"${CA_CALLS}")" "进菜单补齐：定时任务在，只取清单"
+assert_contains "${_out}" "下次由脚本重启" "进菜单补齐：说明内核下次由脚本重启时用上"
+: >"${CA_CALLS}"
+CA_HAS_CRON=1 run_ca "${_caRecover}; mainlandBlockRecover" >/dev/null 2>&1
+assert_equals "" "$(cat "${CA_CALLS}")" "进菜单补齐：清单与定时任务都在，不动"
+_out=$(run_ca "${_caRecover}; mainlandBlockRecover" 2>&1)
+assert_equals "cron on|" "$(paste -sd ' ' - <"${CA_CALLS}")|${_out}" "进菜单补齐：有清单没定时任务（手动取过清单），只悄悄补上定时任务"
+: >"${CA_CALLS}"
+rm -f "${CA_MAINLAND}" "${CA_LIST}"
+run_ca "${_caRecover}; mainlandBlockRecover" >/dev/null 2>&1
+assert_equals "" "$(cat "${CA_CALLS}")" "进菜单补齐：开关关着不动"
+
+# 开关：取到清单、查得到规则集、两边配置都过了才重载，生效后加上定时任务；没生效就改回原样
 ca_reset
 _caSave='readInstallType() { coreKind="${CA_CORE-1}"; }; singBoxWanted() { [[ -n "${CA_SB:-}" ]]; }; sidecarReloadGuard() { :; }
-    geoFilesRefresh() { echo "geo $1" >>"${CA_CALLS}"; [[ -z "${CA_GEO_FAIL:-}" ]]; }; crontabHas() { [[ -n "${CA_GEO_CRON:-}" ]]; }'
+    geoFilesRefresh() { echo "geo $1" >>"${CA_CALLS}"; [[ -z "${CA_GEO_FAIL:-}" ]]; }; crontabHas() { [[ -n "${CA_GEO_CRON:-}" ]]; }
+    mainlandCronSet() { echo "cron $1" >>"${CA_CALLS}"; }
+    mainlandListFetch() { echo list >>"${CA_CALLS}"; [[ -z "${CA_LIST_FAIL:-}" ]] || return 1; cp "'"${CA_LIST_FIXTURE}"'" "${MAINLAND_BLOCK_LIST}"; }'
 _out=$(run_ca "${_caSave}; mainlandBlockSave on; echo rc=\$?" 2>&1)
-assert_equals "rc=0|on|geo ${CA_ROOT}/xray/ reloadCore" "$(grep -o 'rc=[0-9]' <<<"${_out}")|$([[ -f "${CA_MAINLAND}" ]] && echo on || echo off)|$(paste -sd ' ' - <"${CA_CALLS}")" \
-    "开关（Xray 机）：先把 geo 文件换成最新版（老机器上是装机时下的旧库），再开上、重载一次"
+assert_equals "rc=0|on|list geo ${CA_ROOT}/xray/ reloadCore cron on" "$(grep -o 'rc=[0-9]' <<<"${_out}")|$([[ -f "${CA_MAINLAND}" ]] && echo on || echo off)|$(paste -sd ' ' - <"${CA_CALLS}")" \
+    "开关（Xray 机）：先取清单、把 geo 文件换成最新版（老机器上是装机时下的旧库），再开上、重载一次，最后加上每天换清单的定时任务"
 assert_contains "${_out}" "规则模式" "开关：开上后提醒成员用规则模式"
-assert_contains "${_out}" "16 → 1 → 8" "开关（Xray 机、没开 geo 每日更新）：说明 Xray 的清单不会自己更新、到哪开"
-assert_equals '["geosite:cn"]' "$(ca_rules '.routing.rules[] | select(.ruleTag == "local-block-mainland") | .domain')" "开关：重载前 Xray 路由已按开关重写"
+assert_contains "${_out}" "16 → 1 → 8" "开关（Xray 机、没开 geo 每日更新）：说明 Xray 要等重启才用上新清单、到哪开每日更新"
+assert_equals 'true' "$(ca_rules '.routing.rules[] | select(.ruleTag == "local-block-mainland") | .domain | index("domain:qq.com") != null')" "开关：重载前 Xray 路由已按新取的清单重写"
 : >"${CA_CALLS}"
 _out=$(run_ca "${_caSave}; mainlandBlockSave off; echo rc=\$?" 2>&1)
-assert_equals "rc=0|off|reloadCore" "$(grep -o 'rc=[0-9]' <<<"${_out}")|$([[ -f "${CA_MAINLAND}" ]] && echo on || echo off)|$(paste -sd ' ' - <"${CA_CALLS}")" "开关：关掉、重载一次"
+assert_equals "rc=0|off|reloadCore cron off" "$(grep -o 'rc=[0-9]' <<<"${_out}")|$([[ -f "${CA_MAINLAND}" ]] && echo on || echo off)|$(paste -sd ' ' - <"${CA_CALLS}")" \
+    "开关：关掉、重载一次、撤掉定时任务，不重新取清单"
+: >"${CA_CALLS}"
+_out=$(CA_LIST_FAIL=1 run_ca "${_caSave}; mainlandBlockSave on; echo rc=\$?" 2>&1)
+assert_equals "rc=1|off|list" "$(grep -o 'rc=[0-9]' <<<"${_out}")|$([[ -f "${CA_MAINLAND}" ]] && echo on || echo off)|$(paste -sd ' ' - <"${CA_CALLS}")" \
+    "开关（清单取不到）：不开、不换 geo、不重载、不加定时任务"
+assert_contains "${_out}" "没有开" "开关（清单取不到）：说明没开"
 cat >"${CA_ROOT}/xray/xray" <<'EOF'
 #!/usr/bin/env bash
 case "$1 $2" in
     "help run") echo "  -test" ;;
     "run -test") echo xraytest >>"${CA_CALLS}"
-        if [[ "${XRAY_TEST_FAIL}" == once && "$(grep -c xraytest "${CA_CALLS}")" == 1 ]]; then echo "failed to load geosite: CN"; exit 1; fi ;;
+        if [[ "${XRAY_TEST_FAIL}" == once && "$(grep -c xraytest "${CA_CALLS}")" == 1 ]]; then echo "failed to parse regexp in domain rule"; exit 1; fi ;;
 esac
 EOF
 chmod +x "${CA_ROOT}/xray/xray"
 : >"${CA_CALLS}"
 _out=$(XRAY_TEST_FAIL=once run_ca "${_caSave}; mainlandBlockSave on; echo rc=\$?" 2>&1)
-assert_equals "rc=1|off|geo ${CA_ROOT}/xray/ xraytest xraytest reloadCore|0" "$(grep -o 'rc=[0-9]' <<<"${_out}")|$([[ -f "${CA_MAINLAND}" ]] && echo on || echo off)|$(paste -sd ' ' - <"${CA_CALLS}")|$(ca_rules '[.routing.rules[] | select(.ruleTag == "local-block-mainland")] | length')" \
-    "开关（Xray -test 不过）：坏配置不重载，开关与路由改回原样、过了 -test 再重载"
-assert_contains "${_out}" "failed to load geosite: CN" "开关（Xray -test 不过）：打出 -test 的原因"
+assert_equals "rc=1|off|list geo ${CA_ROOT}/xray/ xraytest xraytest reloadCore|0" "$(grep -o 'rc=[0-9]' <<<"${_out}")|$([[ -f "${CA_MAINLAND}" ]] && echo on || echo off)|$(paste -sd ' ' - <"${CA_CALLS}")|$(ca_rules '[.routing.rules[] | select(.ruleTag == "local-block-mainland")] | length')" \
+    "开关（Xray -test 不过）：坏配置不重载，开关与路由改回原样、过了 -test 再重载，不加定时任务"
+assert_contains "${_out}" "failed to parse regexp in domain rule" "开关（Xray -test 不过）：打出 -test 的原因"
 assert_contains "${_out}" "改回原样" "开关（Xray -test 不过）：说明没生效"
 : >"${CA_ROOT}/xray/xray"
 : >"${CA_CALLS}"
 _out=$(CA_SB=1 CA_HTTP=404 run_ca "${_caSave}; mainlandBlockSave on; echo rc=\$?" 2>&1)
-assert_equals "rc=1|off|0" "$(grep -o 'rc=[0-9]' <<<"${_out}")|$([[ -f "${CA_MAINLAND}" ]] && echo on || echo off)|$(grep -c -e '^geo ' -e merge -e reloadCore "${CA_CALLS}")" \
-    "开关（sing-box 要跑、规则集取不到）：不开、不下 geo、不合并不重载"
+assert_equals "rc=1|off|0|1" "$(grep -o 'rc=[0-9]' <<<"${_out}")|$([[ -f "${CA_MAINLAND}" ]] && echo on || echo off)|$(grep -c -e '^list' -e '^geo ' -e merge -e reloadCore "${CA_CALLS}")|$(grep -c '^curl.*geoip/cn\.srs' "${CA_CALLS}")" \
+    "开关（sing-box 要跑、大陆 IP 规则集取不到）：只查 geoip-cn 一个远程规则集，不开、不取清单不下 geo、不合并不重载"
 : >"${CA_CALLS}"
 _out=$(CA_SB=1 run_ca "${_caSave}; mainlandBlockSave on; echo rc=\$?" 2>&1)
-assert_equals "rc=0|on|geo ${CA_ROOT}/xray/ merge reloadCore" "$(grep -o 'rc=[0-9]' <<<"${_out}")|$([[ -f "${CA_MAINLAND}" ]] && echo on || echo off)|$(grep -v '^curl' "${CA_CALLS}" | paste -sd ' ' -)" \
-    "开关（Xray 机、旁挂 sing-box 要跑）：查过两个规则集、换过 geo、合并过了才重载"
+assert_equals "rc=0|on|list geo ${CA_ROOT}/xray/ merge reloadCore cron on" "$(grep -o 'rc=[0-9]' <<<"${_out}")|$([[ -f "${CA_MAINLAND}" ]] && echo on || echo off)|$(grep -v '^curl' "${CA_CALLS}" | paste -sd ' ' -)" \
+    "开关（Xray 机、旁挂 sing-box 要跑）：查过 geoip-cn、取过清单、换过 geo、合并过了才重载"
 rm -f "${CA_MAINLAND}"
 : >"${CA_CALLS}"
 _out=$(CA_CORE=2 CA_SB=1 run_ca "${_caSave}; mainlandBlockSave on; echo rc=\$?" 2>&1)
-assert_equals "rc=0|on|merge reloadCore" "$(grep -o 'rc=[0-9]' <<<"${_out}")|$([[ -f "${CA_MAINLAND}" ]] && echo on || echo off)|$(grep -v '^curl' "${CA_CALLS}" | paste -sd ' ' -)" \
+assert_equals "rc=0|on|list merge reloadCore cron on" "$(grep -o 'rc=[0-9]' <<<"${_out}")|$([[ -f "${CA_MAINLAND}" ]] && echo on || echo off)|$(grep -v '^curl' "${CA_CALLS}" | paste -sd ' ' -)" \
     "开关（sing-box 内核）：没有 Xray，不动 geo 文件"
 assert_equals "no" "$(grep -q '16 → 1 → 8' <<<"${_out}" && echo yes || echo no)" "开关（sing-box 内核）：不提 geo 每日更新"
 rm -f "${CA_MAINLAND}"
@@ -6819,13 +6932,13 @@ assert_equals "rc=0|no" "$(grep -o 'rc=[0-9]' <<<"${_out}")|$(grep -q '16 → 1 
 rm -f "${CA_MAINLAND}"
 : >"${CA_CALLS}"
 _out=$(CA_GEO_FAIL=1 run_ca "${_caSave}; mainlandBlockSave on; echo rc=\$?" 2>&1)
-assert_equals "rc=1|off|geo ${CA_ROOT}/xray/" "$(grep -o 'rc=[0-9]' <<<"${_out}")|$([[ -f "${CA_MAINLAND}" ]] && echo on || echo off)|$(paste -sd ' ' - <"${CA_CALLS}")" \
+assert_equals "rc=1|off|list geo ${CA_ROOT}/xray/" "$(grep -o 'rc=[0-9]' <<<"${_out}")|$([[ -f "${CA_MAINLAND}" ]] && echo on || echo off)|$(paste -sd ' ' - <"${CA_CALLS}")" \
     "开关（Xray 机、geo 文件没换成）：不开、不重写路由不重载"
 assert_contains "${_out}" "没能换成 MetaCubeX" "开关（geo 文件没换成）：说明没开"
 rm -f "${CA_MAINLAND}"
 : >"${CA_CALLS}"
 _out=$(run_ca "${_caSave}; reloadCore() { echo reloadCore >>\"\${CA_CALLS}\"; [[ ! -f \"\${MAINLAND_BLOCK_FILE}\" ]] || exit 1; }; mainlandBlockSave on; echo rc=\$?" 2>&1)
-assert_equals "rc=1|off|geo ${CA_ROOT}/xray/ reloadCore reloadCore" "$(grep -o 'rc=[0-9]' <<<"${_out}")|$([[ -f "${CA_MAINLAND}" ]] && echo on || echo off)|$(paste -sd ' ' - <"${CA_CALLS}")" \
+assert_equals "rc=1|off|list geo ${CA_ROOT}/xray/ reloadCore reloadCore" "$(grep -o 'rc=[0-9]' <<<"${_out}")|$([[ -f "${CA_MAINLAND}" ]] && echo on || echo off)|$(paste -sd ' ' - <"${CA_CALLS}")" \
     "开关（新配置下内核起不来，比如 sing-box 首次下载规则集失败）：重载的 exit 不越过回滚，开关改回原样再重载一次"
 rm -f "${CA_MAINLAND}"
 _out=$(CA_CORE= run_ca "${_caSave}; mainlandBlockSave on; echo rc=\$?" 2>&1)
@@ -7954,6 +8067,9 @@ run_cron() {
         cronName="$1"; stubRc="$2"; coreKind="$3"
         renewalTLS() { return "${stubRc}"; }
         updateGeoSite() { return "${stubRc}"; }
+        MAINLAND_BLOCK_FILE="${PROXY_AGENT_DIR}/mainland_block"
+        mainlandListFetch() { echo list >>"${PROXY_AGENT_DIR}/calls"; return "${stubRc}"; }
+        mainlandCronSet() { echo "cron $1" >>"${PROXY_AGENT_DIR}/calls"; }
         crontab() { case "$1" in -l) cat "${PROXY_AGENT_DIR}/table" ;; -) cat >"${PROXY_AGENT_DIR}/table" ;; esac; }
         t() { echo "$1"; }
         handleSingBox() {
@@ -7973,6 +8089,16 @@ run_cron UpdateGeo 0 >/dev/null; assert_equals "0" "$?" "cronFunction UpdateGeo�
 assert_equals "1" "$(grep -c 'geo更新日期' "${CRON_ROOT}/crontab_updateGeoSite.log")" \
     "cronFunction UpdateGeo：更新成功时日志里写一行「更新日期」"
 assert_equals "0" "$(run_cron RenewTLS 0 | grep -c fell-through)" "cronFunction：认出 cron 任务名后进程一定退出"
+rm -f "${CRON_ROOT}/calls" "${CRON_ROOT}/mainland_block"
+_out=$(run_cron UpdateMainland 0)
+assert_equals "0|cron off" "$?|$(paste -sd ' ' - <"${CRON_ROOT}/calls")" "cronFunction UpdateMainland：开关已经关了，撤掉自己、不取清单"
+: >"${CRON_ROOT}/mainland_block"
+rm -f "${CRON_ROOT}/calls"
+_out=$(run_cron UpdateMainland 0)
+assert_equals "0|list|1" "$?|$(paste -sd ' ' - <"${CRON_ROOT}/calls")|$(grep -c MAINLAND_LIST_UPDATED <<<"${_out}")" "cronFunction UpdateMainland：开着就取一次清单，成功退出码 0 并记一行"
+_out=$(run_cron UpdateMainland 1)
+assert_equals "1|0|0" "$?|$(grep -c MAINLAND_LIST_UPDATED <<<"${_out}")|$(grep -c fell-through <<<"${_out}")" "cronFunction UpdateMainland：取不到退出码 1，不记更新"
+rm -f "${CRON_ROOT}/calls" "${CRON_ROOT}/mainland_block"
 _keepCron=$(printf '%s\n' "/bin/bash ${CRON_ROOT}/install.sh RenewTLS" "/bin/bash /another${CRON_ROOT}/install.sh UpdateGeo")
 _geoCron="/bin/bash ${CRON_ROOT}/install.sh UpdateGeo"
 printf '%s\n' "${_keepCron}" "${_geoCron}" >"${CRON_ROOT}/table"
@@ -12214,7 +12340,7 @@ run_arg() {
         (eval "${ARG_BLOCK}"; echo passed)
         rc=$?; [[ ${rc} -eq 0 ]] || echo "rc=${rc}"' _ "$@" 2>&1 | sed 's/\x1b\[[0-9;]*m//g'
 }
-for _argEntry in "" doctor topo RenewTLS UpdateGeo CarpoolTick CarpoolApply CarpoolCollect --dry-run -n; do
+for _argEntry in "" doctor topo RenewTLS UpdateGeo UpdateMainland CarpoolTick CarpoolApply CarpoolCollect --dry-run -n; do
     assert_equals "passed" "$(run_arg ${_argEntry:+"${_argEntry}"})" "入口参数：「${_argEntry}」认识，往下走"
 done
 assert_equals "passed" "$(run_arg topo --out /root/t.html)" "入口参数：topo 自己的选项不归这里管"
@@ -12224,7 +12350,7 @@ assert_contains "${_out}" "不认识的参数：CarpoolTik" "入口参数：报�
 assert_contains "$(run_arg --dry-run doctor)" "rc=2" "入口参数：--dry-run 后面接别的也报用法（以前静默进菜单、不跑 doctor）"
 _entryTop=$(sed -n '/^# 顶层入口分发/,$p' install.sh)
 _entryNames=$(grep -oE '"\$\{cronName\}" == "[A-Za-z]+"' install.sh | grep -oE '"[A-Za-z]+"$' | tr -d '"' | sort -u | paste -sd' ' -)
-assert_equals "CarpoolApply CarpoolTick RenewTLS UpdateGeo" "${_entryNames}" "入口参数：cronFunction 认的入口名都在放行名单里（加了新入口要同步）"
+assert_equals "CarpoolApply CarpoolTick RenewTLS UpdateGeo UpdateMainland" "${_entryNames}" "入口参数：cronFunction 认的入口名都在放行名单里（加了新入口要同步）"
 for _argEntry in ${_entryNames} $(grep -oE '^    (doctor|topo|CarpoolCollect)\)' <<<"${_entryTop}" | tr -d ' )'); do
     assert_equals "passed" "$(run_arg "${_argEntry}")" "入口参数：分发里有的「${_argEntry}」不被挡"
 done

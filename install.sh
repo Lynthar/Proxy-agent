@@ -941,7 +941,7 @@ initVar() {
 
     localIP=
 
-    # 定时任务执行任务名称 RenewTLS-更新证书 UpdateGeo-更新geo文件
+    # 定时任务执行任务名称 RenewTLS-更新证书 UpdateGeo-更新geo文件 UpdateMainland-更新屏蔽大陆网站的清单
     cronName=${1:-}
 
     # tls安装失败后尝试的次数
@@ -4192,7 +4192,7 @@ xrayVersionManageMenu() {
 }
 
 # fetchGeoFiles DIR → 把 DIR 里的 geosite.dat、geoip.dat 换成最新版，失败返回 1（已打印原因）。两个都下到、校验过才换，中途失败时 DIR 里还是旧文件。
-# 与 sing-box 的规则集同源（MetaCubeX），屏蔽大陆网站时两个内核拦的才是同一份清单。走 releases/latest/download 的固定地址，
+# 与 sing-box 的规则集同源（MetaCubeX），屏蔽大陆网站时两个内核按同一份大陆 IP 库拦。走 releases/latest/download 的固定地址，
 # 不查 GitHub API：未认证额度按出口 IP 算，一小时 60 次，用完就取不到版本号
 fetchGeoFiles() {
     local geoDir=$1 stagingDir file hash base="https://github.com/MetaCubeX/meta-rules-dat/releases/latest/download"
@@ -4948,7 +4948,7 @@ isLocalBlockedIP() {
 # （user 正则只转义 . 和 +，Xray 静默丢弃写坏的正则）；没接只有默认规则
 writeXrayRouting() {
     local routing="${XRAY_CONF_DIR}/09_routing.json" outbound="${XRAY_CONF_DIR}/local_block_tail_outbound.json"
-    local outbounds apiPort hops current="" updated file addrs rules state mainland
+    local outbounds apiPort hops current="" updated file addrs rules state mainland=false list=/dev/null
     [[ -d "${XRAY_CONF_DIR}" ]] || return 0
     # 文件名必须带 tail：不带的出站会被插到最前，z_direct_outbound 不在时它就成了默认出站，全部流量进黑洞
     outbounds='{"outbounds":[{"tag":"local_block","protocol":"blackhole"},{"tag":"local_pass","protocol":"freedom"}]}'
@@ -4979,13 +4979,15 @@ writeXrayRouting() {
         fi
     fi
     addrs=$(localGlobalAddrs)
-    mainland=false
-    [[ -f "${MAINLAND_BLOCK_FILE}" ]] && mainland=true
-    # ruleTag 各不相同、都以 local-block 开头：Xray 26.9.9 起启动时就查 ruleTag 重复，撞了直接起不来。
-    # 屏蔽大陆排在本机封锁之后；放行的 Google 域名照后面的规则走：后面每条各复制一份、条件加上这些域名，排在屏蔽之前。
+    if [[ -f "${MAINLAND_BLOCK_FILE}" ]]; then
+        mainland=true
+        mainlandListReady && list=${MAINLAND_BLOCK_LIST}
+    fi
+    # ruleTag 各不相同、都以 local-block 开头：Xray 26.9.9 起启动时就查 ruleTag 重复，撞了直接起不来。屏蔽大陆排在本机封锁之后，域名是清单加补充名单
+    # （清单走 --slurpfile：一个参数超过 128 KB 系统就拒绝执行）；放行的 Google 域名照后面的规则走：后面每条各复制一份、条件加上这些域名，排在屏蔽之前。
     # AsIs 下 geoip 只对客户端直接给的 IP 生效，与 sing-box 一侧相同
     updated=$(jq -n --arg ports "${CHAIN_BRIDGE_PORT}-${CHAIN_BRIDGE_PORT_LAST}${apiPort:+,${apiPort}}" --argjson hops "${hops}" --argjson addrs "${addrs}" --argjson rules "${rules}" \
-        --argjson mainland "${mainland}" --argjson exempt "${MAINLAND_BLOCK_EXEMPT}" '
+        --argjson mainland "${mainland}" --slurpfile list "${list}" --argjson extra "${MAINLAND_BLOCK_EXTRA}" --argjson exempt "${MAINLAND_BLOCK_EXEMPT}" '
         {routing: {domainStrategy: "AsIs", rules: (
             (if ($hops | length) > 0 then [{type: "field", ruleTag: "local-block-pass", inboundTag: $hops, outboundTag: "local_pass"}] else [] end)
             + [{type: "field", ruleTag: "local-block-port", port: $ports, outboundTag: "local_block"},
@@ -4994,7 +4996,9 @@ writeXrayRouting() {
                      "255.255.255.255/32", "::/128", "::1/128", "fc00::/7", "fe80::/10", "ff00::/8"] + $addrs)}]
             + (if $mainland then
                    [$rules[] + {domain: [$exempt[] | "domain:" + .]}]
-                   + [{type: "field", ruleTag: "local-block-mainland", domain: ["geosite:cn"], outboundTag: "local_block"},
+                   + [{type: "field", ruleTag: "local-block-mainland", outboundTag: "local_block",
+                       domain: ([$list[].rules[]? | (.domain_suffix[]? | "domain:" + .), (.domain[]? | "full:" + .),
+                                 (.domain_keyword[]? | "keyword:" + .), (.domain_regex[]? | "regexp:" + .)] + [$extra[] | "domain:" + .])},
                       {type: "field", ruleTag: "local-block-mainland-ip", ip: ["geoip:cn"], outboundTag: "local_block"}]
                else [] end)
             + $rules)}}') || return 1
@@ -5032,29 +5036,79 @@ localBlockInject() {
     jsonWriteFile "${merged}" "${out}" false
 }
 
-# mainlandBlockSync DIR → 合并前按开关落 geosite-cn / geoip-cn 的规则集片段（带 cache_file），关着就删；没变不写。
-# 定义走片段而不在合并后注入：http_client 按内核版本的改写（normalizeSingBoxRuleSetHttpClient）只看片段
+# mainlandListFetch → 取 v2fly 最新发布的 cn 清单（dlc.dat 的纯文本版，与它逐条相同），sha256 对上、条数对上它自己写的 length、
+# 每条都认得，才转成 sing-box 的规则集换进 MAINLAND_BLOCK_LIST；失败返回 1（已打印原因），原来的清单不动。走固定地址，不查 GitHub API
+mainlandListFetch() {
+    local base="https://github.com/v2fly/domain-list-community/releases/latest/download" name="dlc.dat_plain.yml" stage hash lines list
+    stage=$(mktemp -d "${PROXY_AGENT_DIR}/mainland-list.XXXXXX") || return 1
+    if ! wget -q --timeout=30 --tries=3 -O "${stage}/${name}" "${base}/${name}" \
+        || ! wget -q --timeout=30 --tries=3 -O "${stage}/${name}.sha256sum" "${base}/${name}.sha256sum"; then
+        rm -rf "${stage}"
+        echoContent red " ---> $(t MAINLAND_LIST_DOWNLOAD_FAILED "${base}/${name}")"
+        return 1
+    fi
+    hash=$(awk 'NR == 1 {print $1}' "${stage}/${name}.sha256sum")
+    if [[ ! "${hash}" =~ ^[0-9a-fA-F]{64}$ ]] || ! verifySHA256 "${stage}/${name}" "${hash}"; then
+        rm -rf "${stage}"
+        echoContent red " ---> $(t MAINLAND_LIST_VERIFY_FAILED)"
+        return 1
+    fi
+    # 只取 cn 那一段。每条是带引号的 YAML 字符串（这里出现的转义与 JSON 相同），属性跟在 :@ 后面
+    if ! lines=$(awk '
+            /^  - name: / { name = $0; sub(/^  - name: "?/, "", name); sub(/"$/, "", name); inList = (name == "cn"); next }
+            inList && /^    length: / { want = $2 }
+            inList && /^      - "/ { sub(/^      - /, ""); print; got++ }
+            END { if (got == 0 || got != want + 0) exit 1 }' "${stage}/${name}") \
+        || ! list=$(jq -cnR '[inputs | fromjson | capture("^(?<t>domain|full|keyword|regexp):(?<v>.+?)(:@[-!@,\\w]+)?$") // error("unknown rule")]
+            | reduce .[] as $r ({}; .[$r.t] += [$r.v])
+            | {version: 1, rules: [{domain: .full, domain_suffix: .domain, domain_keyword: .keyword, domain_regex: .regexp} | with_entries(select(.value != null))]}' <<<"${lines}"); then
+        rm -rf "${stage}"
+        echoContent red " ---> $(t MAINLAND_LIST_PARSE_FAILED)"
+        return 1
+    fi
+    rm -rf "${stage}"
+    if ! jsonWriteFile "${MAINLAND_BLOCK_LIST}" "${list}" false; then
+        echoContent red " ---> $(t MAINLAND_LIST_WRITE_FAILED "${MAINLAND_BLOCK_LIST}")"
+        return 1
+    fi
+}
+
+# mainlandListReady → 清单在不在。不在（开关是只用 geo 规则集的版本开的，升上来还没取到）就说一声：这次只拦补充名单与大陆 IP，
+# 内核照常起。进菜单时 mainlandBlockRecover 补取
+mainlandListReady() {
+    [[ -f "${MAINLAND_BLOCK_LIST}" ]] && return 0
+    echoContent yellow " ---> $(t MAINLAND_LIST_MISSING)"
+    return 1
+}
+
+# mainlandBlockSync DIR → 合并前按开关落屏蔽大陆的规则集片段，关着就删；没变不写。清单是本地规则集（文件一换 sing-box 当场重载），
+# 补充名单内联，大陆 IP 是远程的 geoip-cn（带 cache_file）。定义走片段而不在合并后注入：http_client 按内核版本的改写
+# （normalizeSingBoxRuleSetHttpClient）只看片段
 mainlandBlockSync() {
-    local file="${1}mainland_block.json" current=/dev/null fragment
+    local file="${1}mainland_block.json" current=/dev/null list="" fragment
     if [[ ! -f "${MAINLAND_BLOCK_FILE}" ]]; then
         rm -f "${file}"
         return 0
     fi
     [[ -f "${file}" ]] && current=${file}
-    fragment=$(jq -cn --slurpfile old "${current}" --argjson site "$(multiChainRuleSetDef geosite-cn)" --argjson ip "$(multiChainRuleSetDef geoip-cn)" \
+    mainlandListReady && list=${MAINLAND_BLOCK_LIST}
+    fragment=$(jq -cn --slurpfile old "${current}" --arg list "${list}" --argjson extra "${MAINLAND_BLOCK_EXTRA}" --argjson ip "$(multiChainRuleSetDef geoip-cn)" \
         --arg cache "${SINGBOX_CONF_DIR}/cache.db" '
-        {route: {rule_set: [$site, $ip]}, experimental: {cache_file: {enabled: true, path: $cache}}} | select(. != $old[0])') || return 1
+        {route: {rule_set: ((if $list == "" then [] else [{tag: "mainland-site", type: "local", format: "source", path: $list}] end)
+                            + [{tag: "mainland-extra", type: "inline", rules: [{domain_suffix: $extra}]}, $ip])},
+         experimental: {cache_file: {enabled: true, path: $cache}}} | select(. != $old[0])') || return 1
     [[ -z "${fragment}" ]] || jsonWriteFile "${file}" "${fragment}" false
 }
 
-# mainlandBlockInject MERGED → 开着屏蔽大陆网站时，拒绝大陆域名（放行 MAINLAND_BLOCK_EXEMPT）与客户端直接给的大陆 IP，插到路由最前。
-# 这时还没解析，geoip 只认字面 IP。链式的规则里也用到这两个规则集时定义有两份，按 tag 去重
+# mainlandBlockInject MERGED → 开着屏蔽大陆网站时，拒绝清单与补充名单里的域名（放行 MAINLAND_BLOCK_EXEMPT）与客户端直接给的大陆 IP，
+# 插到路由最前。这时还没解析，geoip 只认字面 IP。链式的规则里也用到 geoip-cn 时定义有两份，按 tag 去重；清单没取到时片段里没有它
 mainlandBlockInject() {
     local merged=$1 out
     [[ -f "${MAINLAND_BLOCK_FILE}" ]] || return 0
     out=$(jq --argjson exempt "${MAINLAND_BLOCK_EXEMPT}" '
         .route.rule_set = ((.route.rule_set // []) | unique_by(.tag))
-        | .route.rules = [{type: "logical", mode: "and", rules: [{rule_set: ["geosite-cn"]}, {domain_suffix: $exempt, invert: true}], action: "reject"},
+        | [.route.rule_set[].tag | select(. == "mainland-site" or . == "mainland-extra")] as $sites
+        | .route.rules = [{type: "logical", mode: "and", rules: [{rule_set: $sites}, {domain_suffix: $exempt, invert: true}], action: "reject"},
                           {rule_set: ["geoip-cn"], action: "reject"}] + (.route.rules // [])' "${merged}") || return 1
     jsonWriteFile "${merged}" "${out}" false
 }
@@ -5081,8 +5135,8 @@ mainlandBlockWrite() {
     fi
 }
 
-# mainlandBlockSave on|off → 改开关并生效；没能生效就改回原样再生效一次。sing-box 要跑时先查两个规则集取得到：
-# 它起步时有一个下载不到就整个退出
+# mainlandBlockSave on|off → 改开关并生效；没能生效就改回原样再生效一次。打开时先取清单；sing-box 要跑时先查 geoip-cn 取得到：
+# 它起步时远程规则集有一个下载不到就整个退出。生效后按开关加上或撤掉每天换清单的定时任务
 mainlandBlockSave() {
     local want=$1 was=off
     [[ -f "${MAINLAND_BLOCK_FILE}" ]] && was=on
@@ -5091,11 +5145,15 @@ mainlandBlockSave() {
         echoContent red " ---> $(t MAINLAND_BLOCK_NO_CORE)"
         return 1
     fi
-    if [[ "${want}" == on ]] && singBoxWanted && ! multiChainRuleSetsAvailable geosite-cn geoip-cn; then
+    if [[ "${want}" == on ]] && singBoxWanted && ! multiChainRuleSetsAvailable geoip-cn; then
         return 1
     fi
     sidecarReloadGuard || return 1
-    # 老机器的 geo 文件是装机时从别处下的、不会自己换：先换成 MetaCubeX 的最新版，两个内核拦的才是同一份
+    if [[ "${want}" == on ]] && ! mainlandListFetch; then
+        echoContent red " ---> $(t MAINLAND_BLOCK_LIST_FAILED)"
+        return 1
+    fi
+    # 老机器的 geo 文件是装机时从别处下的、不会自己换：先换成 MetaCubeX 的最新版，两个内核按同一份大陆 IP 库拦
     if [[ "${want}" == on && "${coreKind}" == "1" ]] && ! geoFilesRefresh "${XRAY_DIR}/"; then
         echoContent red " ---> $(t MAINLAND_BLOCK_GEO_FAILED)"
         return 1
@@ -5106,13 +5164,15 @@ mainlandBlockSave() {
     fi
     if mainlandBlockApply; then
         if [[ "${want}" == on ]]; then
+            mainlandCronSet on || echoContent yellow " ---> $(t CRON_ADD_FAILED)"
             echoContent green " ---> $(t MAINLAND_BLOCK_ENABLED)"
             echoContent yellow " ---> $(t MAINLAND_BLOCK_MEMBER_HINT)"
-            # sing-box 的规则集每天自己更新，Xray 的 geo 只有定时任务会换：没开就说一声，开不开由机主定（开了每天重启一次 Xray）
+            # 清单每天换，sing-box 当场用上，Xray 要等重启：没开 geo 每日更新（每天重启一次 Xray）就说一声，开不开由机主定
             if [[ "${coreKind}" == "1" ]] && ! crontabHas "${PROXY_AGENT_DIR}/install.sh UpdateGeo"; then
                 echoContent yellow " ---> $(t MAINLAND_BLOCK_GEO_CRON_HINT)"
             fi
         else
+            mainlandCronSet off || echoContent yellow " ---> $(t CRON_REMOVE_FAILED)"
             echoContent green " ---> $(t MAINLAND_BLOCK_DISABLED)"
         fi
         return 0
@@ -5153,6 +5213,26 @@ mainlandBlockOffer() {
     if [[ -z "${answer}" ]] || isYesInput "${answer}"; then
         mainlandBlockSave on || return 0
     fi
+}
+
+# mainlandCronSet on|off → 每天 01:20 换一次清单的定时任务。排在 geo 每日更新（01:35 重启 Xray）之前，开了它的机器那次重启就用上新清单
+mainlandCronSet() {
+    local line=
+    if [[ "$1" == on ]]; then
+        line="20 1 * * * PROXY_AGENT_DIR=${PROXY_AGENT_DIR} /bin/bash ${PROXY_AGENT_DIR}/install.sh UpdateMainland >> ${PROXY_AGENT_DIR}/crontab_tls.log 2>&1"
+    fi
+    crontabReplace "${line}" "${PROXY_AGENT_DIR}/install.sh UpdateMainland"
+}
+
+# mainlandBlockRecover → 开着屏蔽时进菜单补齐：没有每天换清单的定时任务就加上，没有清单（开关是只用 geo 规则集的版本开的）就取一次，
+# 内核下次由脚本重启时用上。取不到的话定时任务与下次进菜单都会再取
+mainlandBlockRecover() {
+    [[ -f "${MAINLAND_BLOCK_FILE}" ]] || return 0
+    crontabHas "${PROXY_AGENT_DIR}/install.sh UpdateMainland" || mainlandCronSet on || echoContent yellow " ---> $(t CRON_ADD_FAILED)"
+    [[ -f "${MAINLAND_BLOCK_LIST}" ]] && return 0
+    echoContent yellow "\n ---> $(t MAINLAND_LIST_RECOVERING)"
+    mainlandListFetch || return 0
+    echoContent green " ---> $(t MAINLAND_LIST_RECOVERED)"
 }
 
 # chainInboundSourceInject MERGED → 出口或中继限了来源时，别的来源连进 chain_inbound 一律 reject，TCP / UDP 都管，不靠防火墙。
@@ -16873,6 +16953,17 @@ cronFunction() {
             exit 0
         fi
         exit 1
+    elif [[ "${cronName}" == "UpdateMainland" ]]; then
+        # 开关已经关了（关的时候这行没撤成）：撤掉自己，不再取
+        if [[ ! -f "${MAINLAND_BLOCK_FILE}" ]]; then
+            mainlandCronSet off
+            exit $?
+        fi
+        if mainlandListFetch; then
+            echoContent green " ---> $(t MAINLAND_LIST_UPDATED "$(date "+%F %H:%M:%S")")"
+            exit 0
+        fi
+        exit 1
     elif [[ "${cronName}" == "CarpoolTick" ]]; then
         exitGuardPush carpoolTickExitTrap
         carpoolTick
@@ -20448,7 +20539,7 @@ topoCommand() {
 
 # 不认识的参数报用法、退出 2：落进菜单的话，cron 里写错的入口名什么都不做也不报错。--dry-run 后面不接别的
 case "${1:-}" in
-    "" | doctor | topo | RenewTLS | UpdateGeo | CarpoolTick | CarpoolApply | CarpoolCollect) ;;
+    "" | doctor | topo | RenewTLS | UpdateGeo | UpdateMainland | CarpoolTick | CarpoolApply | CarpoolCollect) ;;
     --dry-run | -n)
         if [[ $# -gt 1 ]]; then
             echoContent red " ---> $(t USAGE_UNKNOWN_COMMAND "$*")"
@@ -20466,7 +20557,7 @@ initVar "${1:-}"
 # 只读入口、定时任务和服务停止钩子不能在初始化期就退出：doctor 要报告的正是 SELinux；定时任务退出的话，setenforce 0 装完、
 # 重启回到 Enforcing 的机器证书到期也续不上，停止钩子退出则丢用量。root 的 cron 跑在 unconfined_t，这些路径在 Enforcing 下真跑过、没有拒绝
 case "${1:-}" in
-    doctor | topo | RenewTLS | UpdateGeo | CarpoolTick | CarpoolCollect)
+    doctor | topo | RenewTLS | UpdateGeo | UpdateMainland | CarpoolTick | CarpoolCollect)
         PROXY_AGENT_SELINUX_NONFATAL=1
         ;;
 esac
@@ -20517,6 +20608,7 @@ isDryRun || blogSiteTemplate >/dev/null 2>&1
 cronFunction
 # 定时任务在上一步已经退出：更新检查只给菜单头用，GitHub 不通时每 5 分钟的 tick 不必等它
 checkForUpdates 2>/dev/null
+isDryRun || mainlandBlockRecover
 chainEntryMigrated=false
 legacyRoutingCleared=false
 if ! isDryRun && migrateChainEntryState && legacyRoutingClear && [[ "${chainEntryMigrated}" == "true" || "${legacyRoutingCleared}" == "true" ]]; then

@@ -53,7 +53,18 @@ readonly SUBSCRIBE_BUILT_VERSION_FILE="${SUBSCRIBE_LOCAL_DIR}/built_version"
 readonly BLOG_SITE_MARK_FILE="${PROXY_AGENT_DIR}/blog_site"
 # 屏蔽大陆网站的开关：文件在就开，两个内核启动前按它生成封锁规则
 readonly MAINLAND_BLOCK_FILE="${PROXY_AGENT_DIR}/mainland_block"
-# 屏蔽大陆网站时放行的 Google 域名：大陆清单收了整个 .cn 和 gvt2-cn.com，客户端却按 Google 走代理（Play 商店连 services.googleapis.cn）
+# 屏蔽大陆网站的清单：v2fly 发布的 cn 转成的 sing-box 规则集，两个内核都从它生成规则，每天的定时任务换新
+readonly MAINLAND_BLOCK_LIST="${PROXY_AGENT_DIR}/mainland_block_list.json"
+# 补进清单的外企中国区站点与平台（含它们自己的接口与 CDN）：不在 .cn 下，v2fly 只把它们和全球服务在大陆的接入点混标成 @cn。
+# 全球服务在大陆的下载、CDN 节点（windowsupdate、th.bing.com、Steam 的大陆下载）不收；Google 的大陆域名照下面放行
+readonly MAINLAND_BLOCK_EXTRA='["steamchina.com","wmsjsteam.com",
+"21vbc.com","21vbluecloud.com","21vbluecloud.net","aggresmart.com","blueaggrestore.com","bluecloudprod.com","mcchcdn.com","mschcdn.com","o365cn.com",
+"azchcdna.com","azchcdnb.com","azchcdnc.com","azchcdnd.com","azchcdne.com","azchcdnf.com","azchcdng.com","azchcdnh.com","azchcdni.com","azchcdnj.com",
+"azchcdnk.com","azchcdnl.com","azchcdnm.com","azchcdnn.com","azchcdno.com","azchcdnp.com","azchcdnq.com","azchcdnr.com","azchcdns.com",
+"cn.bing.com","cn.bing.net","cn.mm.bing.net","bj1.api.bing.com","cn.windowssearch.com","ditu.live.com","engkoo.com",
+"samsungcloudcn.com","samsunghealthcn.com","images-cn.ssl-images-amazon.com","images-cn-8.ssl-images-amazon.com",
+"shanghaidisneyresort.com","cn.eset.com","sectigochina.com","shopeesz.com","bluearchive-cn.com"]'
+# 屏蔽大陆网站时放行的 Google 大陆域名（.cn 下的几个与 gvt2-cn.com）：客户端按 Google 走代理，Play 商店连 services.googleapis.cn
 readonly MAINLAND_BLOCK_EXEMPT='["googleapis.cn","google.cn","g.cn","gstatic.cn","ggpht.cn","gkecnapps.cn","googlecnapps.cn","gstaticcnapps.cn","gvt2-cn.com"]'
 # 装机守卫的配置快照：装机流程开工时取，新内核起来后删；留着说明上一次装机没走完也没恢复成
 readonly INSTALL_GUARD_DIR="${PROXY_AGENT_DIR}/backup/.install-guard"
